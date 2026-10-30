@@ -16,6 +16,13 @@ list's labelNameFor, the loop banner, the frame timer's title). No server,
 no SAM3, no GPU. Chrome needs a short TMPDIR on this box (its socket path is
 limited); run_all_tests.sh provides one.
 
+VG7 review round 1 (2026-10-30) added three more cases: escHtml itself
+(happy path and null/undefined/numeric input); the mask list with a hostile
+species/name (a tag and a quote an operator could enter through the relabel
+API, PUT /api/image/<file>/masks), proving it renders as text and never
+breaks the row's title attribute; and the resolved name's italic style in
+both the mask list and the species popup.
+
 No pytest. Run with the unified env python:
     env/bin/python scripts/TCRMPclip_editMasks/tests/test_editmasks_house_rules.py
 """
@@ -31,6 +38,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
+import html
 import json
 import os
 import re
@@ -134,7 +142,15 @@ def _run_probe(probe_body, width, height=900):
         raise RuntimeError("the probe never reported back (chrome rc=%s); stderr tail: %r"
                            % (result.returncode, result.stderr[-2000:]))
     start = dom.rindex(_MARK_START) + len(_MARK_START)
-    return json.loads(dom[start:dom.index(_MARK_END, start)])
+    raw = dom[start:dom.index(_MARK_END, start)]
+    # --dump-dom re-serializes the live page as HTML text, which re-encodes
+    # any &, < or > already inside the probe's own JSON.stringify output
+    # (for example a value a probe deliberately returns containing one, to
+    # prove escaping elsewhere on the page: VG7 review round 1). One
+    # html.unescape() pass undoes exactly that one re-encoding so the
+    # parsed value matches what the probe actually returned, not a second
+    # layer of entities dump-dom added on top.
+    return json.loads(html.unescape(raw))
 
 
 def test_species_popup_shows_full_names_beside_codes():
@@ -278,6 +294,61 @@ def test_mask_list_shows_full_names_beside_codes():
               "instead of wrapping its row tall (saw %s)" % (width, heights))
 
 
+_HOSTILE_MASK_FIXTURES = [
+    # A mask's name is operator data: the relabel API (PUT
+    # /api/image/<file>/masks; app.py:2147-2148) writes it with zero
+    # validation. A tag must render as literal text, never a real element,
+    # and a quote must not break the row's title="..." attribute and spill
+    # the rest of the name into new markup (VG7 review round 1,
+    # Important #1).
+    {"id": 9, "label": "D", "species": "XYZ2",
+     "name": 'Custom <b>bold</b> name with a "quote" inside',
+     "status": "pending", "area": 100, "score": 0.2},
+]
+
+_HOSTILE_MASK_LIST_PROBE = """
+  showScreen('review');
+  showOnlyTarget = false;
+  currentData = {
+    filename: 'TCRMPX_clip_AAA_T118.jpeg', masks: %s,
+    reference_points: [], image_width: 200, image_height: 100,
+  };
+  renderMaskList();
+  const li = document.querySelector('#mask-list li');
+  return {
+    rowCount: document.querySelectorAll('#mask-list li').length,
+    boldChildren: document.querySelectorAll('#mask-list b').length,
+    speciesText: li.querySelector('.m-species').textContent,
+    speciesTitle: li.querySelector('.m-species').title,
+    checkboxStillWired: li.querySelector('.m-check') !== null,
+  };
+""" % json.dumps(_HOSTILE_MASK_FIXTURES)
+
+
+def test_mask_list_escapes_hostile_species_and_name():
+    """A mask's name is written by the relabel API with no validation
+    (app.py:2147-2148): a <tag> in it must render as literal text, never a
+    real element, and a quote in it must not break the row's title="..."
+    attribute and spill the rest of the name into new markup (VG7 review
+    round 1, Important #1)."""
+    expected_title = 'Custom <b>bold</b> name with a "quote" inside (XYZ2)'
+    for width in WIDTHS:
+        r = _run_probe(_HOSTILE_MASK_LIST_PROBE, width)
+        check(r["rowCount"] == 1,
+              "%dpx: the hostile fixture still renders its one row (got %d)" % (width, r["rowCount"]))
+        check(r["boldChildren"] == 0,
+              "%dpx: the embedded <b> tag never became a real element (got %d)" % (width, r["boldChildren"]))
+        check("bold" in r["speciesText"],
+              "%dpx: the tag's own text still shows, as literal text (got %r)" % (width, r["speciesText"]))
+        check(r["speciesTitle"] == expected_title,
+              "%dpx: the quote did not break the title attribute; the full name "
+              "survives after it (got %r, want %r)" % (width, r["speciesTitle"], expected_title))
+        check(r["checkboxStillWired"],
+              "%dpx: the row's own checkbox still exists (a broken attribute would "
+              "have spilled the rest of the name into new markup here) (got %r)"
+              % (width, r["checkboxStillWired"]))
+
+
 _LOOP_BANNER_PROBE = """
   showScreen('review');
   const chip = document.getElementById('loop-banner-chip');
@@ -341,6 +412,73 @@ def test_label_name_for_handles_missing_and_malformed_input():
           % r["noNameAnywhere"])
 
 
+_ESC_HTML_PROBE = """
+  return {
+    ampersand: escHtml('a & b'),
+    tag: escHtml('<b>bold</b>'),
+    quote: escHtml('say "hi"'),
+    nullish: escHtml(null),
+    undef: escHtml(undefined),
+    number: escHtml(42),
+    plain: escHtml('Porites astreoides'),
+  };
+"""
+
+
+def test_esc_html_escapes_every_markup_special_character():
+    """Unit test for the new escHtml helper (ported from combinedAnnotate,
+    VG7 review round 1, Important #1): the four characters that can break
+    out of text content or an attribute (&, <, >, ") are all replaced, and
+    a nullish or non-string input returns a safe string instead of
+    throwing or leaking the literal word 'null'/'undefined'."""
+    r = _run_probe(_ESC_HTML_PROBE, 1280)
+    check(r["ampersand"] == "a &amp; b", "escHtml escapes & (got %r)" % r["ampersand"])
+    check(r["tag"] == "&lt;b&gt;bold&lt;/b&gt;",
+          "escHtml escapes < and > so a tag cannot be injected (got %r)" % r["tag"])
+    check(r["quote"] == "say &quot;hi&quot;",
+          'escHtml escapes " so an attribute cannot be broken out of (got %r)' % r["quote"])
+    check(r["nullish"] == "", "a null input returns '' rather than the string 'null' (got %r)" % r["nullish"])
+    check(r["undef"] == "", "an undefined input returns '' rather than the string 'undefined' (got %r)" % r["undef"])
+    check(r["number"] == "42", "a numeric input coerces to a string instead of throwing (got %r)" % r["number"])
+    check(r["plain"] == "Porites astreoides",
+          "plain text with no special characters passes through unchanged (got %r)" % r["plain"])
+
+
+_ITALIC_PROBE = """
+  showScreen('review');
+  showOnlyTarget = false;
+  currentData = {
+    filename: 'TCRMPX_clip_AAA_T118.jpeg', masks: %s,
+    reference_points: [], image_width: 200, image_height: 100,
+  };
+  renderMaskList();
+  showCatPopup();
+  const catName = document.querySelector('#cat-popup .cat-name');
+  const mName = document.querySelector('#mask-list .m-species .m-name');
+  const mCode = document.querySelector('#mask-list .m-species .m-code');
+  return {
+    catNameStyle: catName ? getComputedStyle(catName).fontStyle : null,
+    mNameStyle: mName ? getComputedStyle(mName).fontStyle : null,
+    mCodeStyle: mCode ? getComputedStyle(mCode).fontStyle : null,
+  };
+""" % json.dumps(_MASK_FIXTURES)
+
+
+def test_resolved_names_are_italic_like_the_quickadd_bar():
+    """A resolved name beside a code is italic, the same house rule the
+    quickadd bar's own .qa-name already follows unconditionally (CLAUDE.md,
+    Prose and console: "species binomials in italic"); the dimmed code
+    chip beside it stays roman (VG7 review round 1, Important #2)."""
+    for width in WIDTHS:
+        r = _run_probe(_ITALIC_PROBE, width)
+        check(r["catNameStyle"] == "italic",
+              "%dpx: the species popup's resolved name is italic (got %r)" % (width, r["catNameStyle"]))
+        check(r["mNameStyle"] == "italic",
+              "%dpx: the mask list's resolved name is italic (got %r)" % (width, r["mNameStyle"]))
+        check(r["mCodeStyle"] == "normal",
+              "%dpx: the dimmed code chip beside it stays roman, not italic (got %r)" % (width, r["mCodeStyle"]))
+
+
 def _run(case):
     """Run one case; a probe that never reports back fails that case only."""
     print(case.__name__)
@@ -357,8 +495,11 @@ def main():
                  test_no_tooltip_opens_with_you_your_or_this,
                  test_frame_timer_title_never_says_this_frame,
                  test_mask_list_shows_full_names_beside_codes,
+                 test_mask_list_escapes_hostile_species_and_name,
                  test_refine_chip_hidden_when_batch_holds_no_proposed_frames,
-                 test_label_name_for_handles_missing_and_malformed_input):
+                 test_label_name_for_handles_missing_and_malformed_input,
+                 test_esc_html_escapes_every_markup_special_character,
+                 test_resolved_names_are_italic_like_the_quickadd_bar):
         _run(case)
     print("PASS" if not FAILURES else "%d FAILED" % len(FAILURES))
     return 1 if FAILURES else 0

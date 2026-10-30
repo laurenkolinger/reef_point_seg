@@ -534,6 +534,12 @@ body::after {
   flex: 1; min-width: 0; color: var(--text); font-size: 13px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* The resolved name, italic (CLAUDE.md, Prose and console: "species
+   binomials in italic"; VG7 review round 1, 2026-10-30). Matches the
+   quickadd bar's own .qa-name, which is unconditionally italic too; the
+   code chip beside it (.m-code, below) and the bare-code fallback (no
+   .m-name span at all) stay roman. */
+.mask-list li .m-species .m-name { font-style: italic; }
 /* The code, dimmed, riding beside the name it resolves to (house rule,
    2026-10-29; T20261016-221500: a resolvable code never stands alone). */
 .mask-list li .m-species .m-code { color: var(--text-dim); font-size: 11px; margin-left: 4px; }
@@ -671,6 +677,7 @@ body::after {
 }
 #cat-popup .cat-name {
   flex: 1; min-width: 0; font-family: 'Inter', sans-serif; font-size: 14px;
+  font-style: italic;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #cat-popup .cat-code {
@@ -920,7 +927,7 @@ body::after {
              onkeydown="if (event.key === 'Enter') { event.preventDefault(); this.blur(); }">
     </label>
     <span class="loop-banner-chip" id="loop-banner-chip" style="display:none"
-          title="An active-learning refine round: the model proposed masks for frames it had not seen labels for yet, so each one needs review like a normal mask: Enter to accept, x to reject, refine or draw to fix the boundary, number key plus click to add anything missed. Nothing here is final until it is accepted or rejected.">
+          title="During an active-learning refine round, the model proposes masks for frames it had not seen labels for yet, so each one needs review like a normal mask: Enter to accept, x to reject, refine or draw to fix the boundary, number key plus click to add anything missed. Nothing here is final until it is accepted or rejected.">
     </span>
     <button class="btn" onclick="prevImage()" title="Previous frame (Left arrow)">&#9664; Prev</button>
     <span class="img-counter" id="img-counter">0 / 0</span>
@@ -2968,8 +2975,8 @@ function renderMaskList() {
     // name instead of wrapping the row tall, so the title carries it whole.
     const speciesName = m.species ? labelNameFor(m.species, m.name) : '';
     const speciesHtml = !m.species ? '?'
-      : speciesName ? `${speciesName} <span class="m-code">${m.species}</span>`
-      : m.species;
+      : speciesName ? `<span class="m-name">${escHtml(speciesName)}</span> <span class="m-code">${escHtml(m.species)}</span>`
+      : escHtml(m.species);
     const speciesTitle = speciesName ? `${speciesName} (${m.species})` : (m.species || '');
     return `<li class="${cls}" data-idx="${i}" onclick="selectMaskFromList(${i}, event)">
       <input type="checkbox" class="m-check" ${checked} ${locked ? 'disabled' : ''}
@@ -2978,7 +2985,7 @@ function renderMaskList() {
       <span class="m-swatch" style="${swatchStyle}"></span>
       <span class="m-status">${statusIcon}</span>
       <span class="m-label">${m.label}</span>
-      <span class="m-species" title="${speciesTitle}">${speciesHtml}</span>
+      <span class="m-species" title="${escHtml(speciesTitle)}">${speciesHtml}</span>
       ${lockChip}
       <span class="m-area">${area}px</span>
       <span class="m-score">${(m.score * 100).toFixed(0)}%</span>
@@ -3040,15 +3047,15 @@ function renderScanCandidates() {
     // Full name beside the code, same rule as renderMaskList.
     const speciesName = m.species ? labelNameFor(m.species, m.name) : '';
     const speciesHtml = !m.species ? '?'
-      : speciesName ? `${speciesName} <span class="m-code">${m.species}</span>`
-      : m.species;
+      : speciesName ? `<span class="m-name">${escHtml(speciesName)}</span> <span class="m-code">${escHtml(m.species)}</span>`
+      : escHtml(m.species);
     const speciesTitle = speciesName ? `${speciesName} (${m.species})` : (m.species || '');
     return `<li class="${cls}" data-idx="${i}" onclick="selectScanCandidate(${i})"
                 title="Scan candidate ${m.label || ''} (${m.species || '?'}). Not saved yet.">
       <span class="m-swatch" style="${swatchStyle}"></span>
       <span class="m-status">${statusIcon}</span>
       <span class="m-label">${m.label}</span>
-      <span class="m-species" title="${speciesTitle}">${speciesHtml}</span>
+      <span class="m-species" title="${escHtml(speciesTitle)}">${speciesHtml}</span>
       <span class="m-area">${area}px</span>
       <span class="m-score">${(m.score * 100).toFixed(0)}%</span>
     </li>`;
@@ -4178,6 +4185,16 @@ function hideCatPopup() {
 // Target species list from server
 const TARGET_SPECIES = [{% for sp in target_species %}'{{ sp }}'{% if not loop.last %}, {% endif %}{% endfor %}];
 const TARGET_LABELS = [{% for lbl in target_labels %}{code:'{{ lbl.code }}', name:{{ lbl.name|tojson }}, category:{{ lbl.category|tojson }}}{% if not loop.last %}, {% endif %}{% endfor %}];
+
+// Species codes and a mask's own name are operator data: name is written
+// with zero validation by PUT /api/image/<file>/masks (the relabel
+// payload; scripts/TCRMPclip_editMasks/src/app.py), so escape it before it
+// goes into markup or a title="..." attribute (ported verbatim from
+// combinedAnnotate's escHtml; VG7 review round 1, Important #1, 2026-10-30).
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 // labelNameFor(code, fallbackName): the full name a species code resolves
 // to, so the mask list and the species popup never show a code with
