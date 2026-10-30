@@ -522,7 +522,7 @@ finally:
 # new and move a held-out frame into training, in silence (found
 # 2026-09-26). Transect mode re-derives every split from the transect
 # number in the name, so the same rename there still only warns, and the
-# photo's new name lands back in the split its old name held.
+# photo's new name goes back into the split its old name held.
 # ---------------------------------------------------------------------------
 tmp7 = tempfile.mkdtemp(prefix="pinned_split_run7_")
 try:
@@ -603,7 +603,7 @@ try:
         check(f"pinned image '{valid_stem}.jpeg' missing" in out_text2,
               f"run7 transect: still reports the old name: {out_text2!r}")
         check(renamed_valid_stem + ".jpeg" in split_basenames(out7t, "valid"),
-              "run7 transect: the renamed photo's new name lands back in valid")
+              "run7 transect: the renamed photo's new name goes back into valid")
     finally:
         _rename_frame(img_dir7t, lbl_dir7t, renamed_valid_stem, valid_stem)
 except Exception as e:

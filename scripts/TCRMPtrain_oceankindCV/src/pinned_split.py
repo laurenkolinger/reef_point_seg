@@ -462,7 +462,7 @@ def replay_manifest(manifest, images, val_transects, test_transects, manifest_pa
     transect-degraded) a renamed photo's new name then counted as new and
     was assigned to train, so a held-out frame could move into training in
     silence. Transect mode re-derives every split from the transect number
-    in the name, so a renamed photo's new name lands in the same split its
+    in the name, so a renamed photo's new name goes to the same split its
     old name would have and a deleted photo is simply absent from the built
     dataset; neither can move a held-out frame into training there, so a
     missing pin under transect mode is still only reported, as before.
