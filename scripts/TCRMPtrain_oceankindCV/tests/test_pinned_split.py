@@ -19,6 +19,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
+import io
 import json
 import os
 import shutil
@@ -511,6 +512,105 @@ except Exception as e:
     print("FAIL: determinism check raised", repr(e))
 finally:
     shutil.rmtree(tmp6, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Run 7: a pinned photo missing from --src, deleted or renamed to a name
+# the manifest never pinned, is refused under every mode that sends an
+# unpinned image to train (adopted-random, pinned-random,
+# transect-degraded): a renamed photo's new name would otherwise count as
+# new and move a held-out frame into training, in silence (found
+# 2026-09-26). Transect mode re-derives every split from the transect
+# number in the name, so the same rename there still only warns, and the
+# photo's new name lands back in the split its old name held.
+# ---------------------------------------------------------------------------
+tmp7 = tempfile.mkdtemp(prefix="pinned_split_run7_")
+try:
+    def _rename_frame(img_dir, lbl_dir, old_stem, new_stem):
+        """Simulate a rename on disk: old_stem's image and label move to
+        new_stem. The new name is prefixed, never suffixed, so its trailing
+        _T<3-digit> (parse_transect anchors on '$') stays intact and a
+        transect-mode parse of the new name still finds the same transect."""
+        os.rename(os.path.join(img_dir, old_stem + ".jpeg"), os.path.join(img_dir, new_stem + ".jpeg"))
+        os.rename(os.path.join(lbl_dir, old_stem + ".txt"), os.path.join(lbl_dir, new_stem + ".txt"))
+
+    def _run7_capture(argv):
+        """(exit_code_or_None, stdout) of one PS.main() call, whether it
+        returns normally or exits via sys.exit."""
+        old_stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            rc = PS.main(argv)
+            return rc, sys.stdout.getvalue()
+        except SystemExit as se:
+            return se.code, sys.stdout.getvalue()
+        finally:
+            sys.stdout = old_stdout
+
+    # A small fixture with no transect 5 or 6 image at all, so a
+    # transect-degraded manifest built against it can never auto-upgrade
+    # (pinned_split.can_auto_upgrade requires both labeled): each of the
+    # three modes below exercises plain replay, the case this entry covers.
+    src7 = os.path.join(tmp7, "export_random")
+    frames7 = [(f"TCRMP20140101_clip_AAA_T1{i:02d}", [0]) for i in range(4)]
+    make_export(src7, frames7)
+    img_dir7 = os.path.join(src7, "all_images")
+    lbl_dir7 = os.path.join(src7, "all_labels")
+    held_stem = frames7[0][0]
+    held_name = held_stem + ".jpeg"
+    other_name = frames7[1][0] + ".jpeg"
+    renamed_stem = "renamed_" + held_stem
+
+    for mode in ("adopted-random", "pinned-random", "transect-degraded"):
+        out7 = os.path.join(tmp7, f"dataset_{mode}")
+        os.makedirs(out7, exist_ok=True)
+        manifest7 = PS.build_manifest(mode, {5}, {6}, {held_name: "valid", other_name: "test"},
+                                      seed="1", valid_frac=0.2, test_frac=0.1)
+        with open(os.path.join(out7, "split_manifest.json"), "w") as f:
+            json.dump(manifest7, f)
+
+        _rename_frame(img_dir7, lbl_dir7, held_stem, renamed_stem)
+        try:
+            rc, out_text = _run7_capture(["--src", src7, "--out", out7, "--min_samples", "1"])
+            check(rc == 2, f"run7 {mode}: a renamed held-out photo refuses with exit 2, got {rc}")
+            check(os.path.join(out7, "split_manifest.json") in out_text,
+                  f"run7 {mode}: names the manifest file: {out_text!r}")
+            check(held_name in out_text, f"run7 {mode}: names the missing photo: {out_text!r}")
+            check(not os.path.isdir(os.path.join(out7, "train")),
+                  f"run7 {mode}: a refused build writes nothing")
+        finally:
+            _rename_frame(img_dir7, lbl_dir7, renamed_stem, held_stem)
+
+    # Transect mode: a fresh build spanning every transect comes back as a
+    # clean 'transect' holdout (not degraded); renaming the valid-transect
+    # photo still only warns, and the rebuild still succeeds.
+    src7t = os.path.join(tmp7, "export_transect")
+    frames7t = build_full_fixture(src7t)
+    img_dir7t = os.path.join(src7t, "all_images")
+    lbl_dir7t = os.path.join(src7t, "all_labels")
+    out7t = os.path.join(tmp7, "dataset_transect")
+    rc7t, _ = _run7_capture(["--src", src7t, "--out", out7t, "--min_samples", "1"])
+    check(rc7t in (0, None), f"run7 transect: fresh build exits cleanly, got {rc7t}")
+    manifest7t = read_manifest(out7t)
+    check(manifest7t["holdout_mode"] == "transect", f"run7 transect: a clean transect split: {manifest7t}")
+
+    valid_stem = next(n for n, _ in frames7t if PS.parse_transect(n + ".jpeg") == 5)
+    renamed_valid_stem = "renamed_" + valid_stem
+    _rename_frame(img_dir7t, lbl_dir7t, valid_stem, renamed_valid_stem)
+    try:
+        rc7t2, out_text2 = _run7_capture(["--src", src7t, "--out", out7t, "--min_samples", "1"])
+        check(rc7t2 in (0, None), f"run7 transect: a renamed photo does not refuse the rebuild, got {rc7t2}")
+        check(f"pinned image '{valid_stem}.jpeg' missing" in out_text2,
+              f"run7 transect: still reports the old name: {out_text2!r}")
+        check(renamed_valid_stem + ".jpeg" in split_basenames(out7t, "valid"),
+              "run7 transect: the renamed photo's new name lands back in valid")
+    finally:
+        _rename_frame(img_dir7t, lbl_dir7t, renamed_valid_stem, valid_stem)
+except Exception as e:
+    _fail += 1
+    print("FAIL: run7 raised", repr(e))
+finally:
+    shutil.rmtree(tmp7, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

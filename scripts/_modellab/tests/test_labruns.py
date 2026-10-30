@@ -105,6 +105,14 @@ def build_inprocess(root):
     # Half-built composite (no data.yaml): never offered as a training source.
     os.makedirs(os.path.join(root, "_composite", "half_built", "all_images"), exist_ok=True)
 
+    bbox_seg = os.path.join(root, "_bbox", "bboxseg_A")
+    write(os.path.join(bbox_seg, "data.yaml"), "path: .\ntrain: all_images\nnames:\n  0: AAGA\n")
+    write(os.path.join(bbox_seg, "all_images", "img_000.jpg"), "x")
+    write(os.path.join(bbox_seg, "all_labels", "img_000.txt"), "0 0.1 0.1 0.2 0.2 0.1 0.2\n")
+    write(os.path.join(bbox_seg, "manifest.csv"), "source_image,source_box,class\nimg_000.jpg,0,0\n")
+    # Half-built conversion (no data.yaml): never offered as a training source.
+    os.makedirs(os.path.join(root, "_bbox", "half_built", "all_images"), exist_ok=True)
+
     lab = os.path.join(root, "_models", "labA")
     write(os.path.join(lab, "lab.json"), json.dumps({"task": "seg", "source": comp}))
     write(os.path.join(lab, "runs", "r1", "weights", "best.pt"), "weights")
@@ -121,7 +129,7 @@ def build_inprocess(root):
 
     write(labruns.champion_path(root), json.dumps(
         {"run_dir": os.path.join(lab, "runs", "r1"), "at": "2026-09-01 11:00:00"}))
-    return {"comp": comp, "lab": lab, "proj": proj}
+    return {"comp": comp, "lab": lab, "proj": proj, "bbox_seg": bbox_seg}
 
 
 def build_bbox(bbox_root, n_images=20):
@@ -830,6 +838,8 @@ def main():
         check(labruns.models_root(root) == os.path.join(root, "_models"), "models_root is inprocess/_models")
         check(labruns.composite_root(root) == os.path.join(root, "_composite"),
               "composite_root is inprocess/_composite")
+        check(labruns.bbox_seg_root(root) == os.path.join(root, "_bbox"),
+              "bbox_seg_root is inprocess/_bbox")
         check(labruns.inference_root(root) == os.path.join(root, "_models", "_inference"),
               "inference_root is inprocess/_models/_inference")
         check(labruns.champion_path(root) == os.path.join(root, "_models", "champion.json"),
@@ -861,6 +871,15 @@ def main():
               and boxes[0]["labels"] == ["AAGA", "ACER"],
               f"bbox source is a detection dataset with manifest counts (got {boxes[0]})")
         check(boxes[0]["built_at"] == "2026-09-01 09:00:00", "bbox built_at comes from ingest_manifest.json")
+        bbox_segs = [s for s in sources if s["kind"] == "bbox_seg"]
+        check(len(bbox_segs) == 1 and bbox_segs[0]["name"] == "bboxseg_A" and bbox_segs[0]["path"] == fx["bbox_seg"],
+              f"one bbox_seg source listed (got {[s['name'] for s in bbox_segs]})")
+        check(bbox_segs[0]["task"] == "seg", "a box-to-seg conversion trains a segmentation model")
+        check(bbox_segs[0]["labels"] == ["AAGA"] and bbox_segs[0]["n_images"] == 1,
+              f"bbox_seg carries labels + image count like a composite (got {bbox_segs[0]})")
+        check(bbox_segs[0]["built_at"] != "", "bbox_seg built_at falls back to manifest.csv's mtime")
+        check(labruns.list_bbox_seg_sources(os.path.join(root, "nope")) == [],
+              "list_bbox_seg_sources on a missing root is [] (no exception)")
         check(labruns.list_sources(os.path.join(root, "nope"), os.path.join(bbox_root, "nope")) == [],
               "missing roots list no sources at all (empty groups are fine)")
 

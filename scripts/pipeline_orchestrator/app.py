@@ -1909,6 +1909,41 @@ def _standalone_root():
     return os.path.join(os.path.dirname(REPO_DIR), "inprocess", "_standalone")
 
 
+def _bbox_seg_root():
+    """Where scripts/_boxes/bbox_to_seg.py writes a staged box dataset's
+    boxes converted to SAM3 polygons: <module>/inprocess/_bbox/, a sibling
+    of _composite_root() in the same on-disk shape (all_images/, data.yaml).
+    Same join the Bounding Boxes blueprint's own seg_root uses. Own
+    function so tests can point it at a temp dir."""
+    return os.path.join(_inprocess_root(), "_bbox")
+
+
+def _validate_bbox_seg_source(source_dir):
+    """A SAM3 box-to-seg conversion (scripts/_boxes/bbox_to_seg.py's output)
+    as a training source. Before 2026-10-29 one could be built on the
+    Bounding Boxes dashboard and then had nowhere to train from: it was not
+    offered here and this guard would have refused it.
+
+    Parameters:
+        source_dir: the folder the Train step was pointed at.
+    Returns:
+        (path, '') when source_dir resolves to a folder under
+        _bbox_seg_root() that holds all_images/ and data.yaml; else
+        ('', reason).
+    """
+    root = os.path.realpath(_bbox_seg_root())
+    path = os.path.realpath(str(source_dir or "").strip())
+    if not _contained(path, root) or path == root:
+        return "", "training source must be a box-to-seg conversion under the inprocess/_bbox folder"
+    if not os.path.isdir(path):
+        return "", f"training source is not a directory: {path}"
+    if not os.path.isdir(os.path.join(path, "all_images")):
+        return "", f"training source is missing all_images/: {path}"
+    if not os.path.isfile(os.path.join(path, "data.yaml")):
+        return "", f"training source is missing data.yaml: {path}"
+    return path, ""
+
+
 def _validate_standalone_source(source_dir):
     """Decision record 0006: an Annotate Images session export as a training source.
 
@@ -1932,18 +1967,22 @@ def _validate_standalone_source(source_dir):
 
 
 def _validate_outline_source(source_dir):
-    """Validate a training source that holds outlines: a training set or a session.
+    """Validate a training source that holds outlines: a training set, a
+    session, or a box-to-seg conversion.
 
     Parameters:
         source_dir: the folder the Train step was pointed at.
     Returns:
         (path, '') or ('', reason), from _validate_standalone_source when the
-        folder sits under the standalone root, else from
-        _validate_composite_source.
+        folder sits under the standalone root, from
+        _validate_bbox_seg_source when it sits under the box-to-seg
+        conversion root, else from _validate_composite_source.
     """
     real = os.path.realpath(str(source_dir or "").strip())
     if _contained(real, os.path.realpath(_standalone_root())):
         return _validate_standalone_source(source_dir)
+    if _contained(real, os.path.realpath(_bbox_seg_root())):
+        return _validate_bbox_seg_source(source_dir)
     return _validate_composite_source(source_dir)
 
 
@@ -4057,7 +4096,7 @@ def _step6_transect_pins(basenames):
     return pins
 
 
-def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio):
+def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio, step6_dir=""):
     """The split preview for an outline source.
 
     Parameters:
@@ -4066,12 +4105,21 @@ def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio):
             TCRMP_STEP6_PIN_SPLIT=1: transect holdout), False for the legacy
             random split.
         valid_ratio, test_ratio: the held-out fractions.
+        step6_dir: the open project's own Train step folder
+            (steps.6.dir), or ''. When given and its
+            dataset/split_manifest.json already pins a transect-degraded
+            holdout that the source can now satisfy on both holdout
+            transects, the real run would auto-upgrade it
+            (pinned_split.can_auto_upgrade) and re-draw every photo into the
+            clean transect split; the warning says so before that happens.
     Returns:
         (rule, n_train, n_valid, n_test, warning): rule is "transect" or
         "random"; warning is '' unless a transect split degrades because the
         source carries no transect-5 or no transect-6 image, in which case it
         names the fallback, replaying main()'s own degrade check in
-        pinned_split.py without writing anything.
+        pinned_split.py without writing anything; or unless step6_dir's own
+        manifest is still transect-degraded and would auto-upgrade, in which
+        case it names that instead.
     """
     n_images = len(counted_basenames)
     if not pin_split:
@@ -4082,7 +4130,17 @@ def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio):
     for split in pins.values():
         counts[split] += 1
     if counts["valid"] and counts["test"]:
-        return "transect", counts["train"], counts["valid"], counts["test"], ""
+        warning = ""
+        if step6_dir:
+            manifest = _record_json(os.path.join(step6_dir, "dataset", "split_manifest.json"))
+            val_t, test_t = {_STEP6_SUMMARY_VALID_TRANSECT}, {_STEP6_SUMMARY_TEST_TRANSECT}
+            if (manifest.get("holdout_mode") == "transect-degraded"
+                    and _load_pinned_split().can_auto_upgrade(manifest, counted_basenames, val_t, test_t)):
+                warning = ("This project's holdout is still the random one it degraded to "
+                          "when transect 5 or 6 had no labeled image; this run will upgrade it "
+                          "and re-draw every photo into the transect split, which changes "
+                          "which photos are valid and test.")
+        return "transect", counts["train"], counts["valid"], counts["test"], warning
     missing = []
     if not counts["valid"]:
         missing.append("transect 5 (validation)")
@@ -7263,8 +7321,13 @@ def create_app():
         A finished process is recorded against the project that LAUNCHED it,
         which is not always the one open now: the runner holds one process per
         step for the whole orchestrator, so a training started in one project
-        can finish while another is open. A poll taken in that other window
-        records nothing there and says where the result went.
+        can finish while another is open. That finish is recorded on the
+        launching project by the first poll that sees it, whatever the open
+        project's own step says. Until 2026-10-29 only a poll whose open
+        project's step also read "running" recorded it, so a training polled
+        from any other project was never recorded and its Evaluate stayed
+        locked (the Coral Intel replicate, 2026-09-27). The poll records
+        nothing on the open project and says where the result went.
 
         A step the runner no longer holds at all (an orchestrator restart
         while it ran) is neither completed nor failed here: _survive_restart
@@ -7278,6 +7341,18 @@ def create_app():
             status["healthy"] = runner.health_check(port)
             status["port"] = port
 
+        if not status["running"] and status["exit_code"] is not None:
+            # The process is over, so its launch record is spent whoever
+            # reads it. Evaluate is left to its own record: it can be launched
+            # against a run the launching project does not own, and only that
+            # record knows whether the project may be credited at all. Every
+            # other step belongs to whoever pressed it.
+            launch = _take_step_launch(step)
+            if (step != EVALUATE_STEP and launch
+                    and launch.get("project_id") != str((current_project or {}).get("id") or "")):
+                _finish_for_owner(step, status, launch)
+                return jsonify(status)
+
         # Auto-detect CLI completion
         if current_project:
             s = str(step)
@@ -7288,15 +7363,6 @@ def create_app():
                     # holds no process for this step, which after a launch
                     # means the orchestrator was restarted under it.
                     _survive_restart(step, status, st.get("dir", ""))
-                    return jsonify(status)
-                launch = _take_step_launch(step)
-                # Evaluate is left to its own record: it can be launched
-                # against a run the launching project does not own, and only
-                # that record knows whether the project may be credited at
-                # all. Every other step belongs to whoever pressed it.
-                if (step != EVALUATE_STEP and launch
-                        and launch.get("project_id") != str(current_project.get("id") or "")):
-                    _finish_for_owner(step, status, launch)
                     return jsonify(status)
                 if status["exit_code"] == 0:
                     # An Evaluate run that scored a run the open project does
@@ -7347,11 +7413,16 @@ def create_app():
 
     @app.route("/api/step/<int:step>/done", methods=["POST"])
     def step_done(step):
-        """User marks an interactive (Flask) step as complete."""
+        """User marks an interactive (Flask) step as complete.
+
+        The sub-app is stopped and its launch record dropped: the step's
+        result is this press, so a later status poll from another project
+        must not read the stopped process's exit code as that step failing."""
         if current_project is None:
             return jsonify({"error": "No project loaded"}), 400
         # Kill the sub-app
         runner.kill(step)
+        _forget_step_launch(step)
         if step == 5:
             _sam3_mark_stopped("Step 5 marked done.")
         _vic_end_step(step, "success", notes="marked done via UI")
@@ -7794,7 +7865,12 @@ def create_app():
         """List Step 7 evaluation presets shipped in config/eval_presets/ (full
         path /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/
         github_repo/config/eval_presets/, resolved through
-        PRESET_DIRS["eval"])."""
+        PRESET_DIRS["eval"]).
+
+        One damaged file never takes out the listing, as in the Step 6
+        listing: a file that will not parse and one that parses to something
+        other than a mapping are each reported in place under its id, and a
+        `_meta` section that is not a mapping is treated as absent."""
         preset_dir = PRESET_DIRS.get("eval", "")
         out = []
         if os.path.isdir(preset_dir):
@@ -7809,7 +7885,13 @@ def create_app():
                 except Exception as e:
                     out.append({"id": fname, "error": f"parse error: {e}"})
                     continue
-                meta = data.get("_meta") or {}
+                if not isinstance(data, dict):
+                    out.append({"id": fname, "error": (
+                        f"parse error: a preset must be a mapping with _meta and "
+                        f"params sections, {fpath} holds {type(data).__name__}")})
+                    continue
+                raw_meta = data.get("_meta")
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
                 out.append({
                     "id": fname,
                     "name": meta.get("name") or fname,
@@ -7819,7 +7901,16 @@ def create_app():
 
     @app.route("/api/step/7/presets/<path:preset_id>")
     def step7_get_preset(preset_id):
-        """Return the parsed params dict for one Step 7 preset. preset_id is the filename."""
+        """Return the parsed params dict for one Step 7 preset.
+
+        preset_id is the file name WITH its extension (the same spelling
+        /api/step/7/presets lists).
+
+        The same two guards step6_get_preset carries, with the same messages:
+        a file that is not a mapping, and a `params` section that is not a
+        mapping, each answer a JSON error naming the file and what it holds;
+        an unusable `_meta` section is treated as absent, since the params
+        below it still load. The Evaluate panel reads `error` and shows it."""
         safe_name = os.path.basename(preset_id)
         if safe_name != preset_id:
             return jsonify({"error": "invalid preset id"}), 400
@@ -7833,8 +7924,19 @@ def create_app():
                 data = _y.safe_load(f) or {}
         except Exception as e:
             return jsonify({"error": f"parse error: {e}"}), 500
-        meta = data.get("_meta") or {}
-        params = data.get("params") or {}
+        if not isinstance(data, dict):
+            return jsonify({"error": (
+                f"parse error: a preset must be a mapping with _meta and params "
+                f"sections, {fpath} holds {type(data).__name__}")}), 500
+        raw_meta = data.get("_meta")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        raw_params = data.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return jsonify({"error": (
+                f"parse error: the params section of a preset must be a mapping of "
+                f"form field to value, {fpath} holds "
+                f"{type(raw_params).__name__}")}), 500
+        params = raw_params or {}
         return jsonify({
             "id": safe_name,
             "name": meta.get("name") or safe_name,
@@ -7897,7 +7999,10 @@ def create_app():
         "composite", task seg, the same item shape as
         /matrix/api/composites), then the Annotate Images sessions under
         <inprocess>/_standalone/ that hold an export (kind "standalone",
-        task seg, decision record 0006), then the staged box datasets under
+        task seg, decision record 0006), then the SAM3 box-to-seg
+        conversions under <inprocess>/_bbox/ (kind "bbox_seg", task seg;
+        scripts/_boxes/bbox_to_seg.py's output, offered here since
+        2026-10-29), then the staged box datasets under
         supporting_data/bbox_datasets (kind "bbox", task detect). A box row
         carries no mask count (n_masks is null): its labels are boxes.
 
@@ -7917,6 +8022,18 @@ def create_app():
                       for c in _list_composites()]
         # Decision record 0006: Annotate Images sessions are a training source.
         composites += [dict(c, usable_here=True, refusal="") for c in _list_standalone_exports()]
+        # A SAM3 box-to-seg conversion trains like any other segmentation
+        # source: before 2026-10-29 it could be built on the Bounding Boxes
+        # dashboard and then had nowhere to train from here. Reshaped like
+        # the boxes rows below: the labruns.py lister does not count mask
+        # lines or name the field "created_at", so both are filled in here
+        # the way _list_composites() and _list_standalone_exports() already
+        # do for their own rows.
+        composites += [{"kind": c["kind"], "task": c["task"], "name": c["name"], "path": c["path"],
+                        "created_at": c["built_at"], "n_images": c["n_images"],
+                        "n_masks": _count_polygon_lines(os.path.join(c["path"], "all_labels")),
+                        "labels": c["labels"], "usable_here": True, "refusal": ""}
+                       for c in _labruns.list_bbox_seg_sources(_inprocess_root())]
         boxes = [{"kind": "bbox", "task": "detect", "name": b["name"], "path": b["path"],
                   "created_at": b["built_at"], "n_images": b["n_images"], "n_masks": None,
                   "labels": b["labels"], "usable_here": not box_refusal,
@@ -8117,8 +8234,9 @@ def create_app():
         else:
             counted, n_labels, n_classes = _step6_outline_counts(path, include_ids)
             n_images, n_background, label_noun = len(counted), 0, "outlines"
+            step6_dir = current_project["steps"].get("6", {}).get("dir", "")
             rule, n_train, n_valid, n_test, warn = _step6_outline_split(
-                list(counted.keys()), pin_split, valid_ratio, test_ratio)
+                list(counted.keys()), pin_split, valid_ratio, test_ratio, step6_dir)
             approximate = True
         if warn:
             warnings.append(warn)

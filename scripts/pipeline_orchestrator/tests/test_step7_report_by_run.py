@@ -42,6 +42,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
+import contextlib
 import io
 import json
 import os
@@ -763,6 +764,140 @@ def test_the_shipped_evaluation_preset_offers_the_same_confidence():
         _close(fx)
 
 
+# ---------------------------------------------------------------------------
+# GET /api/step/7/presets and /api/step/7/presets/<id>: damaged recipe files
+# ---------------------------------------------------------------------------
+# The shipped evaluation preset folder, read before any test points it away.
+_SHIPPED_EVAL_PRESET_DIR = appmod.PRESET_DIRS.get("eval", "")
+_SHIPPED_EVAL_PRESET = "standard.yaml"
+# Valid YAML in each damaged shape the listing still renders as an option.
+_EVAL_PRESET_LIST = "- split: test\n- imgsz: 640\n"
+_EVAL_PRESET_BARE_STRING = "an evaluation preset written as one sentence\n"
+_EVAL_PRESET_LIST_PARAMS = "_meta:\n  name: List params\nparams:\n  - split\n  - test\n"
+_EVAL_PRESET_LIST_META = ("_meta:\n  - Standard\n  - for every run\n"
+                          "params:\n  split: test\n  conf_threshold: 0.001\n")
+# step6_get_preset's status for a damaged file; both panels answer alike.
+_DAMAGED_PRESET_STATUS = 500
+
+
+@contextlib.contextmanager
+def _eval_preset_dir(files):
+    """Point the evaluation preset folder at a temp dir holding the given files.
+
+    Parameters:
+        files: mapping of file name to file text.
+    Yields:
+        the temp folder. On exit the shipped folder is restored and the temp
+        folder removed, so a later test still reads standard.yaml.
+    """
+    tmp = tempfile.mkdtemp(prefix="step7_presets_", dir=_TMP_ROOT)
+    _FIXTURES.append(tmp)
+    was = appmod.PRESET_DIRS.get("eval", "")
+    try:
+        for name, text in files.items():
+            _write(os.path.join(tmp, name), text)
+        appmod.PRESET_DIRS["eval"] = tmp
+        yield tmp
+    finally:
+        appmod.PRESET_DIRS["eval"] = was
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _eval_listing(client):
+    """{id: entry} from GET /api/step/7/presets, with a status check."""
+    r = client.get("/api/step/7/presets")
+    check(r.status_code == 200, f"the listing answers 200, not {r.status_code}: {r.data[:200]!r}")
+    return {p.get("id"): p for p in (r.get_json() or {}).get("presets") or []}
+
+
+def _eval_fetch(client, preset_id):
+    """(status, body) of GET /api/step/7/presets/<id>; the body must be JSON."""
+    r = client.get(f"/api/step/7/presets/{preset_id}")
+    body = r.get_json(silent=True)
+    check(isinstance(body, dict),
+          f"fetching {preset_id} answers JSON, not {r.status_code} {r.data[:200]!r}")
+    return r.status_code, body
+
+
+def _check_not_a_mapping(file_text, type_name):
+    """A preset file that parses to type_name is reported by both routes, in
+    the words step6_get_preset uses, and the shipped preset beside it is
+    still listed."""
+    with _eval_preset_dir({"a_damaged.yaml": file_text,
+                           _SHIPPED_EVAL_PRESET: open(os.path.join(
+                               _SHIPPED_EVAL_PRESET_DIR, _SHIPPED_EVAL_PRESET)).read()}) as tmp:
+        client = appmod.create_app().test_client()
+        listed = _eval_listing(client)
+        entry = listed.get("a_damaged.yaml") or {}
+        want = (f"parse error: a preset must be a mapping with _meta and params sections, "
+                f"{os.path.join(tmp, 'a_damaged.yaml')} holds {type_name}")
+        check(entry.get("error") == want, f"the listing reports the damaged file in place: {entry}")
+        check("error" not in (listed.get(_SHIPPED_EVAL_PRESET) or {"error": "absent"}),
+              f"the healthy preset beside it is still listed: {listed}")
+        status, body = _eval_fetch(client, "a_damaged.yaml")
+        check(status == _DAMAGED_PRESET_STATUS and body.get("error") == want,
+              f"fetching it answers the same sentence: {status} {body}")
+        check("params" not in body, f"and hands the panel no params to apply: {body}")
+
+
+def test_a_list_shaped_evaluation_preset_is_reported_by_both_routes():
+    """A file holding a list used to reach .get() and answer a bare 500 from
+    both routes, which took the whole picker down."""
+    _check_not_a_mapping(_EVAL_PRESET_LIST, "list")
+
+
+def test_a_bare_string_evaluation_preset_is_reported_by_both_routes():
+    """A file holding one string is reported the same way, naming str."""
+    _check_not_a_mapping(_EVAL_PRESET_BARE_STRING, "str")
+
+
+def test_a_list_shaped_params_section_is_refused_not_applied():
+    """A params list would reach the panel as numeric keys and apply nothing,
+    in silence. The listing still offers the file; the fetch says why."""
+    with _eval_preset_dir({"a_list_params.yaml": _EVAL_PRESET_LIST_PARAMS}) as tmp:
+        client = appmod.create_app().test_client()
+        entry = _eval_listing(client).get("a_list_params.yaml") or {}
+        check(entry.get("name") == "List params" and "error" not in entry,
+              f"the listing offers it under its own name: {entry}")
+        status, body = _eval_fetch(client, "a_list_params.yaml")
+        want = (f"parse error: the params section of a preset must be a mapping of form "
+                f"field to value, {os.path.join(tmp, 'a_list_params.yaml')} holds list")
+        check(status == _DAMAGED_PRESET_STATUS and body.get("error") == want,
+              f"the fetch names the params section and what it holds: {status} {body}")
+        check("params" not in body, f"and hands the panel nothing to apply: {body}")
+
+
+def test_a_list_shaped_meta_section_still_loads_its_params():
+    """An unusable _meta costs the preset its name and description, not its
+    params, as in Step 6: both fall back to the file name and blank."""
+    with _eval_preset_dir({"a_list_meta.yaml": _EVAL_PRESET_LIST_META}):
+        client = appmod.create_app().test_client()
+        entry = _eval_listing(client).get("a_list_meta.yaml") or {}
+        check(entry == {"id": "a_list_meta.yaml", "name": "a_list_meta.yaml", "description": ""},
+              f"the listing names it by its file: {entry}")
+        status, body = _eval_fetch(client, "a_list_meta.yaml")
+        check(status == 200, f"fetching it succeeds: {status} {body}")
+        check(body.get("params") == {"split": "test", "conf_threshold": EVAL_CONF},
+              f"its params load whole: {body}")
+        check(body.get("name") == "a_list_meta.yaml" and body.get("description") == "",
+              f"name and description fall back: {body}")
+
+
+def test_the_shipped_standard_preset_reads_unchanged():
+    """standard.yaml is listed and fetched exactly as the file says."""
+    import yaml as _yaml
+    with open(os.path.join(_SHIPPED_EVAL_PRESET_DIR, _SHIPPED_EVAL_PRESET)) as fh:
+        doc = _yaml.safe_load(fh)
+    client = appmod.create_app().test_client()
+    entry = _eval_listing(client).get(_SHIPPED_EVAL_PRESET) or {}
+    check(entry == {"id": _SHIPPED_EVAL_PRESET, "name": doc["_meta"]["name"],
+                    "description": doc["_meta"]["description"]},
+          f"the listing entry is the file's own name and description: {entry}")
+    status, body = _eval_fetch(client, _SHIPPED_EVAL_PRESET)
+    check(status == 200 and body.get("params") == doc["params"],
+          f"the fetch hands back every param exactly: {status} {body}")
+
+
 def test_the_recommended_defaults_button_offers_the_same_confidence():
     """applyStep7Defaults() fills the field from EVAL_DEFAULTS, which must agree with the config."""
     with io.open(ORCHESTRATOR_JS, encoding="utf-8") as fh:
@@ -954,6 +1089,12 @@ if __name__ == "__main__":
     run(test_a_project_that_saved_the_old_cut_off_is_upgraded_when_it_opens)
     run(test_the_launch_takes_its_split_from_the_config)
     run(test_the_rounds_route_hands_back_what_a_score_was_measured_with)
+    print("GET /api/step/7/presets, damaged files:")
+    run(test_a_list_shaped_evaluation_preset_is_reported_by_both_routes)
+    run(test_a_bare_string_evaluation_preset_is_reported_by_both_routes)
+    run(test_a_list_shaped_params_section_is_refused_not_applied)
+    run(test_a_list_shaped_meta_section_still_loads_its_params)
+    run(test_the_shipped_standard_preset_reads_unchanged)
 
     leftovers = [p for p in _FIXTURES if os.path.exists(p)]
     if leftovers:

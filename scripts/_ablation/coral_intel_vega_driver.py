@@ -661,12 +661,16 @@ class Driver:
     def record_finish(self, status: dict[str, Any]) -> dict[str, Any]:
         """Poll once more with this project open, so VEGA records the finish.
 
-        VEGA writes a finished training into a project (step 6 completed,
-        Evaluate unlocked) only on a status poll made while that project is
-        the open one; a poll made while another project is open records
-        nothing (found 2026-09-27, when the replicate's Evaluate stayed
-        locked). The runner keeps the finished process's exit code, so a
-        second poll here still sees it. The previous project is handed back.
+        Until 2026-10-29 VEGA wrote a finished training into a project (step 6
+        completed, Evaluate unlocked) only on a status poll made while that
+        project was the open one, so a poll made while another project was
+        open recorded nothing (found 2026-09-27, when the replicate's Evaluate
+        stayed locked). A VEGA started since then records it on the first
+        poll whichever project is open, and this second poll finds the step
+        already completed and records nothing twice; it stays for a VEGA
+        still running the older code. The runner keeps the finished
+        process's exit code, so a second poll here still sees it. The
+        previous project is handed back.
         """
         previous = self.client.open_project_dir()
         self.client.open_project(self.project_dir)

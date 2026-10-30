@@ -20,6 +20,13 @@ Covered here:
                polling its own launch still completes normally; a launch
                record left by an earlier press that nobody polled is not read
                as the owner of a later process.
+  ANY STEP     the launching project is credited whatever the open project's
+               own step says: a training that finishes while another project
+               is open (its Train step not running) completes the launcher's
+               Train step and unlocks its Evaluate, a failure is recorded
+               there too, a finish polled with no project open still reaches
+               its owner, and a step marked done by hand is never read back
+               as a failure by a later poll.
   RESTART      a step whose process the runner no longer holds is neither
                completed nor failed; the kernel is consulted for the process
                and the poll reports what is actually known.
@@ -45,6 +52,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
+import copy
 import json
 import os
 import shutil
@@ -107,6 +115,11 @@ _TMP_ROOT = os.environ.get("TMPDIR") or tempfile.gettempdir()
 # one. The stand-in process below never runs; only its pid is read.
 FAKE_PID = 987654321
 STEP = 1
+# The Train step and the Evaluate step it unlocks, as project.json keys them.
+TRAIN_STEP = 6
+EVALUATE_KEY = "7"
+# What a stopped sub-app's process reports: killed by SIGTERM.
+SIGTERM_EXIT = -15
 
 
 def check(cond, msg):
@@ -188,9 +201,35 @@ def _saved(state):
         return json.load(fh)
 
 
+def _saved_bytes(state):
+    """project.json's exact bytes, for an untouched-on-disk check."""
+    with open(os.path.join(state["project_dir"], "project.json"), "rb") as fh:
+        return fh.read()
+
+
+def _start_training(owner, returncode=0):
+    """Leave what Start Training in `owner` leaves, then let the process end.
+
+    The launch route is not driven: its dataset preflight needs a real
+    export. The marks it makes are made directly instead: the owner's Train
+    step reads running on disk with Evaluate and Inference still locked, the
+    runner holds a stand-in process for the Train step that has already
+    exited with `returncode`, and the launch record names the owner.
+    """
+    steps = owner["steps"]
+    steps[str(TRAIN_STEP)]["status"] = "running"
+    for key in (EVALUATE_KEY, "8"):
+        steps[key]["status"] = "locked"
+    pm.save_project(owner)
+    appmod.current_project = owner
+    appmod.runner.processes[TRAIN_STEP] = _FinishedProcess(FAKE_PID, returncode)
+    appmod._remember_step_launch(TRAIN_STEP, FAKE_PID)
+
+
 def _reset_module_state():
     appmod.current_project = None
     appmod.runner.processes.pop(STEP, None)
+    appmod.runner.processes.pop(TRAIN_STEP, None)
     appmod._step_launches.clear()
 
 
@@ -312,6 +351,105 @@ def test_a_stale_launch_record_is_not_read_as_the_owner():
 
 
 # ---------------------------------------------------------------------------
+# ANY STEP: the launcher is credited whatever the open project's step says
+# ---------------------------------------------------------------------------
+
+def test_a_training_that_finishes_while_another_project_is_open_is_recorded_there():
+    """The 2026-09-27 case: start Train in A, open B, let it finish, poll.
+    B's Train step reads pending, as a real second project's does."""
+    a, tmp_a = _make_project("owner")
+    b, tmp_b = _make_project("bystander")
+    client = appmod.create_app().test_client()
+    try:
+        _start_training(a)
+        b_disk, b_memory = _saved_bytes(b), copy.deepcopy(b)
+        appmod.current_project = b
+
+        r = client.get(f"/api/step/{TRAIN_STEP}/status")
+        data = r.get_json() or {}
+        check(r.status_code == 200, f"status {r.status_code}: {data}")
+        check(data.get("completed") is False,
+              f"the open project did no work, so nothing completed here: {data}")
+        note = " ".join(data.get("warnings") or [])
+        check("owner" in note, f"the poll names the project the result went to: {note!r}")
+
+        owner_steps = _saved(a)["steps"]
+        check(owner_steps[str(TRAIN_STEP)]["status"] == "completed",
+              f"the launching project's Train step is completed: {owner_steps[str(TRAIN_STEP)]}")
+        check(owner_steps[EVALUATE_KEY]["status"] == "pending",
+              f"and its Evaluate is unlocked: {owner_steps[EVALUATE_KEY]}")
+        check(_saved_bytes(b) == b_disk, "the open project's project.json is byte for byte unchanged")
+        check(b == b_memory, "and so is the open project in memory")
+
+        finished_at = owner_steps[str(TRAIN_STEP)].get("completed_at")
+        again = client.get(f"/api/step/{TRAIN_STEP}/status").get_json() or {}
+        check(_saved(a)["steps"][str(TRAIN_STEP)].get("completed_at") == finished_at,
+              f"a second poll records nothing twice: {again}")
+        check(_saved_bytes(b) == b_disk, "and still leaves the open project alone")
+    finally:
+        _close(tmp_a, tmp_b)
+
+
+def test_a_training_that_fails_while_another_project_is_open_is_recorded_there():
+    a, tmp_a = _make_project("owner")
+    b, tmp_b = _make_project("bystander")
+    client = appmod.create_app().test_client()
+    try:
+        _start_training(a, returncode=1)
+        b_disk = _saved_bytes(b)
+        appmod.current_project = b
+
+        data = client.get(f"/api/step/{TRAIN_STEP}/status").get_json() or {}
+        check(data.get("completed") is False, f"nothing completed for the open project: {data}")
+        owner_steps = _saved(a)["steps"]
+        check(owner_steps[str(TRAIN_STEP)]["status"] == "error",
+              f"the failure is recorded on the launching project: {owner_steps[str(TRAIN_STEP)]}")
+        check(owner_steps[EVALUATE_KEY]["status"] == "locked",
+              f"and a failed training unlocks nothing: {owner_steps[EVALUATE_KEY]}")
+        check(_saved_bytes(b) == b_disk, "the open project is untouched on disk")
+    finally:
+        _close(tmp_a, tmp_b)
+
+
+def test_a_finish_polled_with_no_project_open_reaches_its_owner():
+    a, tmp_a = _make_project("owner")
+    client = appmod.create_app().test_client()
+    try:
+        _start_training(a)
+        appmod.current_project = None
+
+        data = client.get(f"/api/step/{TRAIN_STEP}/status").get_json() or {}
+        check(data.get("completed") is False, f"no open project is credited: {data}")
+        owner_steps = _saved(a)["steps"]
+        check(owner_steps[str(TRAIN_STEP)]["status"] == "completed"
+              and owner_steps[EVALUATE_KEY]["status"] == "pending",
+              f"the owner's Train step completes and its Evaluate unlocks: {owner_steps}")
+    finally:
+        _close(tmp_a)
+
+
+def test_a_step_marked_done_is_never_read_back_as_a_failure():
+    """Done stops the sub-app, which then reports a SIGTERM exit code. A later
+    poll from another project must not record that code as the step failing."""
+    a, tmp_a = _make_project("owner")
+    b, tmp_b = _make_project("bystander")
+    client = appmod.create_app().test_client()
+    try:
+        _launch(client, a, returncode=SIGTERM_EXIT)
+        r = client.post(f"/api/step/{STEP}/done")
+        check(r.status_code == 200, f"Done is accepted: {r.status_code} {r.get_json()}")
+        check(_saved(a)["steps"][str(STEP)]["status"] == "completed", "Done completes the step")
+        appmod.current_project = b
+
+        data = client.get(f"/api/step/{STEP}/status").get_json() or {}
+        check(_saved(a)["steps"][str(STEP)]["status"] == "completed",
+              f"a later poll from another project leaves it completed: {data}")
+        check(not data.get("warnings"), f"and names no other project: {data}")
+    finally:
+        _close(tmp_a, tmp_b)
+
+
+# ---------------------------------------------------------------------------
 # RESTART
 # ---------------------------------------------------------------------------
 
@@ -399,6 +537,11 @@ if __name__ == "__main__":
     run(test_a_project_polling_its_own_launch_completes_normally)
     run(test_an_unwritable_owner_is_reported_and_nothing_is_recorded)
     run(test_a_stale_launch_record_is_not_read_as_the_owner)
+    print("ANY STEP:")
+    run(test_a_training_that_finishes_while_another_project_is_open_is_recorded_there)
+    run(test_a_training_that_fails_while_another_project_is_open_is_recorded_there)
+    run(test_a_finish_polled_with_no_project_open_reaches_its_owner)
+    run(test_a_step_marked_done_is_never_read_back_as_a_failure)
     print("RESTART:")
     run(test_a_restart_never_marks_a_running_step_as_failed)
     run(test_a_finished_train_run_is_stamped_with_its_split_at_completion)

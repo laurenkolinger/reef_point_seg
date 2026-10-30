@@ -192,6 +192,13 @@ def composite_root(inprocess_root):
     return os.path.join(inprocess_root, "_composite")
 
 
+def bbox_seg_root(inprocess_root):
+    """Where scripts/_boxes/bbox_to_seg.py writes a staged box dataset's
+    boxes converted to SAM3 polygons: <inprocess>/_bbox, a sibling of
+    _composite in the same on-disk shape."""
+    return os.path.join(inprocess_root, "_bbox")
+
+
 def inference_root(inprocess_root):
     return os.path.join(models_root(inprocess_root), "_inference")
 
@@ -284,11 +291,23 @@ def _mtime_stamp(path):
 
 # ── Training sources ─────────────────────────────────────────────────────
 
-def list_composite_sources(inprocess_root):
-    """Composite YOLO-seg exports under <inprocess>/_composite. Same discovery
-    rule the orchestrator's Step 6 source select uses: a directory holding
-    data.yaml whose real path stays inside the composite root."""
-    root = composite_root(inprocess_root or "")
+def _list_yaml_dir_sources(root, kind, built_at_for=None):
+    """Every data.yaml-bearing export directly under ``root``, in the shape
+    the Step 6 source picker and list_sources share.
+
+    Parameters:
+        root: the folder each export sits directly under.
+        kind: recorded on every entry's "kind" ("composite" or "bbox_seg");
+            "task" is always "seg", since both are segmentation sources.
+        built_at_for: called with one export's directory, returning its
+            build timestamp or '' when it has none; None (the default) never
+            calls it. Either way, '' falls back to data.yaml's own mtime.
+    Returns:
+        Entries in name order: {kind, task, name, path, labels, n_images,
+        built_at}. [] when root does not exist. An export whose real path
+        escapes root (a symlink out) is skipped, the same containment check
+        the Step 6 launch applies before training from it.
+    """
     if not os.path.isdir(root):
         return []
     real_root = os.path.realpath(root)
@@ -300,14 +319,9 @@ def list_composite_sources(inprocess_root):
             continue
         if not os.path.realpath(d).startswith(real_root + os.sep):
             continue
-        built_at = ""
-        try:
-            with open(os.path.join(d, "composite.json")) as fh:
-                built_at = str((json.load(fh) or {}).get("created_at") or "")[:19]
-        except Exception:
-            built_at = ""
+        built_at = built_at_for(d) if built_at_for else ""
         out.append({
-            "kind": "composite",
+            "kind": kind,
             "task": "seg",
             "name": name,
             "path": d,
@@ -316,6 +330,40 @@ def list_composite_sources(inprocess_root):
             "built_at": built_at or _mtime_stamp(yaml_path),
         })
     return out
+
+
+def _composite_built_at(d):
+    """composite.json's created_at ('' when absent or unreadable), so a
+    composite's listed build time agrees with the matrix blueprint that
+    wrote it."""
+    try:
+        with open(os.path.join(d, "composite.json")) as fh:
+            return str((json.load(fh) or {}).get("created_at") or "")[:19]
+    except Exception:
+        return ""
+
+
+def list_composite_sources(inprocess_root):
+    """Composite YOLO-seg exports under <inprocess>/_composite. Same discovery
+    rule the orchestrator's Step 6 source select uses: a directory holding
+    data.yaml whose real path stays inside the composite root."""
+    return _list_yaml_dir_sources(composite_root(inprocess_root or ""), "composite",
+                                  built_at_for=_composite_built_at)
+
+
+def list_bbox_seg_sources(inprocess_root):
+    """SAM3 box-to-seg conversions under <inprocess>/_bbox
+    (scripts/_boxes/bbox_to_seg.py's output): a staged detection dataset's
+    boxes converted to polygons, written in the same on-disk shape as a
+    composite (all_images/, all_labels/, data.yaml, manifest.csv), so it
+    trains from the Train + Infer dashboard exactly as a composite does.
+    Before 2026-10-29 a converted set had no training consumer at all: it
+    could be built on the Bounding Boxes dashboard and then had nowhere to
+    train from here. built_at is manifest.csv's own mtime: bbox_to_seg.py
+    records no build timestamp of its own."""
+    return _list_yaml_dir_sources(
+        bbox_seg_root(inprocess_root or ""), "bbox_seg",
+        built_at_for=lambda d: _mtime_stamp(os.path.join(d, "manifest.csv")))
 
 
 def list_bbox_sources(bbox_root):
@@ -358,7 +406,8 @@ def list_bbox_sources(bbox_root):
 
 
 def list_sources(inprocess_root, bbox_root):
-    return list_composite_sources(inprocess_root) + list_bbox_sources(bbox_root)
+    return (list_composite_sources(inprocess_root) + list_bbox_seg_sources(inprocess_root)
+            + list_bbox_sources(bbox_root))
 
 
 def validate_composite_source(source_dir):

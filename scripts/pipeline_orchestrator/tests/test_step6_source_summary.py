@@ -337,6 +337,53 @@ def test_outline_pin_split_zero_is_random_with_no_warning():
                   f"sentence: {split['sentence']!r}")
 
 
+def test_outline_transect_degraded_manifest_warns_before_auto_upgrading():
+    """A project whose own split degraded to random because transect 5 or 6
+    had no labeled image, now looking at a source that has both: the real
+    Train run would auto-upgrade it and re-draw every photo into the clean
+    transect split (pinned_split.can_auto_upgrade), so the preview says so
+    even though the split it shows already reads clean on this source."""
+    with _Roots() as roots:
+        images = {
+            "clip_T105.jpg": [0], "clip_T205.jpg": [0], "clip_T310.jpg": [0], "clip_T410.jpg": [0],
+            "clip_T512.jpg": [0], "clip_T601.jpg": [0],
+        }
+        src = _make_outline_source(roots.composite, "set_upgrade", images)
+        with _project_client() as client:
+            dataset_dir = os.path.join(appmod.current_project["steps"]["6"]["dir"], "dataset")
+            os.makedirs(dataset_dir, exist_ok=True)
+            with open(os.path.join(dataset_dir, "split_manifest.json"), "w") as f:
+                json.dump({"holdout_mode": "transect-degraded"}, f)
+
+            status, data = _get_summary(client, source_dir=src)
+            check(status == 200, f"status {status}: {data}")
+            check(data["split"]["rule"] == "transect", f"the source itself splits clean: {data['split']}")
+            check(data["warnings"] and "re-draw every photo" in data["warnings"][0],
+                  f"the auto-upgrade is named before it happens: {data['warnings']}")
+
+
+def test_outline_transect_mode_manifest_carries_no_upgrade_warning():
+    """The same source and project, but the project's own manifest already
+    reads holdout_mode=transect (not degraded): nothing to upgrade, so no
+    warning, proving the check is not satisfied by a manifest merely
+    existing."""
+    with _Roots() as roots:
+        images = {
+            "clip_T105.jpg": [0], "clip_T205.jpg": [0], "clip_T310.jpg": [0], "clip_T410.jpg": [0],
+            "clip_T512.jpg": [0], "clip_T601.jpg": [0],
+        }
+        src = _make_outline_source(roots.composite, "set_clean", images)
+        with _project_client() as client:
+            dataset_dir = os.path.join(appmod.current_project["steps"]["6"]["dir"], "dataset")
+            os.makedirs(dataset_dir, exist_ok=True)
+            with open(os.path.join(dataset_dir, "split_manifest.json"), "w") as f:
+                json.dump({"holdout_mode": "transect"}, f)
+
+            status, data = _get_summary(client, source_dir=src)
+            check(status == 200, f"status {status}: {data}")
+            check(data["warnings"] == [], f"a clean manifest carries no upgrade warning: {data}")
+
+
 def test_outline_include_classes_filtering():
     """An image counts only when it has at least one line of an included
     class; classes.txt/data.yaml's own name count is restricted the same
@@ -635,6 +682,8 @@ if __name__ == "__main__":
     run(test_outline_transect_rule)
     run(test_outline_random_fallback_when_no_transect_5_or_6)
     run(test_outline_pin_split_zero_is_random_with_no_warning)
+    run(test_outline_transect_degraded_manifest_warns_before_auto_upgrading)
+    run(test_outline_transect_mode_manifest_carries_no_upgrade_warning)
     run(test_outline_include_classes_filtering)
     run(test_outline_image_with_no_label_is_excluded)
     run(test_outline_hostile_basenames)

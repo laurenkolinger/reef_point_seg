@@ -54,8 +54,8 @@ import yaml
 _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
-from detect_dataset import (SPLIT_FINGERPRINT_SCHEME, set_aside_images,  # noqa: E402
-                            split_fingerprint)
+from detect_dataset import (SPLIT_FINGERPRINT_SCHEME, refuse_pins_for_absent_images,  # noqa: E402
+                            set_aside_images, split_fingerprint)
 from _superseded import stamp_now  # noqa: E402
 
 # Atlantic Standard Time, fixed UTC-4, no daylight saving.
@@ -443,21 +443,42 @@ def build_manifest(holdout_mode: str, val_transects: set[int], test_transects: s
     return m
 
 
-def replay_manifest(manifest, images, val_transects, test_transects):
+def replay_manifest(manifest, images, val_transects, test_transects, manifest_path, src_dir):
     """Rule 1: rebuild pins honoring every existing manifest entry; images
     not yet in the manifest get assigned per the manifest's own holdout_mode.
-    Returns (pins, warned_missing) where warned_missing lists manifest
-    basenames absent from src (skipped, never reassigned)."""
+
+    Parameters: manifest_path and src_dir are passed through to
+    refuse_pins_for_absent_images so a refusal names the manifest file and
+    the staged export it was built against.
+
+    Returns pins, {basename: split}, with every prior pin kept exactly as
+    the manifest recorded it.
+
+    Raises ValueError (via refuse_pins_for_absent_images) when holdout_mode
+    is not 'transect' and a pinned photo is no longer among `images`:
+    deleted, or renamed to a name the manifest never pinned. Before
+    2026-10-29 that photo was dropped with a run-log WARNING only, and under
+    the three random modes (adopted-random, pinned-random,
+    transect-degraded) a renamed photo's new name then counted as new and
+    was assigned to train, so a held-out frame could move into training in
+    silence. Transect mode re-derives every split from the transect number
+    in the name, so a renamed photo's new name lands in the same split its
+    old name would have and a deleted photo is simply absent from the built
+    dataset; neither can move a held-out frame into training there, so a
+    missing pin under transect mode is still only reported, as before.
+    """
     prior_pins = manifest.get('pinned', {})
     holdout_mode = manifest.get('holdout_mode', 'transect')
     image_set = set(images)
+    if holdout_mode != 'transect':
+        refuse_pins_for_absent_images(prior_pins, images, manifest_path, src_dir,
+                                      from_project=True)
     pins = {}
-    warned_missing = []
     for basename, split in prior_pins.items():
         if basename in image_set:
             pins[basename] = split
         else:
-            warned_missing.append(basename)
+            print(f"WARNING: pinned image '{basename}' missing from --src; skipped (not reassigned)")
     new_images = [img for img in images if img not in pins]
     for img in new_images:
         if holdout_mode == 'transect':
@@ -471,7 +492,7 @@ def replay_manifest(manifest, images, val_transects, test_transects):
         else:
             # adopted-random / pinned-random / transect-degraded: new frames -> train
             pins[img] = 'train'
-    return pins, warned_missing
+    return pins
 
 
 def can_auto_upgrade(manifest, images, val_transects, test_transects):
@@ -696,11 +717,14 @@ def main(argv: list[str] | None = None) -> int:
                 pins = assign_degrade_random(images, args.valid, args.test, args.random_state)
                 holdout_mode = 'transect-degraded'
         else:
-            pins, warned_missing = replay_manifest(manifest, images, val_transects, test_transects)
+            try:
+                pins = replay_manifest(manifest, images, val_transects, test_transects,
+                                       manifest_path, src_dir)
+            except ValueError as e:
+                print(f"ERROR: {e}")
+                sys.exit(2)
             holdout_mode = manifest.get('holdout_mode', 'transect')
             created_at = manifest.get('created_at')
-            for w in warned_missing:
-                print(f"WARNING: pinned image '{w}' missing from --src; skipped (not reassigned)")
             degrade_warning = manifest.get('degrade_warning')
     else:
         legacy = existing_split_basenames(out_dir)
