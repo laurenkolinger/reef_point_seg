@@ -223,6 +223,11 @@
     elGrid.hidden = isEmpty;
   }
 
+  // Restoring the four saved filters (restoreFilters, below) happens only
+  // once, on the very first load; a later rescan must never overwrite a
+  // filter the reader is still mid-edit on.
+  var filtersRestored = false;
+
   function boot() {
     // mount-aware generated stamp
     if (DATA.generated_at) {
@@ -245,6 +250,16 @@
     DATA.labels.forEach(function (lbl) {
       visibleLabels[lbl] = (lbl in prev) ? prev[lbl] : true;
     });
+
+    // Restore the search text, outcome, isolated project and hidden label
+    // columns a prior visit saved (mx.filters), once, before the labels
+    // and project controls build and the first render reads them
+    // (registry window design spec section 3, rule 7: filters remember
+    // themselves per browser and survive a refresh).
+    if (!filtersRestored) {
+      filtersRestored = true;
+      restoreFilters();
+    }
 
     buildHeadline();
     buildLabelControls();
@@ -531,13 +546,61 @@
     updateClearFilters(q, outcome, pid);
   }
 
+  // The four Matrix-tab filters, remembered per browser under one JSON
+  // blob so they survive a refresh (registry window design spec section 3,
+  // rule 7). Read back once by restoreFilters() in boot(); written (and
+  // dropped) by updateClearFilters() below, the one place all four are
+  // already computed on every render.
+  var LS_FILTERS = 'mx.filters';
+
+  // Apply a prior visit's saved search text, outcome, isolated project and
+  // hidden label columns, if any. Called once, before the first render, so
+  // every value it touches (elSearch, elOutcome, projectFilter,
+  // visibleLabels) is still at its just-computed default. A hidden label
+  // the current dataset no longer has is ignored, never recreated; an
+  // outcome value that is not one of the select's own options is ignored
+  // too (the select simply keeps its default when the assignment does not
+  // match an <option>).
+  function restoreFilters() {
+    var saved = null;
+    try { saved = JSON.parse(localStorage.getItem(LS_FILTERS)); } catch (e) { saved = null; }
+    if (!saved || typeof saved !== 'object') return;
+    if (typeof saved.q === 'string') elSearch.value = saved.q;
+    if (typeof saved.outcome === 'string') {
+      elOutcome.value = saved.outcome;
+      if (elOutcome.value !== saved.outcome) elOutcome.value = 'all';
+    }
+    if (typeof saved.pid === 'string') projectFilter = saved.pid;
+    if (saved.hidden && typeof saved.hidden === 'object') {
+      Object.keys(saved.hidden).forEach(function (lbl) {
+        if (saved.hidden[lbl] && lbl in visibleLabels) visibleLabels[lbl] = false;
+      });
+    }
+  }
+
   // Clear filters shows only while a filter is doing something: search
-  // text, a non-default outcome or project, or a hidden label column.
+  // text, a non-default outcome or project, or a hidden label column. The
+  // same four values go into mx.filters whenever one of them is active,
+  // and the key is dropped the moment none is, so clearFilters() below
+  // needs no removal step of its own: it resets to the defaults and
+  // re-renders, and this function removes the key on that render like any
+  // other.
   function updateClearFilters(q, outcome, pid) {
     if (!elClearFilters) return;
-    var hiddenLabel = DATA.labels.some(function (lbl) { return visibleLabels[lbl] === false; });
+    var hidden = {};
+    var hiddenLabel = false;
+    DATA.labels.forEach(function (lbl) {
+      if (visibleLabels[lbl] === false) { hidden[lbl] = true; hiddenLabel = true; }
+    });
     var active = !!q || outcome !== 'all' || pid !== 'all' || hiddenLabel;
     elClearFilters.hidden = !active;
+    try {
+      if (active) {
+        localStorage.setItem(LS_FILTERS, JSON.stringify({ q: q, outcome: outcome, pid: pid, hidden: hidden }));
+      } else {
+        localStorage.removeItem(LS_FILTERS);
+      }
+    } catch (e) { /* storage blocked */ }
   }
 
   // Reset every Matrix-tab filter to its default and re-render.

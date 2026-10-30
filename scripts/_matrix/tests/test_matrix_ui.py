@@ -342,13 +342,44 @@ def test_contract_routes():
     check("e.key !== 'Enter' && e.key !== ' '" in main, "Enter and Space activate a cell")
     check("window.MatrixStats.activate()" in main, "matrix.js activates the stats view")
     check("'mx.tab'" in main, "tab choice remembered in localStorage (mx.tab)")
+    check("'mx.filters'" in main, "filter choices remembered in localStorage (mx.filters)")
     check("elTbody.addEventListener('mouseover'" in main and "function popoverHtml" in main,
           "existing hover popover kept")
 
 
 # ── 6b. review fixes (2026-08-26 wf2 findings M1/M2/L1-L8) ──────────
-def _order(src, *needles):
-    """True when every needle occurs and in the given order."""
+def _order(src, *needles, within=None):
+    """Check that each needle occurs in src, in the given order.
+
+    Parameters:
+        src: the file text to search.
+        *needles: substrings that must each occur, in this order; every
+            needle after the first must be found strictly after the
+            previous match.
+        within: optional name of a top-level JS function (one declared
+            as "function <within>(..." at the file's base two-space
+            indent). When given, src is first cut down to that one
+            function's own body: from its signature to the next sibling
+            function at the same indent, or to its own closing brace,
+            whichever text comes first. Without it, a needle may match
+            anywhere in src, including inside an unrelated function that
+            happens to carry similar text later in the file (T20260903-
+            140605: a check pinned to createTrainingProject was silently
+            passing against a later, unrelated function in
+            matrix_stats.js, because the needles alone did not anchor the
+            search to the one function the check names).
+
+    Returns:
+        True when every needle is found in order inside the searched
+        text; False when a needle is missing or out of order, or when
+        `within` names a function absent from src.
+    """
+    if within is not None:
+        start = src.find("function " + within + "(")
+        if start < 0:
+            return False
+        m = re.search(r"\n  function \w+\(|\n  \}", src[start + 1:])
+        src = src[start:start + 1 + m.start()] if m else src[start:]
     pos = -1
     for n in needles:
         i = src.find(n, pos + 1)
@@ -356,6 +387,35 @@ def _order(src, *needles):
             return False
         pos = i
     return True
+
+
+def test_order_within():
+    """Pin the within= anchor added to _order() for T20260903-140605: a
+    needle must be found only inside the named function, never inside a
+    different function elsewhere in the same source that happens to carry
+    similar text (the exact failure mode the TODO entry named)."""
+    src = (
+        "  function first() {\n"
+        "    var x = 1;\n"
+        "    doThing();\n"
+        "  }\n"
+        "\n"
+        "  function second() {\n"
+        "    var x = 1;\n"
+        "    doThing();\n"
+        "    onlyHere();\n"
+        "  }\n"
+    )
+    check(_order(src, "var x = 1;", "doThing();", within="first"),
+          "within scopes a match that is genuinely inside the named function")
+    check(not _order(src, "var x = 1;", "onlyHere();", within="first"),
+          "within refuses a needle that only occurs in a different function (the bug this fixes)")
+    check(_order(src, "var x = 1;", "onlyHere();", within="second"),
+          "within finds the same needle once scoped to the function that actually has it")
+    check(not _order(src, "var x = 1;", within="nope"),
+          "within returns False, not a crash, for a function name absent from src")
+    check(_order(src, "function first() {", "function second() {"),
+          "without within, _order still matches anywhere in src (default behavior unchanged)")
 
 
 def test_review_fixes():
@@ -394,13 +454,14 @@ def test_review_fixes():
     # L1: ledger-only sources get a project card.
     check("ledger_only: true" in cell and "s.name || s.project_id" in cell, "L1: ledger-only source becomes a card named from the source")
     check("no segmentation data for this image" in cell, "L1: ledger-only card carries the note")
-    check(_order(cell, "var all = ps.concat(ledgerOnly);", "all.forEach(function (p) {", "'Open project folder'", "'Copy path'"),
+    check(_order(cell, "var all = ps.concat(ledgerOnly);", "all.forEach(function (p) {", "'Open project folder'", "'Copy path'",
+                 within="renderProjects"),
           "L1: ledger-only cards keep Open project folder and Copy path")
     # L2: prefer button reset before any early return; prefer() reports no project.
     check("function resetPrefer(" in cell and "el.prefer.textContent = 'Use these masks';" in cell, "L2: resetPrefer helper")
-    check(_order(cell, "function renderMasks() {", "resetPrefer();", "if (!p) return;"),
+    check(_order(cell, "function renderMasks() {", "resetPrefer();", "if (!p) return;", within="renderMasks"),
           "L2: renderMasks resets the button before its early return")
-    check(_order(cell, "function open(image, label", "resetPrefer();", "var seq = ++S.reqSeq;"),
+    check(_order(cell, "function open(image, label", "resetPrefer();", "var seq = ++S.reqSeq;", within="open"),
           "L2: open() resets the button before fetching")
     check("No project holds this image, so there are no masks to choose." in cell, "L2: prefer() reports a missing project")
     # L3 UI: stale preference.
@@ -522,7 +583,7 @@ def test_quality_sweep_task5():
           "Open in pipeline confirms with the pinned wording")
     check("project_dir=" in cell and "window.open(url, 'reefpointseg_orchestrator')" in cell,
           "Open in pipeline opens the orchestrator's ?project_dir= auto-open route")
-    check(_order(cell, "function openInPipeline(p) {", "window.confirm(", "window.open("),
+    check(_order(cell, "function openInPipeline(p) {", "window.confirm(", "window.open(", within="openInPipeline"),
           "the confirm runs before the window opens")
 
     # Every new control still carries a tooltip (spot checks beyond the
@@ -738,7 +799,7 @@ def test_task_i_composite_linkage():
     # sits later in the file. Re-pinned so the check demonstrates what it
     # claims to.)
     check(_order(stats, "function createTrainingProject(c, btn, note) {", "var by = getTrainBy();",
-                 "el.trainBy.focus();", "saveTrainBy();"),
+                 "el.trainBy.focus();", "saveTrainBy();", within="createTrainingProject"),
           "create-project reuses its own dedicated initials field (getTrainBy/saveTrainBy)")
     # Fix round 1: the shared #mx-stats-by/#mx-by field is looser (maxlength
     # 8, digits allowed, used by Build training set and the drawer's Use
@@ -751,12 +812,14 @@ def test_task_i_composite_linkage():
     check("var TRAIN_INITIALS_RE = /^[A-Za-z]{1,4}$/;" in stats,
           "create-project pre-flights against the route's exact 1-4-letter pattern")
     check(_order(stats, "function createTrainingProject(c, btn, note) {", "var by = getTrainBy();",
-                 "if (!by)", "if (!TRAIN_INITIALS_RE.test(by)) {", "saveTrainBy();", "postJson('/api/composite/create-project'"),
+                 "if (!by)", "if (!TRAIN_INITIALS_RE.test(by)) {", "saveTrainBy();", "postJson('/api/composite/create-project'",
+                 within="createTrainingProject"),
           "the pre-flight regex check runs after the empty check and before saveTrainBy()/the POST")
     check("Training projects need 1 to 4 letter initials (they go into the folder name)" in stats,
           "pre-flight failure shows the pinned inline message")
     check(_order(stats, "if (!TRAIN_INITIALS_RE.test(by)) {", "el.trainBy.focus();",
-                 "'Training projects need 1 to 4 letter initials (they go into the folder name)'", "return;"),
+                 "'Training projects need 1 to 4 letter initials (they go into the folder name)'", "return;",
+                 within="createTrainingProject"),
           "a regex mismatch focuses the initials field and returns without posting")
     check("function getBy() { return (el.by.value || '').trim().toUpperCase().slice(0, 8); }" in stats,
           "the shared field itself keeps its own looser rule (maxlength 8, no letters-only trim)")
@@ -815,7 +878,8 @@ def test_task_i_composite_linkage():
     # duplicate assertion, not a distinct one.
     check("Per-cell membership cannot be derived from the /api/composites listing" in cell,
           "code comment records why this never guesses from the composites listing")
-    check("renderTrainSets();" in cell and _order(cell, "renderTabs();", "renderProjects();", "renderTrainSets();"),
+    check("renderTrainSets();" in cell and _order(cell, "renderTabs();", "renderProjects();", "renderTrainSets();",
+                                                   within="renderAll"),
           "renderAll() calls renderTrainSets alongside the other per-cell renders")
     check(".mx-cell-composites" in css, "drawer line gets its own CSS rule")
 
@@ -1010,6 +1074,30 @@ def test_task7b_attention():
         check("cellAt(" in body, "copyCsv resolves the true outcome via cellAt() (fix round 1)")
         check("dataset.outcome" not in body, "copyCsv no longer reads dataset.outcome (fix round 1)")
 
+    # T20260903-144607 (registry window design spec section 3, rule 7): the
+    # four Matrix-tab filters (search, outcome, isolated project, hidden
+    # labels) persist across a refresh under mx.filters, restored once in
+    # boot() before the first render and dropped once Clear filters resets
+    # everything to its default.
+    check("var LS_FILTERS = 'mx.filters';" in matrix_js, "filters key named (mx.filters)")
+    check("function restoreFilters(" in matrix_js, "a dedicated restore function reads the saved filters")
+    check(_order(matrix_js, "if (!filtersRestored) {", "filtersRestored = true;", "restoreFilters();", "buildHeadline();"),
+          "boot() restores filters once, before the first render")
+    m = re.search(r"function restoreFilters\(\) \{(.*?)\n  \}\n", matrix_js, re.DOTALL)
+    check(m is not None, "restoreFilters() function found")
+    if m:
+        body = m.group(1)
+        check("localStorage.getItem(LS_FILTERS)" in body, "restoreFilters reads mx.filters")
+        check("saved.q" in body and "saved.outcome" in body and "saved.pid" in body and "saved.hidden" in body,
+              "restoreFilters reads back all four saved values (search, outcome, project, hidden labels)")
+        check("lbl in visibleLabels" in body, "a saved hidden label no longer in the dataset is ignored, not recreated")
+    m = re.search(r"function updateClearFilters\(q, outcome, pid\) \{(.*?)\n  \}\n", matrix_js, re.DOTALL)
+    check(m is not None, "updateClearFilters() function found")
+    if m:
+        body = m.group(1)
+        check("localStorage.setItem(LS_FILTERS" in body, "updateClearFilters writes mx.filters while a filter is active")
+        check("localStorage.removeItem(LS_FILTERS)" in body, "updateClearFilters drops mx.filters once nothing is active")
+
 
 # ── 10. Task 9 (2026-09-02 stage-rail): Stats tab charts ─────────────
 def test_task9_stats_tab():
@@ -1048,6 +1136,7 @@ def main():
     test_banned_strings()
     test_no_inline_project_name()
     test_contract_routes()
+    test_order_within()
     test_review_fixes()
     test_quality_sweep_task5()
     test_task5_page_css()
