@@ -16,8 +16,9 @@ Inputs:  --images and --labels (the source folders), --name (the staged folder
          --names (a token,name table). Optional: --split-from (a folder
          holding train/, valid/ and test/, each with images/ inside),
          --subject (coral, fish or algae, recorded for the Train panel's
-         Subject control), --citation, --license, --dest-root, --limit,
-         --quiet.
+         Subject control and written into data.yaml as the (singular,
+         plural) noun evaluate_run.py's report prose uses), --citation,
+         --license, --dest-root, --limit, --quiet.
 Outputs: supporting_data/bbox_datasets/<name>/ holding images/, labels/,
          classes.txt, data.yaml, names.csv, split_pins.json, rename_map.csv,
          LICENSE.md and ingest_manifest.json. The function returns the
@@ -170,6 +171,17 @@ DEFAULT_DEST_ROOT = os.path.join(REPO_DIR, "supporting_data", "bbox_datasets")
 # records no subject, which is every dataset staged before 2026-09-15.
 DATASET_SUBJECTS = ("coral", "fish", "algae")
 NO_SUBJECT = ""
+
+# The (singular, plural) noun evaluate_run.py's report prose uses for one
+# scored thing of each subject, written into the staged data.yaml's optional
+# "subject" mapping (ingest_coral_intel._write_data_yaml) so a fish dataset's
+# report reads "fish" instead of the neutral default "object". Every word in
+# DATASET_SUBJECTS needs an entry here.
+DATASET_SUBJECT_NOUNS = {
+    "coral": ("coral", "corals"),
+    "fish": ("fish", "fish"),
+    "algae": ("alga", "algae"),
+}
 
 NO_LICENSE_NOTE = ("No license recorded for this dataset. Local training only "
                    "until the terms are recorded.")
@@ -1103,7 +1115,10 @@ def ingest_yolo(images_dir, labels_dir, dest, *, classes, names, names_csv="",
       limit: stage only the first N records in sorted source-name order; None
         or 0 stages every record.
       subject: what the dataset is about, one of DATASET_SUBJECTS, or "" to
-        record none. The Train panel starts its Subject control on it.
+        record none. The Train panel starts its Subject control on it, and
+        data.yaml records the matching (singular, plural) noun from
+        DATASET_SUBJECT_NOUNS for evaluate_run.py's report prose; "" writes
+        no such key.
       log: where progress lines go.
     Returns:
       the manifest dict, identical to the ingest_manifest.json it wrote.
@@ -1152,7 +1167,8 @@ def ingest_yolo(images_dir, labels_dir, dest, *, classes, names, names_csv="",
     _write_text(os.path.join(dest, "classes.txt"),
                 "".join(token + "\n" for token in classes))
     try:
-        coral._write_data_yaml(dest, classes)
+        coral._write_data_yaml(dest, classes,
+                               subject_nouns=DATASET_SUBJECT_NOUNS.get(subject))
     except OSError as exc:
         raise IngestError(
             f"{os.path.join(dest, 'data.yaml')} could not be written: {exc}")

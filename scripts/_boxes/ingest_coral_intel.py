@@ -227,12 +227,41 @@ def _staged_count(dest):
         return 0
 
 
-def _write_data_yaml(dest, classes):
+def _write_data_yaml(dest, classes, subject_nouns=None):
+    """Write data.yaml: path, names, nc, and an optional subject noun pair.
+
+    Parameters:
+      dest: the staged dataset folder.
+      classes: class tokens in class-id order.
+      subject_nouns: an optional (singular, plural) pair of plain words,
+        written as a "subject" mapping that
+        scripts/TCRMPtrain_oceankindCV/src/evaluate_run.py's
+        subject_noun_from_data_yaml reads to name one scored thing in its
+        report prose, for example "fish" instead of the neutral default
+        "object". None (the default) writes no such key, which is how every
+        dataset staged before 2026-09-15 reads.
+    Returns:
+      None.
+    Raises:
+      ValueError when subject_nouns is given but is not a two-item sequence
+      of non-empty words.
+    """
     lines = ["# YOLO dataset config for a staged bounding-box dataset.",
              "path: .",
              "names:"]
     lines += [f"  {i}: {name}" for i, name in enumerate(classes)]
     lines.append(f"nc: {len(classes)}")
+    if subject_nouns is not None:
+        if (isinstance(subject_nouns, str)
+                or not isinstance(subject_nouns, (tuple, list))
+                or len(subject_nouns) != 2):
+            raise ValueError(
+                f"subject_nouns must be a (singular, plural) pair, got {subject_nouns!r}")
+        singular, plural = (str(v).strip() for v in subject_nouns)
+        if not singular or not plural:
+            raise ValueError(
+                f"subject_nouns must carry two non-empty words, got {subject_nouns!r}")
+        lines += ["subject:", f"  singular: {singular}", f"  plural: {plural}"]
     with open(os.path.join(dest, "data.yaml"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
 

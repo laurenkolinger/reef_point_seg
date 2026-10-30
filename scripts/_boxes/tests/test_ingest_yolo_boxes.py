@@ -18,7 +18,9 @@ Covers:
   subject     --subject is checked against the vocabulary the Train panel
               reads, recorded in the manifest, refused when it is a word the
               panel does not know, and absent from the run entirely when it
-              is not given
+              is not given; the matching (singular, plural) noun is also
+              written into data.yaml for evaluate_run.py's report prose,
+              and absent from data.yaml too when no subject is given
   pins        split_pins.json keyed by the staged basename, one pin per image,
               a split tree covering only part of the dataset counted honestly,
               and the three refusals (missing split folder, a pin for an image
@@ -1694,6 +1696,46 @@ def test_subject_is_checked_and_recorded():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_subject_noun_pair_in_data_yaml():
+    """data.yaml carries the (singular, plural) noun evaluate_run.py reads.
+
+    scripts/TCRMPtrain_oceankindCV/src/evaluate_run.py's
+    subject_noun_from_data_yaml reads an optional "subject" mapping off a
+    dataset's data.yaml to name one scored thing in its report prose, for
+    example "fish" instead of the neutral default "object". This is a
+    second reader of the same --subject word; test_subject_is_checked_and_recorded
+    covers the manifest's own "subject" field, which the Train panel reads.
+    """
+    root = _mkdtemp("subjyaml")
+    try:
+        img, lab = make_source(root, n=2, with_split=False)
+        classes = ing.read_class_list(os.path.join(root, "data.yaml"))
+        names = ing.read_names_csv(os.path.join(root, "names.csv"))
+
+        plain = os.path.join(root, "no_subject")
+        ing.ingest_yolo(img, lab, plain, classes=classes, names=names, log=quiet)
+        plain_yaml = read_staged(plain, "data.yaml")
+        check("subject:" not in plain_yaml,
+              f"a dataset staged without --subject carries no subject key "
+              f"in data.yaml (got {plain_yaml!r})")
+
+        for word, singular, plural in (("coral", "coral", "corals"),
+                                       ("fish", "fish", "fish"),
+                                       ("algae", "alga", "algae")):
+            dest = os.path.join(root, "yaml_" + word)
+            ing.ingest_yolo(img, lab, dest, classes=classes, names=names,
+                            subject=word, log=quiet)
+            text = read_staged(dest, "data.yaml")
+            check(f"subject:\n  singular: {singular}\n  plural: {plural}\n" in text,
+                  f"--subject {word} writes the ({singular}, {plural}) noun "
+                  f"pair into data.yaml (got {text!r})")
+
+        check(ing.DATASET_SUBJECT_NOUNS.keys() == set(ing.DATASET_SUBJECTS),
+              "DATASET_SUBJECT_NOUNS covers exactly the subject vocabulary")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_subject_reaches_the_manifest_from_the_command_line():
     root = _mkdtemp("subjcli")
     dest_root = os.path.join(root, "bbox_datasets")
@@ -1780,6 +1822,7 @@ TESTS = [
     test_cli_end_to_end,
     test_fish_names_table_ships,
     test_subject_is_checked_and_recorded,
+    test_subject_noun_pair_in_data_yaml,
     test_subject_reaches_the_manifest_from_the_command_line,
     test_the_subject_vocabulary_is_the_train_panels_own,
     test_temp_fixtures_removed,
