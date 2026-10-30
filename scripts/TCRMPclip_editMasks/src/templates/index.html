@@ -526,7 +526,17 @@ body::after {
   font-weight: 700; width: 26px; color: var(--success);
   font-size: 12px; font-family: 'Space Mono', monospace;
 }
-.mask-list li .m-species { flex: 1; color: var(--text); font-size: 13px; }
+/* min-width: 0 lets this flex child shrink below its text's natural width,
+   which text-overflow needs to ellipsis instead of wrapping the row tall
+   (2026-10-29 pixel review: a full name made the row three lines deep
+   without it). The row's title carries the name whole either way. */
+.mask-list li .m-species {
+  flex: 1; min-width: 0; color: var(--text); font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* The code, dimmed, riding beside the name it resolves to (house rule,
+   2026-10-29; T20261016-221500: a resolvable code never stands alone). */
+.mask-list li .m-species .m-code { color: var(--text-dim); font-size: 11px; margin-left: 4px; }
 /* expert/pending review tags in the mask list + the header legend */
 .mask-list li .m-rev { font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
   padding: 1px 5px; border-radius: 9px; flex-shrink: 0; }
@@ -606,6 +616,16 @@ body::after {
 }
 #kbd-help .kh-foot { margin-top: 14px; font-size: 11px; color: var(--text-dim); font-family: 'Space Mono', monospace; text-align: center; }
 
+/* Attribution, on every screen this window can show (ported from
+   combinedAnnotate, 2026-10-29; T20261016-221500). */
+.built-by {
+  font-family: 'Inter', sans-serif; font-size: 12px; color: var(--text-dim);
+  padding: 8px 12px; border-top: 1px solid var(--border-dim); flex-shrink: 0;
+}
+.built-by a { color: var(--text-dim); text-decoration: underline; }
+.built-by a:hover, .built-by a:focus { color: var(--pink); }
+.setup-card .built-by { border-top: 1px solid var(--border); margin-top: 18px; padding: 12px 0 0; }
+
 /* ── Overlays ── */
 .overlay {
   position: fixed; top: 0; left: 0; right: 0; bottom: 0;
@@ -632,7 +652,8 @@ body::after {
   padding: 8px 6px; font-size: 12px; pointer-events: auto;
   box-shadow: 0 4px 20px rgba(0,0,0,0.8);
 }
-#cat-popup.visible { display: flex; gap: 3px; flex-wrap: wrap; width: 300px; }
+#cat-popup.visible { display: flex; gap: 3px; flex-wrap: wrap; width: 300px;
+  max-height: 74vh; overflow-y: auto; }
 #cat-popup .cat-btn {
   padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--input-bg); color: var(--text); cursor: crosshair;
@@ -641,6 +662,22 @@ body::after {
 }
 #cat-popup .cat-btn:hover { background: var(--surface-light); border-color: var(--pink); color: var(--pink); }
 #cat-popup .cat-btn kbd { color: var(--magenta); font-weight: 700; margin-right: 3px; font-family: 'Space Mono', monospace; }
+/* A target label takes a whole row: the name it resolves to is the thing the
+   operator reads, and the code rides beside it as a chip (ported from
+   combinedAnnotate, 2026-10-29; T20261016-221500). */
+#cat-popup .cat-btn.cat-row {
+  flex: 0 0 100%; display: flex; align-items: center; gap: 7px;
+  text-align: left; overflow: hidden;
+}
+#cat-popup .cat-name {
+  flex: 1; min-width: 0; font-family: 'Inter', sans-serif; font-size: 14px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#cat-popup .cat-code {
+  font-family: 'Space Mono', monospace; font-size: 12px; color: var(--text-dim);
+  border: 1px solid var(--border-dim); border-radius: var(--radius);
+  padding: 0 5px; flex-shrink: 0;
+}
 
 /* Mode indicator */
 #mode-indicator {
@@ -848,6 +885,8 @@ body::after {
     <div class="setup-info" id="setup-info"></div>
     <button class="btn-action" id="btn-start" onclick="doStart()">Load & Start</button>
     <div class="setup-error" id="setup-error"></div>
+    <div class="built-by">VEGA, part of VICARIUS. Built by
+      <a href="mailto:lauren.olinger@uvi.edu">Lauren Olinger</a>.</div>
   </div>
 </div>
 
@@ -872,16 +911,16 @@ body::after {
     <div class="topbar-row1">
     <h1>Edit Masks</h1>
     <label class="reviewer-field"
-           title="Your initials, 1 to 4 letters, so every mask you accept is credited to you. They are stamped on the mask, the label ledger and the cross-project registry. Accepting a mask is refused while this is empty.">
+           title="Type initials here, 1 to 4 letters, so every mask accepted is credited to them. Edit Masks stamps them on the mask, the label ledger and the cross-project registry, and refuses to accept a mask while this is empty.">
       Initials
       <input type="text" id="reviewer-input" maxlength="4" autocomplete="off" spellcheck="false"
              placeholder="--"
-             title="Your initials, 1 to 4 letters, so every mask you accept is credited to you. They are stamped on the mask, the label ledger and the cross-project registry. Accepting a mask is refused while this is empty."
+             title="Type initials here, 1 to 4 letters, so every mask accepted is credited to them. Edit Masks stamps them on the mask, the label ledger and the cross-project registry, and refuses to accept a mask while this is empty."
              onchange="setReviewer(this.value)"
              onkeydown="if (event.key === 'Enter') { event.preventDefault(); this.blur(); }">
     </label>
     <span class="loop-banner-chip" id="loop-banner-chip" style="display:none"
-          title="This is an active-learning refine round: the model proposed masks for frames it had not seen labels for yet. Review each one like a normal mask: Enter to accept, x to reject, refine/draw to fix the boundary, and use a number key + click to add any coral the model missed entirely. Nothing here is final until you accept or reject it.">
+          title="An active-learning refine round: the model proposed masks for frames it had not seen labels for yet, so each one needs review like a normal mask: Enter to accept, x to reject, refine or draw to fix the boundary, number key plus click to add anything missed. Nothing here is final until it is accepted or rejected.">
     </span>
     <button class="btn" onclick="prevImage()" title="Previous frame (Left arrow)">&#9664; Prev</button>
     <span class="img-counter" id="img-counter">0 / 0</span>
@@ -901,7 +940,7 @@ body::after {
            glyph with nothing to show reads as a rendering defect. -->
       <span id="frame-timer"
             style="font-family:'Space Mono',monospace; font-size:12px; color:var(--text-dim);"
-            title="This frame: target 15.0s. Average is the rolling mean for this session."></span>
+            title="Frame timer: target 15.0s. Average is the rolling mean for this session."></span>
       <button class="btn" id="frame-timer-pause" disabled
               onclick="_timerTogglePause()" title="Pause / resume the timer (P)"
               style="padding:4px 10px;font-size:11px">Pause</button>
@@ -1003,15 +1042,25 @@ body::after {
         <ul class="mask-list" id="scan-candidate-list" title="Candidates from the last scan. Click a row to inspect; Enter keeps it, Delete drops it. Nothing is saved until you keep it."></ul>
       </details>
       <div class="help-hint">Press <kbd>K</kbd> for keyboard shortcuts</div>
+      <div class="built-by">VEGA, part of VICARIUS. Built by
+        <a href="mailto:lauren.olinger@uvi.edu">Lauren Olinger</a>.</div>
     </div>
   </div>
 </div>
 
-<!-- Species popup for new masks -->
+<!-- Species popup for new masks. Each target label gets its own row so the
+     name it resolves to fits beside its code (house rule, 2026-10-29; ported
+     from combinedAnnotate's cat-row, T20261016-221500). A code with no name
+     on record still renders, left-aligned, standing alone (same as before
+     this rule existed). -->
 <div id="cat-popup">
   <div style="width:100%; font-size:10px; color:var(--text-dim); padding:3px 4px; text-transform:uppercase; letter-spacing:0.1em; font-family:'Space Mono',monospace; font-weight:700;">Target Species</div>
-  {% for sp in target_species %}
-  <div class="cat-btn" onclick="assignNewMaskSpecies('{{ sp }}')">{% if loop.index <= 9 %}<kbd>{{ loop.index }}</kbd>{% endif %}{{ sp }}</div>
+  {% for lbl in target_labels %}
+  <div class="cat-btn cat-row" onclick="assignNewMaskSpecies('{{ lbl.code }}')">
+    {% if loop.index <= 9 %}<kbd>{{ loop.index }}</kbd>{% endif %}
+    {%- if lbl.name %}<span class="cat-name">{{ lbl.name }}</span>{% endif %}
+    <span class="cat-code">{{ lbl.code }}</span>
+  </div>
   {% endfor %}
   <div style="width:100%; border-top:1px solid var(--border); margin:4px 0;"></div>
   <div style="width:100%; font-size:10px; color:var(--text-dim); padding:3px 4px; text-transform:uppercase; letter-spacing:0.1em; font-family:'Space Mono',monospace; font-weight:700;">Category</div>
@@ -1639,14 +1688,18 @@ function jumpNextUnlabeled() {
   setStatus('No unlabeled frames left in this batch');
 }
 
-// Active-learning refine-round banner: only shown when this session booted in
+// Active-learning refine-round banner: shown only when this session booted in
 // resume mode (SESSION_MODE === 'resume', set by the loop's TCRMP_SESSION_MODE
-// env var). N is the review queue size; every frame here is a newly-seeded,
-// non-exported frame carrying pending model-proposed masks (rendered cyan).
+// env var) AND the batch actually holds model-proposed frames (n > 0; house
+// rule, 2026-10-29, T20261016-221500: "reviewing 0" read as a bug, not a
+// status, and editMasks's own edit-mode boot always sets SESSION_MODE to
+// 'resume', so n is the only guard that ever hides this chip here). N is the
+// review queue size; every frame here is a newly-seeded, non-exported frame
+// carrying pending model-proposed masks (rendered cyan).
 function _updateLoopBanner(n) {
   const chip = document.getElementById('loop-banner-chip');
   if (!chip) return;
-  if (SESSION_MODE !== 'resume') { chip.style.display = 'none'; return; }
+  if (SESSION_MODE !== 'resume' || !n) { chip.style.display = 'none'; return; }
   chip.textContent = `Refine round: reviewing ${n} model-proposed frame${n === 1 ? '' : 's'}. `
     + `Accept (Enter) / reject (x) every cyan mask, and ADD any coral the model missed (number key + click).`;
   chip.style.display = '';
@@ -2910,6 +2963,14 @@ function renderMaskList() {
     const lockChip = locked
       ? `<span class="m-rev pending" title="In expert review, read-only here">&#128274;</span>`
       : '';
+    // Full name beside the code: a resolvable code never stands alone
+    // (house rule, 2026-10-29, T20261016-221500). The cell ellipses a long
+    // name instead of wrapping the row tall, so the title carries it whole.
+    const speciesName = m.species ? labelNameFor(m.species, m.name) : '';
+    const speciesHtml = !m.species ? '?'
+      : speciesName ? `${speciesName} <span class="m-code">${m.species}</span>`
+      : m.species;
+    const speciesTitle = speciesName ? `${speciesName} (${m.species})` : (m.species || '');
     return `<li class="${cls}" data-idx="${i}" onclick="selectMaskFromList(${i}, event)">
       <input type="checkbox" class="m-check" ${checked} ${locked ? 'disabled' : ''}
              data-mask-id="${m.id}"
@@ -2917,7 +2978,7 @@ function renderMaskList() {
       <span class="m-swatch" style="${swatchStyle}"></span>
       <span class="m-status">${statusIcon}</span>
       <span class="m-label">${m.label}</span>
-      <span class="m-species">${m.species || '?'}</span>
+      <span class="m-species" title="${speciesTitle}">${speciesHtml}</span>
       ${lockChip}
       <span class="m-area">${area}px</span>
       <span class="m-score">${(m.score * 100).toFixed(0)}%</span>
@@ -2976,12 +3037,18 @@ function renderScanCandidates() {
     ].filter(Boolean).join(' ');
     const area = m.area > 1000 ? `${(m.area / 1000).toFixed(1)}k` : m.area;
     const swatchStyle = `background:${maskColor(m, 0.9)}`;
+    // Full name beside the code, same rule as renderMaskList.
+    const speciesName = m.species ? labelNameFor(m.species, m.name) : '';
+    const speciesHtml = !m.species ? '?'
+      : speciesName ? `${speciesName} <span class="m-code">${m.species}</span>`
+      : m.species;
+    const speciesTitle = speciesName ? `${speciesName} (${m.species})` : (m.species || '');
     return `<li class="${cls}" data-idx="${i}" onclick="selectScanCandidate(${i})"
                 title="Scan candidate ${m.label || ''} (${m.species || '?'}). Not saved yet.">
       <span class="m-swatch" style="${swatchStyle}"></span>
       <span class="m-status">${statusIcon}</span>
       <span class="m-label">${m.label}</span>
-      <span class="m-species">${m.species || '?'}</span>
+      <span class="m-species" title="${speciesTitle}">${speciesHtml}</span>
       <span class="m-area">${area}px</span>
       <span class="m-score">${(m.score * 100).toFixed(0)}%</span>
     </li>`;
@@ -4112,6 +4179,24 @@ function hideCatPopup() {
 const TARGET_SPECIES = [{% for sp in target_species %}'{{ sp }}'{% if not loop.last %}, {% endif %}{% endfor %}];
 const TARGET_LABELS = [{% for lbl in target_labels %}{code:'{{ lbl.code }}', name:{{ lbl.name|tojson }}, category:{{ lbl.category|tojson }}}{% if not loop.last %}, {% endif %}{% endfor %}];
 
+// labelNameFor(code, fallbackName): the full name a species code resolves
+// to, so the mask list and the species popup never show a code with
+// nothing beside it when a name is on record (house rule, 2026-10-29,
+// T20261016-221500). code is the mask's species code (e.g. 'PA');
+// fallbackName is the name the mask itself was last saved with (the page
+// already receives it on every mask), read only when the project's label
+// list has none for this code, and never when it is just the code again.
+// Returns '' when nothing names the code, so the caller falls back to the
+// bare code exactly as before this function existed.
+function labelNameFor(code, fallbackName) {
+  const c = String(code || '').trim();
+  if (!c) return '';
+  const hit = TARGET_LABELS.find(l => l.code === c);
+  if (hit && hit.name) return hit.name;
+  const fb = String(fallbackName || '').trim();
+  return (fb && fb !== c) ? fb : '';
+}
+
 // Held-number-key state (mirror of step 4). While a number is held, clicks
 // in ADD mode create a new mask with the corresponding target label.
 let numKeyDown = null;
@@ -5060,7 +5145,7 @@ function _timerElapsedSec() {
   return Math.max(0, (now - _frameStartMs - _framePausedTotalMs) / 1000);
 }
 // The title the timer carries before any frame has a reading.
-const FRAME_TIMER_IDLE_TITLE = 'This frame: target 15.0s. Average is the rolling mean for this session.';
+const FRAME_TIMER_IDLE_TITLE = 'Frame timer: target 15.0s. Average is the rolling mean for this session.';
 
 // Show the live reading ("Frame 1m 12s (paused)") and keep the session
 // average, the frame count and the target on the title, as combinedAnnotate
@@ -5093,7 +5178,7 @@ function _timerRender() {
   el.innerHTML =
     '<span style="color:var(--text-dim)">Frame </span>' +
     `<span style="color:${paused ? 'var(--text-dim)' : color};font-weight:700">${nowStr}${paused ? ' (paused)' : ''}</span>`;
-  el.title = `This frame: ${nowStr}${paused ? ', paused' : ''}, target ${FRAME_TIMER_TARGET_S.toFixed(1)}s. `
+  el.title = `Frame timer: ${nowStr}${paused ? ', paused' : ''}, target ${FRAME_TIMER_TARGET_S.toFixed(1)}s. `
     + average;
 }
 function _timerStart() {
