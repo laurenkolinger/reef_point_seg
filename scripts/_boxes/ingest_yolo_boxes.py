@@ -196,8 +196,12 @@ COVERAGE_NOTE = ("Outside the TCRMP survey. This dataset never enters "
 Record = namedtuple("Record", "original natural staged image_path label_path")
 
 
-class IngestError(RuntimeError):
-    """Anything that stops the ingest before it stages a file."""
+# The Coral Intel stager's own IngestError is canonical here (it defines no
+# reverse dependency on this module, so there is nothing to cycle); aliasing
+# this module's name to it means an error _case_safe_names raises, reused by
+# ingest_coral_intel.py's own case-twin handling, is caught by either
+# stager's "except IngestError", not only this one's.
+IngestError = coral.IngestError
 
 
 def ast_now():

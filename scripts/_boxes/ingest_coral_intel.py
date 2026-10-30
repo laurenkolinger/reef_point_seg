@@ -19,12 +19,29 @@ Staged copy (what this script writes):
         data.yaml           path, names, nc
         LICENSE.md          copied verbatim
         ingest_manifest.json counts, class list, source path, AST timestamp
+        rename_map.csv      optional: one "original,staged" row per record
+                            whose staged name took a numbered case suffix
+                            (see below); absent when the source has no such
+                            pair
 
 The class map is derived, not trusted: the species is read off each filename
 (Genus-species_id.txt), the sorted set of species names becomes the class list,
 and every class id in every annotation file must equal its species' index in
 that list. A filename that does not carry a hyphenated species name, or an id
 that disagrees, aborts the run before anything is staged.
+
+Every staged basename is also unique ignoring letter case, the same rule and
+the same reason ingest_yolo_boxes.py's own staged records carry:
+supporting_data/ is kept inside a Synology Drive sync whose destination
+cannot hold two names that differ only in case. Of two source images whose
+names collide this way, the later one in sorted source-name order takes a
+numbered suffix on its stem (_2, then _3); its label and labels_localized
+files follow the same suffixed stem, rename_map.csv records the rename, and
+the manifest's n_case_disambiguated counts it. The class map is unaffected:
+it is always derived from the original, undisambiguated stems, because the
+suffix is a staging-time rename, not a change to what species a record
+shows. A suffix that would make a staged file name longer than the
+255-byte file-name limit aborts the run before anything is copied.
 
 Licensing, carried into the staged copy and the manifest: the annotations are
 CC BY 4.0 and require citing Cordero et al. 2026 (doi 10.1007/s44295-026-00107-5).
@@ -42,6 +59,7 @@ Usage:
 """
 
 import argparse
+import csv
 import json
 import os
 import re
@@ -274,11 +292,45 @@ def _image_for(img_dir, stem):
     return ""
 
 
+def _case_safe_stems(image_path):
+    """The staged stem every record takes, unique ignoring letter case.
+
+    Reuses the case-uniqueness planner ingest_yolo_boxes.py already has
+    (_case_safe_names) instead of writing a second one. The import is
+    deferred to call time: ingest_yolo_boxes.py imports this module at its
+    own top level (for _write_data_yaml), so importing it back here at
+    module level would cycle, and by the time any caller actually invokes
+    this function both modules have already finished loading.
+
+    Parameters:
+      image_path: {record stem: source image path}, in the order this run
+        will stage them (sorted source-name order).
+    Returns:
+      {record stem: staged stem}, identical to the record stem itself for a
+      source with no case clash.
+    Raises:
+      IngestError naming the source file when a case clash cannot take a
+      numbered suffix and still fit inside the staged file-name limit.
+    """
+    if __package__:
+        from . import ingest_yolo_boxes as yolo
+    else:  # run directly as a script: the package root is not on sys.path yet
+        if _SCRIPTS not in sys.path:
+            sys.path.insert(0, _SCRIPTS)
+        from _boxes import ingest_yolo_boxes as yolo
+    basenames = {stem: os.path.basename(path) for stem, path in image_path.items()}
+    natural = [(basenames[stem], basenames[stem]) for stem in image_path]
+    staged_basename = yolo._case_safe_names(natural)
+    return {stem: os.path.splitext(staged_basename[basenames[stem]])[0]
+            for stem in image_path}
+
+
 def ingest(source, dest, limit=None, log=print):
     """Stage ``source`` into ``dest`` and return the manifest it wrote.
 
     Idempotent: staging the same source twice copies nothing new and rewrites
-    the same manifest. Nothing is staged until the class map verifies.
+    the same manifest. Nothing is staged until the class map verifies and
+    every staged name is settled (see _case_safe_stems).
     """
     source = os.path.abspath(os.path.expanduser(str(source)))
     dest = os.path.abspath(os.path.expanduser(str(dest)))
@@ -316,18 +368,25 @@ def ingest(source, dest, limit=None, log=print):
             + ", ".join(missing[:5])
             + (f" (and {len(missing) - 5} more)" if len(missing) > 5 else ""))
 
+    image_path = {s: _image_for(img_dir, s) for s in staged}
+    staged_stem = _case_safe_stems(image_path)
+
     for sub in ("images", "labels", "labels_localized"):
         os.makedirs(os.path.join(dest, sub), exist_ok=True)
 
     n_boxes = n_degenerate = n_exact = 0
     copied = 0
+    renamed = []
     for i, stem in enumerate(staged, 1):
-        src_img = _image_for(img_dir, stem)
-        if _copy_if_changed(src_img, os.path.join(dest, "images",
-                                                  os.path.basename(src_img))):
+        src_img = image_path[stem]
+        dst_stem = staged_stem[stem]
+        dst_img_name = dst_stem + os.path.splitext(src_img)[1].lower()
+        if dst_stem != stem:
+            renamed.append((os.path.basename(src_img), dst_img_name))
+        if _copy_if_changed(src_img, os.path.join(dest, "images", dst_img_name)):
             copied += 1
         src_lab = os.path.join(ann_dir, stem + ".txt")
-        _copy_if_changed(src_lab, os.path.join(dest, "labels", stem + ".txt"))
+        _copy_if_changed(src_lab, os.path.join(dest, "labels", dst_stem + ".txt"))
 
         with open(src_lab) as fh:
             text = fh.read()
@@ -343,7 +402,7 @@ def ingest(source, dest, limit=None, log=print):
                 n_degenerate += 1
             else:
                 kept.append(line.strip())
-        with open(os.path.join(dest, "labels_localized", stem + ".txt"), "w") as fh:
+        with open(os.path.join(dest, "labels_localized", dst_stem + ".txt"), "w") as fh:
             fh.write("".join(ln + "\n" for ln in kept))
 
         if i % 2000 == 0:
@@ -352,6 +411,16 @@ def ingest(source, dest, limit=None, log=print):
     with open(os.path.join(dest, "classes.txt"), "w") as fh:
         fh.write("".join(name + "\n" for name in classes))
     _write_data_yaml(dest, classes)
+
+    # Only written when a case clash actually occurred, so a source with none
+    # stages byte-identically to a build that predates this rule.
+    n_case_disambiguated = len(renamed)
+    if renamed:
+        with open(os.path.join(dest, "rename_map.csv"), "w",
+                  newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            writer.writerow(("original", "staged"))
+            writer.writerows(renamed)
 
     src_license = os.path.join(source, "LICENSE.md")
     if os.path.isfile(src_license):
@@ -376,6 +445,7 @@ def ingest(source, dest, limit=None, log=print):
         "coverage_note": ("Outside the TCRMP survey. This dataset never enters "
                           "inprocess/run_*, the mask registry, the label "
                           "coverage matrix, or STATS."),
+        "n_case_disambiguated": n_case_disambiguated,
     }
     tmp = os.path.join(dest, "ingest_manifest.json.tmp")
     with open(tmp, "w") as fh:
@@ -385,6 +455,12 @@ def ingest(source, dest, limit=None, log=print):
     log(f"staged {len(staged)} images, {n_boxes} boxes "
         f"({n_degenerate} whole-frame), {len(classes)} classes -> {dest}")
     log(f"{copied} image files copied this run (the rest were already staged)")
+    if renamed:
+        log(f"{n_case_disambiguated} staged name(s) took a numbered suffix so "
+            "that no two staged names differ only in letter case: this tree "
+            "is kept inside a Synology Drive sync whose destination cannot "
+            "hold both. rename_map.csv records each one, starting with "
+            f"{renamed[0][0]!r} staged as {renamed[0][1]!r}")
     return manifest
 
 

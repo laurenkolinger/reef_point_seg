@@ -17,6 +17,13 @@ Covers:
   labels      labels/ is byte-identical to the source; labels_localized/ drops
               full-frame boxes and keeps an empty file when every box goes
   manifest    counts, class list, source path, AST timestamp, license note
+  case        two source names differing only in letter case both stage,
+              the later one (in sorted stem order) taking a numbered suffix
+              that its label and labels_localized file follow, rename_map.csv
+              recording it, a re-stage repeating the same disambiguation, a
+              source with no case twins staging byte-identically to a build
+              with no case rule, and a suffix that would pass the 255-byte
+              file-name limit refused before anything is copied
   cli         --limit stages a prefix, a second run is idempotent
 
 Run with:
@@ -236,6 +243,113 @@ def main():
                   f"the abort message names the missing folder (got {e})")
         finally:
             shutil.rmtree(empty, ignore_errors=True)
+
+        # ---- case safety: two names differing only by case ----------------------
+        # Mirrors ingest_yolo_boxes.py's own 2026-09-15 incident: a sync that
+        # cannot hold two names differing only in case renamed one of a
+        # case-twin pair minutes after it was staged, leaving one image with
+        # no label. The later stem in sorted order (nurse-shark_1, lower-case
+        # "n" sorting after upper-case "N") takes a numbered suffix, and its
+        # label follows the same suffixed stem.
+        twin_src = tempfile.mkdtemp(prefix="boxes_ingest_twin_src_")
+        try:
+            write_jpeg(os.path.join(twin_src, "images", "Nurse-shark_1.jpg"))
+            write(os.path.join(twin_src, "annotations", "Nurse-shark_1.txt"),
+                  "0 0.2 0.2 0.1 0.1\n")
+            write_jpeg(os.path.join(twin_src, "images", "nurse-shark_1.png"))
+            write(os.path.join(twin_src, "annotations", "nurse-shark_1.txt"),
+                  "1 0.6 0.6 0.2 0.2\n1 0.3 0.3 0.1 0.1\n")
+
+            twin_out = os.path.join(dest, "case_twin")
+            tm = ing.ingest(twin_src, twin_out, log=lambda m: None)
+
+            twin_images = sorted(os.listdir(os.path.join(twin_out, "images")))
+            check("Nurse-shark_1.jpg" in twin_images
+                  and "nurse-shark_1_2.png" in twin_images,
+                  f"the later source name takes a _2 suffix (got {twin_images})")
+            check(tm["n_images"] == 2, f"both records are staged (got {tm['n_images']})")
+            check(tm.get("n_case_disambiguated") == 1,
+                  f"the manifest counts one disambiguation "
+                  f"(got {tm.get('n_case_disambiguated')})")
+
+            twin_labels = sorted(os.listdir(os.path.join(twin_out, "labels")))
+            check("Nurse-shark_1.txt" in twin_labels
+                  and "nurse-shark_1_2.txt" in twin_labels,
+                  f"the staged label follows the disambiguated image stem "
+                  f"(got {twin_labels})")
+            first = open(os.path.join(twin_out, "labels", "Nurse-shark_1.txt")).read()
+            second = open(os.path.join(twin_out, "labels", "nurse-shark_1_2.txt")).read()
+            check(first == "0 0.2 0.2 0.1 0.1\n",
+                  f"the first record keeps its own label (got {first!r})")
+            check(second == "1 0.6 0.6 0.2 0.2\n1 0.3 0.3 0.1 0.1\n",
+                  f"the second record keeps its own label under the "
+                  f"disambiguated stem (got {second!r})")
+            check(os.path.isfile(os.path.join(twin_out, "labels_localized",
+                                              "nurse-shark_1_2.txt")),
+                  "labels_localized also follows the disambiguated stem")
+
+            rows = open(os.path.join(twin_out, "rename_map.csv")).read()
+            check("nurse-shark_1.png,nurse-shark_1_2.png" in rows,
+                  f"rename_map.csv records the disambiguated name (got {rows!r})")
+
+            twin_classes = open(os.path.join(twin_out, "classes.txt")).read().splitlines()
+            check(twin_classes == ["Nurse-shark", "nurse-shark"],
+                  f"the class map still derives from the original, "
+                  f"undisambiguated stems (got {twin_classes})")
+
+            again = ing.ingest(twin_src, twin_out, log=lambda m: None)
+            check(again["n_case_disambiguated"] == 1 and again["n_images"] == 2,
+                  "a re-stage over the existing folder repeats the same disambiguation")
+            check(sorted(os.listdir(os.path.join(twin_out, "images"))) == twin_images,
+                  "a re-stage writes the same staged names, not a second copy")
+        finally:
+            shutil.rmtree(twin_src, ignore_errors=True)
+
+        # ---- case safety: no twins stages byte-identically to today -------------
+        no_twin_out = os.path.join(dest, "no_twin")
+        nm = ing.ingest(src, no_twin_out, log=lambda m: None)
+        check(nm.get("n_case_disambiguated") == 0,
+              f"a source with no case twins disambiguates nothing "
+              f"(got {nm.get('n_case_disambiguated')})")
+        check(not os.path.exists(os.path.join(no_twin_out, "rename_map.csv")),
+              "no rename_map.csv is written when nothing was disambiguated")
+        check(sorted(os.listdir(no_twin_out)) ==
+              ["LICENSE.md", "classes.txt", "data.yaml", "images",
+               "ingest_manifest.json", "labels", "labels_localized"],
+              f"the staged folder holds exactly the pinned entries, the same "
+              f"as a build with no case rule (got {sorted(os.listdir(no_twin_out))})")
+
+        # ---- case safety: a suffix past the file-name limit is refused ----------
+        long_src = tempfile.mkdtemp(prefix="boxes_ingest_long_src_")
+        try:
+            # stem is 250 chars, matching ingest_yolo_boxes.py's own
+            # LONG_STEM_CHARS fixture: the disambiguated candidate takes "_2"
+            # (252 chars) and then a 4-char extension or LABEL_EXT, reaching
+            # 256 bytes against the 255-byte MAX_STAGED_NAME_BYTES limit.
+            long_species = "A" + "a" * 245
+            stem = f"{long_species}-x_1"
+            twin_stem = stem.lower()
+            check(len(stem) == 250, f"fixture stem is 250 chars (got {len(stem)})")
+            write_jpeg(os.path.join(long_src, "images", stem + ".jpg"))
+            write(os.path.join(long_src, "annotations", stem + ".txt"),
+                  "0 0.2 0.2 0.1 0.1\n")
+            write_jpeg(os.path.join(long_src, "images", twin_stem + ".png"))
+            write(os.path.join(long_src, "annotations", twin_stem + ".txt"),
+                  "1 0.2 0.2 0.1 0.1\n")
+
+            long_out = os.path.join(dest, "case_toolong")
+            try:
+                ing.ingest(long_src, long_out, log=lambda m: None)
+                check(False, "a suffix that would not fit on disk must be refused")
+            except ing.IngestError as e:
+                text = str(e)
+                check("256" in text and "255" in text,
+                      f"the refusal gives the length reached and the limit (got {e})")
+                check("Shorten the name at the source" in text,
+                      "the refusal gives the remedy")
+            check(not os.path.exists(long_out), "nothing is staged after the refusal")
+        finally:
+            shutil.rmtree(long_src, ignore_errors=True)
 
         # ---- degenerate rule ---------------------------------------------------------
         check(ing.is_degenerate([0.5, 0.5, 1.0, 1.0]) is True, "0.5 0.5 1 1 is degenerate")
