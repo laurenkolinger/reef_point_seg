@@ -9,7 +9,7 @@ Purpose: Pin the Label Manager's empty states, the wash of the row being
          one render through the Flask test client with an empty paths
          provider (no project file is read or written).
 Inputs:  scripts/_labels/templates/labels/index.html, static/labels.css,
-         static/labels.js, and pipeline_orchestrator/app.py for ASSET_VERSION.
+         static/labels.js, and _labels/blueprint.py for LABELS_ASSET_VERSION.
          LABELS_DIR in the environment overrides the location of the _labels
          package when the suite runs from outside scripts/_labels/tests.
 Outputs: one ok or FAIL line per check, a PASS or "N FAILED" tally, exit
@@ -47,9 +47,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 TEMPLATE = LABELS_DIR / "templates" / "labels" / "index.html"
 STYLESHEET = LABELS_DIR / "static" / "labels.css"
 SCRIPT = LABELS_DIR / "static" / "labels.js"
-ORCHESTRATOR_APP = SCRIPTS_DIR / "pipeline_orchestrator" / "app.py"
 
-ASSET_VERSION_RE = re.compile(r'^ASSET_VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
 PIN_RE = re.compile(r"\?v=([A-Za-z0-9.-]+)")
 # The stripe rule and the two rules that must be able to beat it.
 STRIPE_RULE = ".lb-table tbody tr:nth-child(even) td"
@@ -156,16 +154,28 @@ def test_remap_tooltips() -> None:
 
 
 def test_cache_pin() -> None:
-    print("\n[cache pin: the template's ?v= matches the orchestrator's ASSET_VERSION]")
+    print("\n[cache pin: the template's ?v= comes from one blueprint constant]")
+    from flask import Flask
+
+    from _labels import make_blueprint
+    from _labels.blueprint import LABELS_ASSET_VERSION
+
     html = read(TEMPLATE)
-    app_py = read(ORCHESTRATOR_APP)
-    m = ASSET_VERSION_RE.search(app_py)
-    check(bool(m), "pipeline_orchestrator/app.py declares ASSET_VERSION")
-    version = m.group(1) if m else ""
-    pins = PIN_RE.findall(html)
-    check(len(pins) == 7, f"the template pins seven assets (four of its own and the three guided-tour files, 2026-09-17) (found {len(pins)})")
-    stale = sorted({p for p in pins if p != version})
-    check(not stale, f"every pin is {version} (stale: {stale or 'none'})")
+    check(html.count("?v={{ v }}") == 7,
+          f"the template pins seven assets through the one version variable "
+          f"(four of its own and the three guided-tour files, 2026-09-17) "
+          f"(found {html.count('?v={{ v }}')})")
+    check(not PIN_RE.findall(html),
+          "no hand-written cache-bust string remains in the raw template")
+
+    app = Flask("labels_cache_pin_test")
+    app.register_blueprint(make_blueprint(lambda: {}, log_fn=lambda m: None),
+                           url_prefix="/labels")
+    rendered = app.test_client().get("/labels/").get_data(as_text=True)
+    pins = PIN_RE.findall(rendered)
+    check(len(pins) == 7, f"the rendered page pins seven assets (found {len(pins)})")
+    stale = sorted({p for p in pins if p != LABELS_ASSET_VERSION})
+    check(not stale, f"every rendered pin is {LABELS_ASSET_VERSION} (stale: {stale or 'none'})")
 
 
 def test_render() -> None:

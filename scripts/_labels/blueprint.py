@@ -34,6 +34,13 @@ from . import labels_io
 
 _PKG = os.path.dirname(os.path.abspath(__file__))
 
+# Cache-bust for this page's own static files (labels.css, labels.js) and
+# the three shared guided-tour files. Bump on any template or asset edit,
+# or a browser keeps the old copy. The one constant _matrix/blueprint.py's
+# MATRIX_ASSET_VERSION pins for the Coverage Matrix; this page pins its own
+# the same way instead of sharing the orchestrator's unrelated ASSET_VERSION.
+LABELS_ASSET_VERSION = "20260917-plain"
+
 
 def make_blueprint(paths_provider, *, name='labels', log_fn=None):
     log = log_fn or (lambda m: print(f"[labels] {m}"))
@@ -61,7 +68,7 @@ def make_blueprint(paths_provider, *, name='labels', log_fn=None):
         from flask import url_for
         static_base = url_for(f'{name}.static', filename='_')
         base = static_base.rsplit('/static/', 1)[0]
-        return render_template('labels/index.html', base=base)
+        return render_template('labels/index.html', base=base, v=LABELS_ASSET_VERSION)
 
     # ── Section 1: Vocabulary ─────────────────────────────────────────
     @bp.route('/api/vocabulary')

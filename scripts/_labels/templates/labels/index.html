@@ -11,14 +11,14 @@
   <!-- The shared VICARIUS workflow block (tokens, chrome, glyphs, bubble,
        choices, buttons, rows, footer) served by the orchestrator, then this
        page's own rules. Same two files, same order, as the Coverage Matrix.
-       The ?v= pin on all four assets is the orchestrator's ASSET_VERSION
-       (pipeline_orchestrator/app.py) written by hand; raise it whenever
-       labels.css or labels.js changes, or a browser keeps the old copy.
+       The ?v= pin on all four assets is LABELS_ASSET_VERSION
+       (scripts/_labels/blueprint.py); raise it there whenever labels.css or
+       labels.js changes, or a browser keeps the old copy.
        The vocabulary search, category and sort are remembered per browser
        under the vega.labels. prefix (labels.js). -->
-  <link rel="stylesheet" href="{{ url_for('static', filename='vicarius_workflow.css') }}?v=20260917-plain">
-  <link rel="stylesheet" href="{{ base }}/static/labels.css?v=20260917-plain">
-  <link rel="stylesheet" href="{{ url_for('static', filename='vega_tour.css') }}?v=20260917-plain">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vicarius_workflow.css') }}?v={{ v }}">
+  <link rel="stylesheet" href="{{ base }}/static/labels.css?v={{ v }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vega_tour.css') }}?v={{ v }}">
 </head>
 <body>
   <main class="page lb" aria-labelledby="lb-title">
@@ -266,9 +266,9 @@
   <div class="lb-toasts" id="lb-toasts" aria-live="polite" aria-atomic="false"></div>
 
   <script>window.LABELS_BASE = {{ base|tojson }};</script>
-  <script src="{{ url_for('static', filename='vicarius_tooltips.js') }}?v=20260917-plain"></script>
-  <script src="{{ base }}/static/labels.js?v=20260917-plain"></script>
-<script src="{{ url_for('static', filename='vega_tour_content.js') }}?v=20260917-plain"></script>
-<script src="{{ url_for('static', filename='vega_tour.js') }}?v=20260917-plain"></script>
+  <script src="{{ url_for('static', filename='vicarius_tooltips.js') }}?v={{ v }}"></script>
+  <script src="{{ base }}/static/labels.js?v={{ v }}"></script>
+<script src="{{ url_for('static', filename='vega_tour_content.js') }}?v={{ v }}"></script>
+<script src="{{ url_for('static', filename='vega_tour.js') }}?v={{ v }}"></script>
 </body>
 </html>

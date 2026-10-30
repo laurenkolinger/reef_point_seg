@@ -45,8 +45,6 @@ SCRIPTS_DIR = THIS.parent.parent.parent  # .../scripts
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-CACHE_BUST = "20260917-plain"
-
 # Contract palette (name -> hex), every value verbatim from theme-contract.md.
 CONTRACT_HEX = {
     "magenta": "#E20074",
@@ -112,6 +110,9 @@ def test_label_manager():
     from flask import Flask
 
     from _labels import make_blueprint
+    # The one cache-bust constant this page pins (scripts/_labels/blueprint.py),
+    # read here instead of re-declared, so this suite cannot drift from it.
+    from _labels.blueprint import LABELS_ASSET_VERSION as CACHE_BUST
 
     app = Flask("labels_theme_test")
     app.register_blueprint(make_blueprint(lambda: {}, log_fn=lambda m: None),
