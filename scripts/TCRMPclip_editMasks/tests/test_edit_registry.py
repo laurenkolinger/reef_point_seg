@@ -199,6 +199,11 @@ with A.app.test_client() as c:
     row_before = reg.lookup(expected_uid)
     check(row_before is None,
           f"registry row does not exist before any edit (got {row_before})")
+    # An edit never prunes: another row of the same frame and project must
+    # survive the relabel and the delete below (only an export prunes).
+    _neighbour = {'uid': 'NEIGHBOUR-x1y1-0000', 'source_image': _FRAME_NORMAL,
+                  'project_id': A._derive_project_id(_EXPORT_DIR), 'status': 'accepted'}
+    reg.upsert(_neighbour)
 
     time.sleep(1.1)  # ensure a distinguishable (second-precision) updated_at
 
@@ -239,6 +244,8 @@ with A.app.test_client() as c:
         check(row_after_delete.get('updated_at') != first_updated_at,
               f"registry row updated_at bumped again on the delete edit "
               f"(before={first_updated_at!r}, after={row_after_delete.get('updated_at')!r})")
+    check(reg.lookup(_neighbour['uid']) is not None,
+          "an edit leaves the frame's other registry rows alone (only an export prunes)")
 
     # -- (d) provenance CSV rows carry source == 'edit' ----------------------
     # The ledger is written with the save (flush_all), not on the edit.

@@ -216,9 +216,136 @@ check(sorted(_rows_in(b2)) == ['20260101_real', 'e2e_z', 'e2e_zz', 'exp_live'],
 check(len(_glob.glob(reg_p.manifest_path + '.bak-*')) == 3, "three backups total, none overwritten")
 check({r['project_id'] for r in reg_p.rows()} == {'exp_live', '20260101_real'}, "live rows survive both purges")
 
+# ── prune_frame: a redrawn, merged or deleted mask leaves no stale row ──
+import threading
+FRAME = "TCRMP20201022_clip_SCP_T101.jpeg"
+d_prune = tempfile.mkdtemp()
+reg_f = MaskRegistry(d_prune)
+check(reg_f.prune_frame('p1', FRAME, []) == 0, "prune on a missing manifest removes nothing")
+check(not os.path.exists(reg_f.manifest_path), "prune on a missing manifest creates no manifest")
+
+# The uid hashes the geometry, so a redraw mints a second row for one mask.
+drawn = {"source_x": 10, "source_y": 20, "rle": {"counts": [1, 2], "size": [100, 200]},
+         "species": "PA", "source_type": "manual_click", "status": "accepted"}
+redrawn = dict(drawn, rle={"counts": [3, 4], "size": [100, 200]})
+old = build_registry_record(FRAME, drawn, "p1", "p1")
+new = build_registry_record(FRAME, redrawn, "p1", "p1")
+check(old["uid"] != new["uid"], "a redraw changes the content-stable uid")
+other_frame = build_registry_record("TCRMP20201022_clip_SCP_T102.jpeg", drawn, "p1", "p1")
+other_project = build_registry_record(FRAME, drawn, "p10", "p10")
+for rec in (old, new, other_frame):
+    reg_f.upsert(rec)
+reg_f.upsert(dict(other_project, uid="P10-" + other_project["uid"]))
+check(len(reg_f.rows()) == 4, "four rows before the prune (two for the redrawn mask)")
+check(reg_f.prune_frame('p1', FRAME, {new["uid"]}) == 1, "prune removes the redrawn mask's old row")
+rows_f = {r["uid"]: r for r in reg_f.rows()}
+check(old["uid"] not in rows_f and rows_f.get(new["uid"], {}).get("species") == "PA",
+      "the redrawn mask keeps one row, under its new uid")
+check(other_frame["uid"] in rows_f, "another frame of the same project is untouched")
+check("P10-" + other_project["uid"] in rows_f,
+      "the same frame name in project p10 is untouched (project ids match exactly)")
+
+# Nothing to remove: no rewrite (os.replace would give the manifest a new inode).
+ino_before = os.stat(reg_f.manifest_path).st_ino
+check(reg_f.prune_frame('p1', FRAME, [new["uid"]]) == 0, "a second prune removes nothing")
+check(os.stat(reg_f.manifest_path).st_ino == ino_before, "a prune that removes nothing never rewrites the manifest")
+
+# A frame whose every mask was deleted keeps no row; padded ids still match,
+# because the matrix strips project_id too.
+reg_f.upsert(dict(old, project_id=" p1 "))
+check(reg_f.prune_frame('p1', FRAME, ()) == 2, "an empty keep set removes every row of the frame, padded id included")
+check(not any(r["source_image"] == FRAME and r["project_id"].strip() == "p1" for r in reg_f.rows()),
+      "no row of the emptied frame is left")
+
+# Bad input is refused before anything is read or written.
+ino_before = os.stat(reg_f.manifest_path).st_ino
+n_before = len(reg_f.rows())
+for args, exc, why in [(("", FRAME, []), ValueError, "a blank project id"),
+                       (("p1", None, []), ValueError, "a missing frame name"),
+                       (("p1", "   ", []), ValueError, "a blank frame name"),
+                       ((7, FRAME, []), ValueError, "a project id that is not a string"),
+                       (("p1", FRAME, new["uid"]), TypeError, "one uid string instead of a collection"),
+                       (("p1", FRAME, None), TypeError, "keep_uids None")]:
+    try:
+        reg_f.prune_frame(*args)
+        raised = None
+    except Exception as e:
+        raised = e
+    check(isinstance(raised, exc) and 'prune_frame' in str(raised),
+          f"prune_frame refuses {why} with {exc.__name__} naming itself (got {raised!r})")
+check(os.stat(reg_f.manifest_path).st_ino == ino_before and len(reg_f.rows()) == n_before == 2,
+      f"refused calls leave the manifest as it was (got {len(reg_f.rows())} rows, expected 2)")
+
+# Hostile frame names round-trip through the CSV and match exactly.
+hostile = 'odd, "name"\nwith <b>&amp;.jpeg'
+reg_f.upsert({"uid": "H-x1y1-aaaa", "source_image": hostile, "project_id": "p1", "status": "accepted"})
+reg_f.upsert({"uid": "H-x1y1-bbbb", "source_image": hostile, "project_id": "p1", "status": "accepted"})
+reg_f.upsert({"uid": "H-x1y1-cccc", "source_image": hostile + " ", "project_id": "p2", "status": "accepted"})
+check(reg_f.prune_frame('p1', hostile, ["H-x1y1-bbbb"]) == 1, "a hostile frame name prunes its stale row")
+check({r["uid"] for r in reg_f.rows() if "odd" in r["source_image"]} == {"H-x1y1-bbbb", "H-x1y1-cccc"},
+      "the hostile name round-trips and the other project's row stays")
+
+# Concurrent writers: upserts on other frames racing prunes of FRAME lose nothing.
+reg_f.upsert(new)
+errors = []
+
+
+def _upsert_many(tag):
+    try:
+        for i in range(15):
+            reg_f.upsert({"uid": f"C{tag}-{i}", "source_image": f"f{tag}_{i}.jpeg",
+                          "project_id": "p1", "status": "accepted"})
+    except Exception as e:  # recorded, then checked below
+        errors.append(e)
+
+
+def _prune_many():
+    try:
+        for _ in range(15):
+            reg_f.upsert(dict(old, project_id="p1"))
+            reg_f.prune_frame('p1', FRAME, [new["uid"]])
+    except Exception as e:  # recorded, then checked below
+        errors.append(e)
+
+
+workers = [threading.Thread(target=_upsert_many, args=(t,)) for t in "ab"]
+workers += [threading.Thread(target=_prune_many) for _ in range(2)]
+for t in workers:
+    t.start()
+for t in workers:
+    t.join()
+rows_c = {r["uid"] for r in reg_f.rows()}
+check(not errors, f"no writer raised (got {errors})")
+check(all(f"C{t}-{i}" in rows_c for t in "ab" for i in range(15)),
+      "every concurrently upserted row survives the racing prunes")
+check(new["uid"] in rows_c and old["uid"] not in rows_c, "the frame ends with only its current mask")
+
+# ── default_registry_dir: TCRMP_MASK_REGISTRY_DIR is read in one place ──
+from _reefreview.mask_registry import default_registry_dir, REGISTRY_DIR_ENV
+check(REGISTRY_DIR_ENV == 'TCRMP_MASK_REGISTRY_DIR', "the variable name is one named constant")
+_saved_env = os.environ.get(REGISTRY_DIR_ENV)
+_module_default = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE)))), 'inprocess', '_mask_registry')
+try:
+    os.environ[REGISTRY_DIR_ENV] = d_prune
+    check(default_registry_dir() == os.path.abspath(d_prune), "the variable, when set, names the registry folder")
+    check(MaskRegistry().root == os.path.abspath(d_prune), "MaskRegistry() with no root follows the variable")
+    check(MaskRegistry(d).root == os.path.abspath(d), "an explicit root wins over the variable")
+    for blank in ("", "   "):
+        os.environ[REGISTRY_DIR_ENV] = blank
+        check(default_registry_dir() == _module_default,
+              f"a blank variable ({blank!r}) means the module folder (got {default_registry_dir()})")
+    os.environ.pop(REGISTRY_DIR_ENV)
+    check(default_registry_dir() == _module_default, "an unset variable means <module>/inprocess/_mask_registry")
+finally:
+    if _saved_env is None:
+        os.environ.pop(REGISTRY_DIR_ENV, None)
+    else:
+        os.environ[REGISTRY_DIR_ENV] = _saved_env
+
 # cleanup: every temp dir this test made
-for _p in (d, d_old, d_purge):
+for _p in (d, d_old, d_purge, d_prune):
     shutil.rmtree(_p, ignore_errors=True)
-check(not any(os.path.exists(_p) for _p in (d, d_old, d_purge)), "temp dirs removed")
+check(not any(os.path.exists(_p) for _p in (d, d_old, d_purge, d_prune)), "temp dirs removed")
 
 print("PASS" if _fail == 0 else f"{_fail} FAILED"); sys.exit(1 if _fail else 0)

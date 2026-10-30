@@ -72,8 +72,14 @@ def _project_id_from_dir(export_dir):
 
 def _upsert_registry_for_frame(filename, seg, export_dir, reviewer=''):
     """Upsert every mask of this frame (accepted AND rejected) into the
-    permanent cross-project mask registry, keyed by canonical uid. Never
-    raises: a registry hiccup must never break the export.
+    permanent cross-project mask registry, keyed by canonical uid, then
+    remove the frame's rows whose mask is no longer on it: a uid hashes the
+    mask's footprint, so a redrawn, merged or deleted mask leaves its old
+    row behind. The prune runs only when every mask of the frame was
+    recorded, and only for a run project (TCRMP_PROJECT_ID set, or a run_*
+    folder in export_dir): every Annotate Images session records under the
+    one project id _standalone, where a frame name can belong to another
+    session. Never raises: a registry hiccup must never break the export.
     """
     try:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -82,17 +88,18 @@ def _upsert_registry_for_frame(filename, seg, export_dir, reviewer=''):
             sys.path.insert(0, scripts_dir)
         from _reefreview.mask_registry import MaskRegistry, build_registry_record
 
-        registry_root = os.environ.get('TCRMP_MASK_REGISTRY_DIR') or MaskRegistry().root
-        reg = MaskRegistry(root=registry_root)
+        reg = MaskRegistry()
         # The orchestrator stamps TCRMP_PROJECT_ID (project.json's unprefixed
         # 'id') into os.environ for the annotator apps; the label-coverage
         # matrix (_matrix/builder.py) groups/looks up registry rows by that
         # SAME unprefixed id. Prefer it so registry writes and matrix reads
         # agree on the key; fall back to the (also unprefixed) dir-derived id
         # for a standalone launch with no orchestrator env.
-        project_id = os.environ.get('TCRMP_PROJECT_ID') or _project_id_from_dir(export_dir)
+        env_project_id = os.environ.get('TCRMP_PROJECT_ID')
+        project_id = env_project_id or _project_id_from_dir(export_dir)
         project_name = project_id
 
+        keep_uids, recorded_all = set(), True
         for mask in seg.get('masks', []):
             try:
                 # Identity: the mask's own reviewer wins, else the export-time
@@ -101,11 +108,21 @@ def _upsert_registry_for_frame(filename, seg, export_dir, reviewer=''):
                     filename, mask, project_id, project_name,
                     reviewer=(mask.get('reviewer') or reviewer))
                 if rec is None:
+                    recorded_all = False
                     continue
+                keep_uids.add(rec['uid'])
                 reg.upsert(rec)
             except Exception as e:
+                recorded_all = False
                 log.warning("Registry upsert failed for a mask in %s (non-fatal): %s",
                             filename, e)
+        in_run_project = bool(env_project_id) or any(
+            part.startswith('run_') for part in os.path.abspath(export_dir).split(os.sep))
+        if recorded_all and in_run_project:
+            removed = reg.prune_frame(project_id, os.path.basename(filename), keep_uids)
+            if removed:
+                log.info("Registry: removed %d row(s) of %s whose mask is no longer on the frame",
+                         removed, filename)
     except Exception as e:
         log.warning("Registry upsert failed for %s (non-fatal): %s", filename, e)
 
@@ -192,7 +209,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         # frame (accepted AND rejected) gets a census row, keyed on its
         # content-stable uid. Runs before any skip guard below so a frame
         # whose masks are all rejected (or otherwise excluded from export)
-        # still lands in the registry. Never fatal to the export.
+        # still reaches the registry. Never fatal to the export.
         # Identity (D2): an accepted mask that reached export without a
         # reviewer gets the session reviewer now, so the exported record
         # and the registry row both say who signed it off.

@@ -3826,6 +3826,8 @@ def _upsert_registry_row(filename, mask, export_dir):
     _upsert_registry_for_frame (same import/root resolution, same
     TCRMP_PROJECT_ID-first project_id rule so edit-time and export-time
     writes agree on the key for a given mask_uid), but for a single mask.
+    It never prunes: a relabel or status change keeps the footprint, so the
+    uid does not change; the next export of the frame does the pruning.
     Never raises: a registry hiccup must never break the edit. Caller is
     responsible for not calling this on expert-locked masks.
     """
@@ -3836,8 +3838,7 @@ def _upsert_registry_row(filename, mask, export_dir):
             sys.path.insert(0, scripts_dir)
         from _reefreview.mask_registry import MaskRegistry, build_registry_record
 
-        registry_root = os.environ.get('TCRMP_MASK_REGISTRY_DIR') or MaskRegistry().root
-        reg = MaskRegistry(root=registry_root)
+        reg = MaskRegistry()
         project_id = os.environ.get('TCRMP_PROJECT_ID') or _derive_project_id(export_dir)
         project_name = os.environ.get('TCRMP_PROJECT_NAME') or project_id
 

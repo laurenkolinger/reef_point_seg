@@ -58,8 +58,35 @@ def normalize_reviewer(value):
     return str(value or '').strip().upper()[:8]
 
 
+# Environment variable that moves the registry MaskRegistry() opens when no
+# root is passed. Read only by default_registry_dir().
+REGISTRY_DIR_ENV = 'TCRMP_MASK_REGISTRY_DIR'
+
+
 def default_registry_dir():
-    """<module>/inprocess/_mask_registry/ resolved from this package."""
+    """The folder MaskRegistry() keeps manifest.csv in when no root is passed.
+
+    The registry path rule, in one place:
+      * TCRMP_MASK_REGISTRY_DIR, when set to a non-blank value, names the
+        folder. The annotator exports (combined annotator, Edit Masks, Segment
+        Images) and Edit Masks' per-edit upsert open the registry this way, so
+        the variable redirects all of them; scripts/run_all_tests.sh and
+        scripts/tests/_isolation.py point it at a temp folder.
+      * Otherwise the folder is <module>/inprocess/_mask_registry/, resolved
+        from this package.
+      * The label coverage matrix does not use this: scripts/_matrix/builder.py,
+        stats.py and preferences.py always open <inprocess_root>/_mask_registry
+        under the inprocess root they are handed, so the variable never moves
+        the matrix. The matrix suites move inprocess_root instead, and the
+        write guard in scripts/tests/_isolation.py, which most suites install
+        first, refuses any write to the live store.
+
+    Returns:
+        str: an absolute folder path (the folder may not exist yet).
+    """
+    configured = (os.environ.get(REGISTRY_DIR_ENV) or '').strip()
+    if configured:
+        return os.path.abspath(configured)
     pkg = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.dirname(os.path.dirname(pkg))     # scripts/.. = github_repo
     module_root = os.path.dirname(repo)              # github_repo/.. = reef_point_seg
@@ -241,6 +268,53 @@ class MaskRegistry:
             shutil.copy2(self.manifest_path, backup)
             self._write_all(keep)
         return removed, backup
+
+    def prune_frame(self, project_id, source_image, keep_uids):
+        """Remove the rows of one project's frame whose mask is no longer on it.
+
+        A uid hashes the mask's footprint, so a mask redrawn, merged or
+        deleted after an export leaves its old row. An export calls this once
+        per frame, after upserting the frame's masks: under the manifest
+        lock, rows whose project_id and source_image match (compared
+        stripped, as the matrix reads them) and whose uid is not in keep_uids
+        are removed. The manifest is rewritten only when a row goes, and no
+        backup is written, because this runs on every frame export.
+
+        Parameters:
+            project_id: the frame's project id, a non-blank str.
+            source_image: the frame's image basename, a non-blank str.
+            keep_uids: iterable of the uids now on the frame (empty when no
+                mask is left); not a single str.
+
+        Returns:
+            int: the number of rows removed; 0 when there is no manifest.
+
+        Raises:
+            ValueError: project_id or source_image is not a non-blank str.
+            TypeError: keep_uids is a str or bytes, or not iterable.
+        """
+        for name, value in (('project_id', project_id), ('source_image', source_image)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"prune_frame: {name} must be a non-blank string, got {value!r}")
+        if isinstance(keep_uids, (str, bytes)):
+            raise TypeError("prune_frame: keep_uids must be a collection of uids, not one string")
+        try:
+            keep = {str(u).strip() for u in keep_uids}
+        except TypeError as e:
+            raise TypeError(f"prune_frame: keep_uids must be iterable, got {keep_uids!r}") from e
+        pid, image = project_id.strip(), source_image.strip()
+        with self._locked():
+            if not os.path.exists(self.manifest_path):
+                return 0
+            records = self.load()
+            kept = {uid: rec for uid, rec in records.items()
+                    if uid in keep
+                    or (rec.get('project_id') or '').strip() != pid
+                    or (rec.get('source_image') or '').strip() != image}
+            removed = len(records) - len(kept)
+            if removed:
+                self._write_all(kept)
+        return removed
 
     def _unused_backup_path(self):
         """manifest.csv.bak-<YYYYMMDD-HHMMSS> (AST), then -2, -3, ... until
