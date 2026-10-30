@@ -415,15 +415,23 @@ def ingest(source, dest, limit=None, log=print):
         fh.write("".join(name + "\n" for name in classes))
     _write_data_yaml(dest, classes)
 
-    # Only written when a case clash actually occurred, so a source with none
-    # stages byte-identically to a build that predates this rule.
+    # Rewritten every run, like ingest_yolo_boxes.py's own rename_map.csv,
+    # so a run that disambiguates nothing also clears a stale row a prior
+    # run on this same dest left behind (for example after the case twin
+    # that caused it is removed from the source and the source re-staged).
+    # A dest that has never had a disambiguation still keeps no
+    # rename_map.csv at all, so a source with no case twins stages
+    # byte-identically to a build that predates this rule.
     n_case_disambiguated = len(renamed)
+    rename_map_path = os.path.join(dest, "rename_map.csv")
     if renamed:
-        with open(os.path.join(dest, "rename_map.csv"), "w",
+        with open(rename_map_path, "w",
                   newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh, lineterminator="\n")
             writer.writerow(("original", "staged"))
             writer.writerows(renamed)
+    elif os.path.exists(rename_map_path):
+        os.remove(rename_map_path)
 
     src_license = os.path.join(source, "LICENSE.md")
     if os.path.isfile(src_license):

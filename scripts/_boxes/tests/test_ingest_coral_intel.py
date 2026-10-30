@@ -54,6 +54,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 from _boxes import ingest_coral_intel as ing  # noqa: E402
+from _boxes import ingest_yolo_boxes as yb  # noqa: E402
 
 _fail = 0
 
@@ -101,6 +102,16 @@ def build_source(root, license_text=None):
 
 
 def main():
+    # Coral Intel's own "except IngestError" (its CLI __main__, and any
+    # future caller) only catches a refusal from the reused case-safety
+    # planner (_case_safe_names, which raises ingest_yolo_boxes.IngestError)
+    # because the two names are the same class, not two classes that happen
+    # to share a name. Asserted directly here rather than only exercised
+    # indirectly through the 255-byte refusal test's except clause.
+    check(ing.IngestError is yb.IngestError,
+          "ingest_coral_intel.IngestError and ingest_yolo_boxes.IngestError "
+          "are the same class")
+
     src = tempfile.mkdtemp(prefix="boxes_ingest_src_")
     dest = tempfile.mkdtemp(prefix="boxes_ingest_dest_")
     bad = tempfile.mkdtemp(prefix="boxes_ingest_bad_")
@@ -302,6 +313,20 @@ def main():
                   "a re-stage over the existing folder repeats the same disambiguation")
             check(sorted(os.listdir(os.path.join(twin_out, "images"))) == twin_images,
                   "a re-stage writes the same staged names, not a second copy")
+
+            # ---- case safety: a shrink then restage clears a stale rename_map.csv ---
+            # Removing the losing twin from the source and re-staging into the
+            # same dest must leave rename_map.csv agreeing with the manifest:
+            # neither keeps describing a disambiguation this run did not make.
+            os.remove(os.path.join(twin_src, "images", "nurse-shark_1.png"))
+            os.remove(os.path.join(twin_src, "annotations", "nurse-shark_1.txt"))
+            shrunk = ing.ingest(twin_src, twin_out, log=lambda m: None)
+            check(shrunk["n_case_disambiguated"] == 0,
+                  f"the source's one remaining record has no case twin left "
+                  f"(got {shrunk['n_case_disambiguated']})")
+            check(not os.path.exists(os.path.join(twin_out, "rename_map.csv")),
+                  "rename_map.csv is cleared once the run it described no "
+                  "longer disambiguates anything")
         finally:
             shutil.rmtree(twin_src, ignore_errors=True)
 
