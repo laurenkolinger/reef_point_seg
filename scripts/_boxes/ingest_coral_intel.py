@@ -380,7 +380,10 @@ def ingest(source, dest, limit=None, log=print):
     for i, stem in enumerate(staged, 1):
         src_img = image_path[stem]
         dst_stem = staged_stem[stem]
-        dst_img_name = dst_stem + os.path.splitext(src_img)[1].lower()
+        # _image_for only ever probes the lowercase extensions in IMAGE_EXTS,
+        # so this extension is already exactly as found on disk; no .lower()
+        # needed, matching the verbatim copy this stager has always made.
+        dst_img_name = dst_stem + os.path.splitext(src_img)[1]
         if dst_stem != stem:
             renamed.append((os.path.basename(src_img), dst_img_name))
         if _copy_if_changed(src_img, os.path.join(dest, "images", dst_img_name)):
