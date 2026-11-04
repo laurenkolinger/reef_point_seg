@@ -563,7 +563,8 @@ def test_wait_decision_blocks_like_refused():
         before = len(_POPEN_CALLS)
         result = runner.run_cli_stage(step, cmd)
         check(result == {"error": "GPU right of way: wait, a manual edit window may "
-                                   "free the card soon.", "busy": True},
+                                   "free the card soon.", "busy": True,
+                         stage_runner.GPU_REFUSED_KEY: True},
               f"a wait decision refuses with its own message for tier {tier!r}: {result}")
         check(len(_POPEN_CALLS) == before, f"a wait decision never spawns ({tier})")
         check(_CLAIM_CALLS == [], f"a wait decision never claims ({tier})")
@@ -584,7 +585,8 @@ def test_unknown_decision_word_blocks_by_default():
     runner = _new_runner({"6": "vega"})
     before = len(_POPEN_CALLS)
     result = runner.run_cli_stage(6, ["true"])
-    check(result == {"error": "GPU right of way: quarantined pending review.", "busy": True},
+    check(result == {"error": "GPU right of way: quarantined pending review.", "busy": True,
+                     stage_runner.GPU_REFUSED_KEY: True},
           f"an unrecognised decision word refuses with its own message: {result}")
     check(len(_POPEN_CALLS) == before, "an unrecognised decision word never spawns")
     check(_CLAIM_CALLS == [], "an unrecognised decision word never claims")
@@ -597,7 +599,8 @@ def test_missing_decision_key_blocks_with_the_fallback_message():
     runner = _new_runner({"4": "human"})
     before = len(_POPEN_CALLS)
     result = runner.run_cli_stage("4", ["true"])
-    check(result == {"error": "GPU right of way returned no usable answer.", "busy": True},
+    check(result == {"error": "GPU right of way returned no usable answer.", "busy": True,
+                     stage_runner.GPU_REFUSED_KEY: True},
           f"a missing decision key refuses with the generic fallback message: {result}")
     check(len(_POPEN_CALLS) == before, "a missing decision key never spawns")
     check(_CLAIM_CALLS == [], "a missing decision key never claims")
@@ -696,7 +699,8 @@ def test_refusal_never_reaches_apply_env_or_claim():
     runner = _new_runner({"6": "vega"})
     before = len(_POPEN_CALLS)
     result = runner.run_cli_stage(6, ["true"])
-    check(result == {"error": "GPU right of way: vega is busy for testing.", "busy": True},
+    check(result == {"error": "GPU right of way: vega is busy for testing.", "busy": True,
+                     stage_runner.GPU_REFUSED_KEY: True},
           f"a refused check still returns the busy-result shape: {result}")
     check(len(_POPEN_CALLS) == before, "a refused check never spawns")
     check(_CLAIM_CALLS == [], "a refused check never claims")

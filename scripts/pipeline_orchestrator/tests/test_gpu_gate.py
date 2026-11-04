@@ -248,7 +248,8 @@ def test_gated_stage_refused_never_spawns():
     runner = _new_runner({"6": "vega"})
     before = len(_POPEN_CALLS)
     result = runner.run_cli_stage(6, ["true"])
-    check(result == {"error": "GPU right of way: vega is busy for testing.", "busy": True},
+    check(result == {"error": "GPU right of way: vega is busy for testing.", "busy": True,
+                     stage_runner.GPU_REFUSED_KEY: True},
           f"a refused check returns the busy-result shape: {result}")
     check(len(_POPEN_CALLS) == before, "Popen was never called for a refused stage")
     check(_CLAIM_CALLS == [], "claim() is never reached when check() refuses")
@@ -354,7 +355,8 @@ def test_malformed_check_reply_fails_closed_rather_than_crashing():
     gpu_claim.check = lambda module, tier=None, by="LO", cards_wanted=None: {}
     runner = _new_runner({"6": "vega"})
     result = runner.run_cli_stage(6, ["true"])
-    check(result == {"error": stage_runner.GPU_NO_USABLE_ANSWER_MESSAGE, "busy": True},
+    check(result == {"error": stage_runner.GPU_NO_USABLE_ANSWER_MESSAGE, "busy": True,
+                     stage_runner.GPU_REFUSED_KEY: True},
           f"a malformed check reply fails closed, with the fallback message: {result}")
 
 

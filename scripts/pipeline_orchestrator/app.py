@@ -28,7 +28,7 @@ import host_open
 import model_card_hook
 import remap_loader
 import vicarius_bridge as vic
-from stage_runner import StageRunner, busy_result, find_free_port
+from stage_runner import GPU_REFUSED_KEY, StageRunner, busy_result, find_free_port
 from orchestrator_config import (
     REPO_DIR, PYTHON_PATHS, ENTRY_POINTS, WORKING_DIRS, STAGE_PORTS,
     PRESET_DIRS, PATHS, CONFIG_PATH, ORCHESTRATOR_PORT, DEFAULT_STEP_CONFIGS,
@@ -135,6 +135,10 @@ FLASK_BUSY_ADVICE = "Open the one that is running, or press Stop, before startin
 # reader can find the one process the orchestrator can no longer stop.
 ORPHAN_NOTE = (" It is process {pid}, which outlived an orchestrator restart, so the "
                "orchestrator cannot stop it.")
+# Put before the GPU gate's own sentence when the gate, not a live process of
+# the step, refused the press: the step is not running, so it is never
+# called busy.
+GPU_REFUSED_LEAD = "{label} did not start. "
 
 # How much of an error message the VICARIUS process_end note keeps.
 _VIC_NOTE_MAX_CHARS = 500
@@ -4543,15 +4547,24 @@ def _busy_refusal_for(step, result):
     Names the tile the reader sees, says what to do (a CLI stage finishes on
     its own; a Flask sub-app never does and has a Stop button), and, when the
     live process outlived an orchestrator restart, names its pid so it can be
-    stopped by hand, since the runner no longer owns it.
+    stopped by hand, since the runner no longer owns it. A refusal the GPU
+    right-of-way gate made keeps the gate's own sentence (who holds the
+    cards, since when), led by the tile name, because the step itself is
+    not running.
 
     Parameters:
         step: the integer step key that was refused.
         result: the busy result from the probe or the runner, carrying
-            "busy": True and, for an orphan, "orphan_pid".
+            "busy": True and, for an orphan, "orphan_pid", or, for a GPU
+            gate refusal, GPU_REFUSED_KEY and the gate's message as "error".
     Returns:
-        a dict with "error", "busy": True and, for an orphan, "orphan_pid".
+        a dict with "error", "busy": True and, for an orphan, "orphan_pid";
+        for a GPU gate refusal, GPU_REFUSED_KEY: True as well.
     """
+    if result.get(GPU_REFUSED_KEY):
+        lead = GPU_REFUSED_LEAD.format(label=step_ref(step))
+        return {"error": lead + str(result.get("error", "")), "busy": True,
+                GPU_REFUSED_KEY: True}
     advice = FLASK_BUSY_ADVICE if runner.ports.get(step) else BUSY_ADVICE
     refusal = busy_result(step, label=step_ref(step), advice=advice)
     orphan_pid = result.get("orphan_pid")
@@ -5250,8 +5263,9 @@ def create_app():
             if "error" in result:
                 if result.get("busy"):
                     # The step's process from an earlier press is still
-                    # alive and nothing was spawned: name the tile the
-                    # reader sees, give back what this request stamped
+                    # alive, or the GPU gate refused, and nothing was
+                    # spawned: name the tile the reader sees, say which of
+                    # the two it was, give back what this request stamped
                     # over, and leave the live run alone. The launch record
                     # belongs to the press that really started that process
                     # and is left exactly as it is.

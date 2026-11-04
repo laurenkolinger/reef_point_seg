@@ -35,8 +35,9 @@ Covers:
             process list and refused, and the refusal names its pid; a
             refusal whose process_start opened no event closes nothing; a
             busy Flask sub-app (Fetch Labels) is told to use Stop rather
-            than wait and keeps its saved port; an ordinary failure still
-            marks the step errored.
+            than wait and keeps its saved port; a GPU right-of-way refusal
+            keeps the gate's own sentence and never says "already running";
+            an ordinary failure still marks the step errored.
 
 Nothing here reaches a real process: subprocess.run and subprocess.Popen are
 stubbed at module level, the VICARIUS bridge is replaced by a recorder, and
@@ -774,6 +775,46 @@ def test_a_busy_flask_stage_gets_its_own_advice_and_keeps_its_port():
         _close(tmp)
 
 
+def test_a_gpu_right_of_way_refusal_keeps_its_own_words():
+    """A press refused by the GPU gate (a Voyager run holds the cards) must
+    say so. Before this, the route relabelled every busy-marked refusal as
+    "Train Model ... is already running", so a person saw a step that was
+    not running blamed for a refusal the GPU gate made."""
+    vic = _fresh_vic()
+    client, tmp, run_dir, dataset = _open_bbox_project()
+    real_check = stage_runner.gpu_claim.check
+    real_stages = appmod.runner.gpu_stages
+    gate_message = ("GPU right of way: VOYAGER holds the cards (test run, since "
+                    "2026-11-03 22:50 AST). VICARIUS will not start a second model "
+                    "run on top of it.")
+    try:
+        appmod.runner.gpu_stages = {str(_STEP): "vega"}
+        stage_runner.gpu_claim.check = lambda *a, **k: {
+            "decision": "refused", "holders": [], "message": gate_message}
+        _put_config(client, _SECOND_CONFIG)
+        with _Stubs(build=_fake_build) as s:
+            r = client.post(f"/api/step/{_STEP}/run")
+        body = r.get_json() or {}
+        check(r.status_code == 409, f"the refusal answers 409: {r.status_code} {body}")
+        check(gate_message in body.get("error", ""),
+              f"the gate's own sentence reaches the page: {body}")
+        check("already running" not in body.get("error", ""),
+              f"nothing claims the step is running: {body}")
+        check(body["error"].startswith(appmod.step_ref(_STEP)),
+              f"the refusal names the tile that was pressed: {body}")
+        check(body.get("busy") is True and body.get(stage_runner.GPU_REFUSED_KEY) is True,
+              f"both markers ride along: {body}")
+        check(len(s.launch_calls) == 1, "the real runner was asked once and refused")
+        check(not appmod.runner.is_running(_STEP), "nothing was spawned")
+        check(_step6()["status"] != "running", f"the step is not left marked running: {_step6()}")
+        check(vic.ends and vic.ends[-1]["status"] == "failed",
+              f"the refused press's own event is closed: {vic.ends}")
+    finally:
+        stage_runner.gpu_claim.check = real_check
+        appmod.runner.gpu_stages = real_stages
+        _close(tmp)
+
+
 def test_an_ordinary_failure_still_marks_the_step_errored():
     vic = _fresh_vic()
     client, tmp, run_dir, dataset = _open_bbox_project()
@@ -816,6 +857,7 @@ if __name__ == "__main__":
     run(test_a_refusal_whose_bridge_opened_no_event_closes_nothing)
     run(test_a_driver_that_outlived_a_restart_is_found_and_refused)
     run(test_a_busy_flask_stage_gets_its_own_advice_and_keeps_its_port)
+    run(test_a_gpu_right_of_way_refusal_keeps_its_own_words)
     run(test_an_ordinary_failure_still_marks_the_step_errored)
 
     leftovers = [d for d in _FIXTURES if os.path.exists(d)]

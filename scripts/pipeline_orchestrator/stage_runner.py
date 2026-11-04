@@ -70,6 +70,13 @@ _GPU_STARTABLE_DECISIONS = frozenset({"granted", "unregistered"})
 # process, is why nothing spawned.
 GPU_NO_USABLE_ANSWER_MESSAGE = "GPU right of way returned no usable answer."
 
+# Marks a refusal the GPU gate made, beside the "busy" marker it shares with a
+# step whose own process is alive. Both mean nothing was spawned, so a route
+# undoes its launch stamps the same way; only this one says the step is not
+# running, so a route must show the gate's own message, never "already
+# running".
+GPU_REFUSED_KEY = "gpu_refused"
+
 # gpu_claim.check(cards_wanted=...) value for a stage that always uses one
 # card, however many cards its row allows on the current traffic preset
 # (docs/superpowers/specs/2026-09-28-gpu-traffic-design.md, section 3).
@@ -284,9 +291,11 @@ class StageRunner:
             other), and an answer with no "decision" key at all, both refuse
             by default rather than starting the stage on a word nobody
             taught this file to recognise. Otherwise a busy_result-shaped
-            {"error": <right-of-way message>, "busy": True}, so every route
-            that already handles a busy stage handles a right-of-way refusal
-            with no change (spec: "Gates (where each tier asks)"). The
+            {"error": <right-of-way message>, "busy": True,
+            GPU_REFUSED_KEY: True}, so every route that already handles a
+            busy stage undoes its launch stamps with no change (spec: "Gates
+            (where each tier asks)"), and a route that words a busy refusal
+            itself can tell this one apart and keep the gate's message. The
             message is the answer's own when it has one, else
             GPU_NO_USABLE_ANSWER_MESSAGE.
 
@@ -317,7 +326,7 @@ class StageRunner:
         self._gpu_answers[step] = decision
         if decision.get("decision") not in _GPU_STARTABLE_DECISIONS:
             message = decision.get("message") or GPU_NO_USABLE_ANSWER_MESSAGE
-            return {"error": message, "busy": True}
+            return {"error": message, "busy": True, GPU_REFUSED_KEY: True}
         return None
 
     def _apply_gpu_env(self, step, env):
