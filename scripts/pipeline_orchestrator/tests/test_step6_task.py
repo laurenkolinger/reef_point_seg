@@ -177,7 +177,7 @@ def test_task_select_is_inside_advanced():
     # back to the previous details (the DDP explainer) and computes the wrong
     # window. The bounds are then computed by matching nested details tags
     # from the opening tag, so the window does not depend on where the
-    # control happens to sit: a control moved OUT lands outside
+    # control happens to sit: a control moved OUT ends up outside
     # [open_at, close_at) and fails.
     adv_at = panel.index("Open the training task and subject, the augmentation")
     open_at = panel.rindex("<details", 0, adv_at)
