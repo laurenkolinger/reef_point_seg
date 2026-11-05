@@ -1163,24 +1163,35 @@ def test_stats_tooltips_distinguish_instances_from_images():
     """T20261103-195358: a count of masks or instances is not a count of
     images, and one image can carry several; the Totals tooltip and the two
     per-image chart captions say so plainly, never only the at-least-one
-    phrasing that a reader could still read as a 1:1 count."""
+    phrasing that a reader could still read as a 1:1 count.
+
+    Round 2 (review D4): the two counts are equal whenever every counted
+    image carries exactly one mask (common with one rare species ticked
+    under Species shown), so the clause says the mask count CAN be larger,
+    or the two counts CAN differ, never that they are "never the same" or
+    unconditionally "differ": both are false the moment a chart shows a
+    1:1 image-to-mask ratio, which the chart beside the tooltip can do."""
     tpl = _read(TEMPLATE)
     check("one image can carry more than one mask" in tpl,
-          "the Totals tooltip spells out that masks and images are not the same count")
+          "the Totals tooltip spells out that masks and images are not always the same count")
+    for overclaim in ("the two counts are never the same", "never the same count as Masks by year",
+                      "never the same count as Masks by site"):
+        check(overclaim not in tpl, f"the round 1 universal claim is gone: {overclaim!r}")
+
     totals_tip_start = tpl.index('title="Totals count the masks')
     totals_tip = tpl[totals_tip_start:tpl.index('"', totals_tip_start + 7)]
-    check("one image can carry more than one mask" in totals_tip,
-          "the clause sits inside the Totals tooltip itself, not elsewhere on the page")
+    check("one image can carry more than one mask, so the mask count can be larger" in totals_tip,
+          f"the Totals tooltip states a possibility, not a universal: {totals_tip!r}")
 
     year_tip_start = tpl.index('title="Each column is the number of images from one survey year')
     year_tip = tpl[year_tip_start:tpl.index('"', year_tip_start + 7)]
-    check("never the same count as Masks by year" in year_tip,
-          "Images reviewed per year contrasts itself with Masks by year")
+    check("so this can differ from Masks by year" in year_tip,
+          f"Images reviewed per year contrasts itself with Masks by year, as a possibility: {year_tip!r}")
 
     site_tip_start = tpl.index('title="Each bar is the number of images from one site')
     site_tip = tpl[site_tip_start:tpl.index('"', site_tip_start + 7)]
-    check("one image can carry more than one mask" in site_tip,
-          "Images reviewed per site carries the same clarification")
+    check("so the two counts can differ" in site_tip,
+          f"Images reviewed per site carries the same clarification, as a possibility: {site_tip!r}")
 
 
 def main():

@@ -55,6 +55,14 @@
 {%- macro sec(text, about) -%}
 <button type="button" class="tip" aria-label="About {{ about }}" title="{{ text }}"><span aria-hidden="true">i</span></button>
 {%- endmacro -%}
+{#- T20261103-195450 round 2 (review D1): a Tools link must carry admin=1
+    onward when this page is itself in admin mode, the same way the desktop
+    launcher stamps it on the window.open URL that opens this page, or an
+    admin who follows a Tools link away from the pipeline window loses the
+    guided tour on the far side even though they never left admin mode. -#}
+{%- macro tool_href(path) -%}
+{{ path }}{{ '?admin=1' if admin|default(false) else '' }}
+{%- endmacro -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -451,21 +459,21 @@
             <!-- Tools: full pages that live beside the pipeline rather than in
                  it. Each opens in its own tab so the step you were on stays put. -->
             <li class="nav-tool">
-                <a href="/matrix" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/matrix') }}" target="_blank" rel="noopener"
                     title="Cross-project grid of every image against every label, with the training-set builder. Opens in a new tab.">
                     <div class="step-circle">&#9638;</div>
                     <div class="step-info"><div class="step-title">Coverage Matrix</div></div>
                 </a>
             </li>
             <li class="nav-tool">
-                <a href="/labels" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/labels') }}" target="_blank" rel="noopener"
                     title="Edit the canonical label vocabulary, compose a remap, or recode by hand. Opens in a new tab.">
                     <div class="step-circle">&#9782;</div>
                     <div class="step-info"><div class="step-title">Label Manager</div></div>
                 </a>
             </li>
             <li class="nav-tool">
-                <a href="/annotate" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/annotate') }}" target="_blank" rel="noopener"
                     title="Annotate any folder of images outside a pipeline project. Opens in a new tab.">
                     <div class="step-circle">&#9998;</div>
                     <div class="step-info"><div class="step-title">Annotate Images</div></div>
@@ -642,7 +650,7 @@
 
                 <div class="form-row">
                     <div class="form-group">
-                        {%- set t = "Set how many instances of each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target; one image can hold more than one instance of a label, so this does not mean 1000 images. A larger target builds a bigger training set and makes every later step slower." -%}
+                        {%- set t = "Set how many images showing each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target. An image counts once toward every selected label it shows, so a project with several labels holds fewer images than the labels times this number, and the masks drawn on them later can outnumber the images. A larger target builds a bigger training set and makes every later step slower." -%}
                         <div class="field-head">
                             <label for="s3-target">Instances per label</label>
                             {{ q(t, "the per-label target") }}

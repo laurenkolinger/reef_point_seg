@@ -764,13 +764,36 @@ def test_bounding_boxes_tool_is_hidden_outside_admin_mode():
         check('href="/boxes"' in html, f"{admin}: Bounding Boxes link present in admin mode")
 
 
-def test_other_tools_cluster_links_are_unaffected_by_admin():
-    """The admin gate wraps only the Bounding Boxes entry; Coverage Matrix,
-    Label Manager and Annotate Images show the same with admin on or off."""
-    for name, href in (("Coverage Matrix", '"/matrix"'), ("Label Manager", '"/labels"'), ("Annotate Images", '"/annotate"')):
-        off = _render({}, admin=False)
-        on = _render({}, admin=True)
-        check(href in off and href in on, f"{name} ({href}) is present regardless of admin mode")
+def test_other_tools_cluster_links_reach_the_same_pages_with_or_without_admin():
+    """The admin gate (whether the tile is shown at all) wraps only the
+    Bounding Boxes entry; Coverage Matrix, Label Manager and Annotate Images
+    are reachable either way. Round 2 (review D1): their own href now also
+    carries admin=1 while this page is admin, tested separately below, so
+    this check matches the href's own page, not the full string."""
+    off = _render({}, admin=False)
+    on = _render({}, admin=True)
+    for name, path in (("Coverage Matrix", "/matrix"), ("Label Manager", "/labels"), ("Annotate Images", "/annotate")):
+        check(f'href="{path}"' in off, f"{name} ({path}) is present without admin")
+        check(f'href="{path}?admin=1"' in on, f"{name} ({path}) carries admin=1 onward while this page is admin")
+
+
+def test_tools_cluster_links_carry_admin_onward_so_the_tour_is_not_stranded():
+    """T20261103-195450 round 2 (review D1): an admin who follows a Tools
+    link away from the pipeline window must stay admin on the far side, or
+    the 12 tour steps living on the Coverage Matrix, the Label Manager and
+    the annotator (per vega_tour_content.js's own surface field) are
+    unreachable to the one person who is supposed to be able to verify the
+    tour. Without admin=1, the link must read exactly as it did before this
+    fix: no stray query string on an ordinary visit."""
+    on = _render({}, admin=True)
+    off = _render({}, admin=False)
+    for path in ("/matrix", "/labels", "/annotate"):
+        check(f'href="{path}?admin=1" target="_blank"' in on,
+              f"{path} carries admin=1 onward in admin mode: {path}")
+        check(f'href="{path}" target="_blank"' in off,
+              f"{path} carries no admin parameter outside admin mode: {path}")
+        check(f'href="{path}?admin=1&amp;' not in on and f'href="{path}&amp;admin=1"' not in on,
+              f"{path} is not double-escaped or malformed by the admin substitution")
 
 
 def test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag():
@@ -807,17 +830,22 @@ def test_the_wordy_disclosure_summaries_were_trimmed():
           "the Step 6 advanced disclosure reads \"Advanced hyperparameters\" alone")
 
 
-def test_step3_target_tooltip_says_instances_are_not_images():
-    """T20261103-195358: VEGA's counts of masks, boxes or instances are
-    never counts of images, and one image can carry more than one; the
-    Step 3 target field's tooltip says so plainly rather than only naming
-    "frame-instances", a compound a reader could still flatten to a picture
-    count."""
+def test_step3_target_tooltip_matches_what_the_selector_counts():
+    """T20261103-195358 round 2 (review D2): the selector counts a label
+    once per image (scripts/TCRMPcvr_chooseImages/src/select_images.py
+    builds a 0/1 image-by-label presence matrix, select_images.py:1274,
+    before adding to each label's count per chosen image, :838-839), so
+    the Step 3 target counts images showing a label, not raw instances; a
+    round 1 tooltip said the opposite ("one image can hold more than one
+    instance... does not mean 1000 images"), which is true of masks drawn
+    later but false of this selector's own count."""
     tpl = _read(_TPL)
-    check("does not mean 1000 images" in tpl,
-          "the Step 3 target tooltip spells out that instances are not images")
-    check("Set how many instances of each selected label" in tpl,
-          "the tooltip still opens with the action, dropping the frame- jargon")
+    check("Set how many images showing each selected label" in tpl,
+          "the tooltip opens by naming what the selector counts: images, not instances")
+    check("An image counts once toward every selected label it shows" in tpl,
+          "the tooltip states the selector's actual per-image, per-label rule")
+    check("one image can hold more than one instance of a label, so this does not mean 1000 images" not in tpl,
+          "the round 1 wording, which claimed the opposite of what the selector does, is gone")
     check("id=\"s3-target\"" in tpl, "the field itself is still present")
 
 
@@ -895,11 +923,12 @@ if __name__ == "__main__":
     run(test_every_id_the_scripts_read_still_exists)
     print("ADMIN GATE:")
     run(test_bounding_boxes_tool_is_hidden_outside_admin_mode)
-    run(test_other_tools_cluster_links_are_unaffected_by_admin)
+    run(test_other_tools_cluster_links_reach_the_same_pages_with_or_without_admin)
+    run(test_tools_cluster_links_carry_admin_onward_so_the_tour_is_not_stranded)
     run(test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag)
     print("LABEL LENGTH AND COUNT WORDING (T20261103-195450, T20261103-195358):")
     run(test_the_wordy_disclosure_summaries_were_trimmed)
-    run(test_step3_target_tooltip_says_instances_are_not_images)
+    run(test_step3_target_tooltip_matches_what_the_selector_counts)
     print("RELICS:")
     run(test_the_expert_review_surface_left_nothing_behind)
     run(test_dead_page_css_is_gone)

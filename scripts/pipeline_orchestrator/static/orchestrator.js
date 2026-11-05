@@ -65,6 +65,25 @@ function _setServerDownBanner(down) {
     el.style.display = down ? 'block' : 'none';
 }
 
+// Whether this window's own address carries admin=1, the same read app.py's
+// index() does server-side. Used to carry admin mode onward into windows
+// this page opens (T20261103-195450 round 2, review D1): without this, an
+// admin who opens the Combined Annotator, Refine Review or Edit Masks popup
+// from an admin pipeline window loses admin mode (and the guided tour) the
+// moment that window opens, since each is its own page with its own address.
+function isAdminMode() {
+    return new URLSearchParams(window.location.search).get('admin') === '1';
+}
+
+// url with admin=1 added when this window is itself in admin mode, matching
+// the vicarius_ui_os launcher's own withAdmin() naming and behaviour;
+// unchanged when this window is not admin, or url is empty.
+function withAdmin(url) {
+    if (!url || !isAdminMode()) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}admin=1`;
+}
+
 async function api(url, opts = {}) {
     try {
         const resp = await fetch(url, {
@@ -2678,7 +2697,7 @@ async function openStep4testWindow(uiPort, win) {
     // Surface any routing-skip warnings in the panel (non-fatal): they tell the
     // operator that N of M frames were dropped (see routing_report.json).
     renderStep4testWarnings(window._step4testWarnings);
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         // Navigate the popup we opened on the click. No blocker risk here.
         try { win.location.href = url; } catch (e) {}
@@ -3071,7 +3090,7 @@ async function finishStep4loopOpen(r, win) {
         return;
     }
 
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         try { win.location.href = url; } catch (e) {}
         try { win.focus(); } catch (e) {}
@@ -3269,7 +3288,7 @@ async function finishEditMasksOpen(r, win) {
         return;
     }
 
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         try { win.location.href = url; } catch (e) {}
         try { win.focus(); } catch (e) {}
