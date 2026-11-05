@@ -1,0 +1,314 @@
+openapi: 3.1.0
+info:
+  title: VEGA (reef_point_seg orchestrator)
+  version: 1.0.0
+  description: >-
+    The subset of the reef_point_seg pipeline orchestrator's HTTP API this black-box
+    kit covers: the project state and open routes, the Step 6 and Step 7 preset and
+    training-data-summary reads, the project-free training record route, and the two
+    dashboard pages the orchestrator mounts natively (Coverage Matrix, Label
+    Manager). Every route answers JSON unless noted. A refusal is {error: one
+    sentence} with a 4xx or 5xx status. The one write route (project open) is tested
+    only against a project the test itself mints inside the throwaway run folder.
+servers:
+- url: http://127.0.0.1:5050
+  description: >-
+    The production window, when Lauren has started it. Not reached by this kit's own
+    tests: every test here runs against a throwaway instance the launcher starts on
+    its own port.
+tags:
+- name: project
+  description: Whether a project is open, and opening one.
+- name: step6
+  description: "Train panel reads: presets, the training-data preview, trained runs."
+- name: step7
+  description: "Evaluate panel reads: presets."
+- name: pages
+  description: The orchestrator's own page and the two dashboards it mounts natively.
+paths:
+  /:
+    get:
+      operationId: get_index
+      tags: [pages]
+      summary: The orchestrator's own page, rendered with no project open.
+      responses:
+        '200':
+          description: Success. text/html.
+          content:
+            text/html:
+              schema:
+                type: string
+  /api/project/state:
+    get:
+      operationId: get_project_state
+      tags: [project]
+      summary: Whether a project is open, and its state when one is.
+      description: Used as the readiness probe this kit's launcher polls at startup.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectState'
+  /api/project/open:
+    post:
+      operationId: open_project
+      tags: [project]
+      summary: Open the project at an absolute directory.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectOpenRequest'
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, state]
+                properties:
+                  success: {type: boolean, enum: [true]}
+                  state: {type: object}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /api/composites:
+    get:
+      operationId: list_composites
+      tags: [step6]
+      summary: Every training source the Train panel can offer, project-free.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [composites, root, bbox_root]
+                properties:
+                  composites: {type: array, items: {type: object}}
+                  root: {type: string}
+                  bbox_root: {type: string}
+  /api/step/6/presets:
+    get:
+      operationId: list_step6_presets
+      tags: [step6]
+      summary: List the Step 6 training recipes shipped in config/presets/.
+      description: >-
+        One damaged file never takes out the listing: it is reported in place, under
+        its own id, with an `error` key, and every other recipe still reaches the
+        picker.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presets, dir, dataset_subject]
+                properties:
+                  presets: {type: array, items: {type: object}}
+                  dir: {type: string}
+                  dataset_subject: {type: string}
+  /api/step/6/presets/{preset_id}:
+    get:
+      operationId: get_step6_preset
+      tags: [step6]
+      summary: The parsed params dict for one Step 6 preset.
+      parameters:
+      - {name: preset_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preset'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /api/step/6/source_summary:
+    get:
+      operationId: get_step6_source_summary
+      tags: [step6]
+      summary: Read-only preview of a training source's image, label and split counts.
+      parameters:
+      - {name: source_dir, in: query, required: false, schema: {type: string}}
+      - {name: pin_split, in: query, required: false, schema: {type: string}}
+      - {name: valid_ratio, in: query, required: false, schema: {type: string}}
+      - {name: test_ratio, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/step/6/all_runs:
+    get:
+      operationId: list_all_runs
+      tags: [step6]
+      summary: Every trained run the module can see, project-free.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, runs, champion, champion_scope]
+                properties:
+                  ok: {type: boolean, enum: [true]}
+                  runs: {type: array, items: {type: object}}
+                  champion: {}
+                  champion_scope: {type: string, enum: [module]}
+  /api/step/7/presets:
+    get:
+      operationId: list_step7_presets
+      tags: [step7]
+      summary: List the Step 7 evaluation presets shipped in config/eval_presets/.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presets, dir]
+                properties:
+                  presets: {type: array, items: {type: object}}
+                  dir: {type: string}
+  /api/step/7/presets/{preset_id}:
+    get:
+      operationId: get_step7_preset
+      tags: [step7]
+      summary: The parsed params dict for one Step 7 preset.
+      parameters:
+      - {name: preset_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preset'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /matrix/:
+    get:
+      operationId: get_matrix_page
+      tags: [pages]
+      summary: The Coverage Matrix page, mounted natively under /matrix.
+      responses:
+        '200':
+          description: Success. text/html.
+          content:
+            text/html:
+              schema:
+                type: string
+  /labels/:
+    get:
+      operationId: get_labels_page
+      tags: [pages]
+      summary: The Label Manager page, mounted natively under /labels.
+      responses:
+        '200':
+          description: Success. text/html.
+          content:
+            text/html:
+              schema:
+                type: string
+
+components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    ProjectOpenRequest:
+      type: object
+      required: [project_dir]
+      properties:
+        project_dir: {type: string}
+    ProjectState:
+      type: object
+      required: [loaded]
+      properties:
+        loaded: {type: boolean}
+        state: {type: object}
+    Preset:
+      type: object
+      required: [id, name, description, params]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        description: {type: string}
+        params: {type: object}
+    SourceSummary:
+      type: object
+      required:
+      - ok
+      - kind
+      - n_images
+      - n_labels
+      - label_noun
+      - n_classes
+      - n_background
+      - pictures_sentence
+      - split
+      properties:
+        ok: {type: boolean, enum: [true]}
+        name: {type: string}
+        kind: {type: string, enum: [export, composite, standalone, bbox]}
+        path: {type: string}
+        n_images: {type: integer}
+        n_labels: {type: integer}
+        label_noun: {type: string}
+        n_classes: {type: integer}
+        n_background: {type: integer}
+        pictures_sentence: {type: string}
+        split:
+          type: object
+          required: [rule, sentence, n_train, n_valid, n_test, approximate]
+          properties:
+            rule: {type: string, enum: [transect, random, pinned]}
+            sentence: {type: string}
+            n_train: {type: integer}
+            n_valid: {type: integer}
+            n_test: {type: integer}
+            approximate: {type: boolean}
+        warnings: {type: array, items: {type: string}}
+  responses:
+    BadRequest:
+      description: 400. The request is malformed or refused; the error sentence says why.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: 404. The named preset id does not exist under its preset directory.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ServerError:
+      description: 500. The preset file exists but will not parse as the contract requires.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'

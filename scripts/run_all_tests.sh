@@ -127,6 +127,7 @@ SUITES=(
   "py pipeline_orchestrator/tests/test_seed_holdout_guard.py"
   "py pipeline_orchestrator/tests/test_source_family_guard.py"
   "py pipeline_orchestrator/tests/test_workflow_design_conformance.py"
+  "py pipeline_orchestrator/tests/test_step_sidecars.py"
   "py _ablation/tests/test_fish_ablation.py"
   "py TCRMPclip_combinedAnnotate/tests/test_annotator_design.py"
   "py TCRMPclip_combinedAnnotate/tests/test_annotator_layout_stability.py"
@@ -544,6 +545,8 @@ SUITES=(
   # class that is passed over, and every refusal it promises.
   "py _tutorial/tests/test_tutorial_set.py"
   "py _tutorial/tests/test_tutorial_projects.py"
+  # Export project's tool (2026-11-02, LO).
+  "py tests/test_export_project.py"
 )
 
 PASS=0

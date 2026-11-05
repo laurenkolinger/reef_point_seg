@@ -131,19 +131,21 @@ def _read(path):
     return _CACHE[path]
 
 
-def _render(project_state):
+def _render(project_state, admin=False):
     """templates/index.html rendered through Jinja with stand-ins for every
     variable app.py's index() passes.
 
     Parameters:
         project_state: the project payload the page branches its copy on; {}
             renders the page as a segmentation project.
+        admin: the admin flag index() reads from ?admin=1 (T20260903-154500);
+            False renders the page as a direct, non-admin visit.
     Returns:
         The rendered HTML as a string.
     Example:
         _render({"training_source": {"task_default": "detect"}})
     """
-    key = ("render", repr(project_state))
+    key = ("render", repr(project_state), admin)
     if key not in _CACHE:
         from jinja2 import Environment, FileSystemLoader
         env = Environment(
@@ -161,6 +163,7 @@ def _render(project_state):
             master_codes_csv="/stub/master_codes.csv",
             project_loaded=False,
             project_state=project_state,
+            admin=admin,
         )
     return _CACHE[key]
 
@@ -653,10 +656,25 @@ def test_no_banned_word_or_character():
 
 def test_the_window_names_its_author():
     """Every VICARIUS window Lauren builds names her in small text at the
-    bottom of the page."""
+    bottom of the page, and the page closes the first screen there instead of
+    hanging the footer one full viewport below it (T20260922-005800):
+    .app-container's min-height must leave room for the footer's own height,
+    named once as a custom property, rather than claiming the whole viewport
+    for itself before the footer, which sits after it in the markup, ever
+    gets a share."""
     for name, html in _both():
         check("Lauren Olinger" in html, f"{name}: the page footer must name its author")
         check('class="page-foot"' in html, f"{name}: the page footer is missing")
+    css = _read(_CSS)
+    body = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    foot_h_decl = re.search(r"--([\w-]*foot[\w-]*)\s*:\s*[\d.]+px", body, re.IGNORECASE)
+    check(foot_h_decl, "style.css names no footer-height custom property for .app-container to subtract")
+    foot_h_var = foot_h_decl.group(1)
+    container = re.search(r"\.app-container\s*\{([^{}]*)\}", body)
+    check(container, "no .app-container block in style.css")
+    check(re.search(r"min-height:\s*calc\([^)]*var\(--" + re.escape(foot_h_var) + r"\)", container.group(1)),
+          f".app-container's min-height must subtract var(--{foot_h_var}) so the footer "
+          f"closes the first screen; found: {container.group(1).strip()!r}")
 
 
 def test_no_paragraph_of_explanation_is_rendered_on_screen():
@@ -731,6 +749,30 @@ def test_every_id_the_scripts_read_still_exists():
     check(not missing, f"ids the scripts read but the page no longer has: {sorted(set(missing))}")
 
 
+# ── ADMIN GATE ──────────────────────────────────────────────────────
+def test_bounding_boxes_tool_is_hidden_outside_admin_mode():
+    """T20260903-154500: Bounding Boxes is not needed day to day, so the
+    Tools cluster link renders only when the desktop's admin mode stamped
+    ?admin=1 on this window, which index() reads back as the admin flag
+    passed here. Routes stay reachable by URL regardless (not a security
+    gate, a navigation one); only the link in this cluster is at stake."""
+    for admin, html in (("segmentation, no admin", _render({}, admin=False)),
+                        ("detection, no admin", _render({"training_source": {"task_default": "detect"}}, admin=False))):
+        check('href="/boxes"' not in html, f"{admin}: no Bounding Boxes link without admin")
+    for admin, html in (("segmentation, admin", _render({}, admin=True)),
+                        ("detection, admin", _render({"training_source": {"task_default": "detect"}}, admin=True))):
+        check('href="/boxes"' in html, f"{admin}: Bounding Boxes link present in admin mode")
+
+
+def test_other_tools_cluster_links_are_unaffected_by_admin():
+    """The admin gate wraps only the Bounding Boxes entry; Coverage Matrix,
+    Label Manager and Annotate Images show the same with admin on or off."""
+    for name, href in (("Coverage Matrix", '"/matrix"'), ("Label Manager", '"/labels"'), ("Annotate Images", '"/annotate"')):
+        off = _render({}, admin=False)
+        on = _render({}, admin=True)
+        check(href in off and href in on, f"{name} ({href}) is present regardless of admin mode")
+
+
 # ── RELICS ──────────────────────────────────────────────────────────
 def test_the_expert_review_surface_left_nothing_behind():
     """The Expert Review I/O tile was permanently inert while its panel, its
@@ -803,6 +845,9 @@ if __name__ == "__main__":
     run(test_no_hardcoded_off_token_colour_in_the_template)
     print("ID CONTRACT:")
     run(test_every_id_the_scripts_read_still_exists)
+    print("ADMIN GATE:")
+    run(test_bounding_boxes_tool_is_hidden_outside_admin_mode)
+    run(test_other_tools_cluster_links_are_unaffected_by_admin)
     print("RELICS:")
     run(test_the_expert_review_surface_left_nothing_behind)
     run(test_dead_page_css_is_gone)

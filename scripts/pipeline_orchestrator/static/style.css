@@ -36,6 +36,16 @@
        names run to "Confidence threshold" and "Inference run name", which
        wrapped away from their own "?" glyph at that width. */
     --label-w: 188px;
+
+    /* The page footer's own height (T20260922-005800). .app-container's
+       min-height below subtracts it so the footer closes the first screen
+       instead of hanging one full viewport below it: the footer is a sibling
+       after .app-container, not inside it, and that min-height used to claim
+       the whole remaining viewport on its own, pushing the footer out of
+       every screenshot at 946 and 1280 px. Covers one line of footer text at
+       12px/1.6 (19px) plus its 10px/18px padding; the two project families
+       never need a second line at either width. */
+    --foot-h: 50px;
 }
 
 /* The shared block already sets box-sizing; this is the page's own reset. */
@@ -133,7 +143,7 @@ body::after {
 
 .app-container {
     display: flex;
-    min-height: calc(100vh - 54px);
+    min-height: calc(100vh - 54px - var(--foot-h));
 }
 
 /* ── Sidebar (Step Navigation) ────────────────────────────── */

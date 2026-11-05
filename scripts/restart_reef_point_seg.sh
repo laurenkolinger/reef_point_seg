@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Dedicated restarter for the Reef Point Seg orchestrator ONLY.
+# Dedicated restarter for the VEGA (reef_point_seg) orchestrator ONLY.
 #
 # Why this exists: `vicarius restart reef_point_seg` routes through
 # run_pipeline.sh, whose lsof/pgrep stale-sweep is slow and has hung on this
 # box. This script hard-kills the orchestrator + its sub-app ports, starts the
 # Flask app directly via run_pipeline.py, then BLOCKS until the server is
 # actually serving the current template (verified by a live marker) before it
-# reports success. It never touches the VICARIUS UI on :5077.
+# reports success. It never touches the VICARIUS desktop UI on :5090.
 #
 # Usage:  ./restart_reef_point_seg.sh [PORT]   (default PORT=5050)
 set -u
@@ -18,12 +18,14 @@ PY="${REPO_ROOT}/env/bin/python"
 [ -x "$PY" ] || PY="python3"
 LOG="/tmp/reef_point_seg_orch_${PORT}.log"
 
-# Ports owned by this module (orchestrator + its sub-apps). NEVER includes 5077.
+# Ports owned by this module (orchestrator + its sub-apps). NEVER includes the
+# VICARIUS desktop UI on 5090.
 # NEVER includes 5096 either: 5096 is the fixed port of the standalone
 # "Annotate Images" annotator (runner key "annotate", launched from GET
 # /annotate, session dirs under inprocess/_standalone/<session>/). It sits
 # outside the 5080-5089 combined-annotator sweep range on purpose, so a
-# standalone session in progress survives this restart untouched.
+# standalone session in progress survives this restart: step 0 below asks it
+# to save, and nothing here stops it.
 MODULE_PORTS=("$PORT" 5055 5065 5066 5070 5075 5080)
 
 echo "==> Restarting Reef Point Seg orchestrator on port ${PORT}"
@@ -35,9 +37,9 @@ echo "==> Restarting Reef Point Seg orchestrator on port ${PORT}"
 # scripts is flushed (the same cmdline check _kill_all_annotators uses in
 # pipeline_orchestrator/app.py), so an unrelated service sharing this port
 # range is never poked (benthic_species_viewer's serve_edit.py on 5081 and
-# vicariusLLM on 5085 have both been seen live here). A standalone "Annotate
-# Images" session (port 5096) is included in the candidate list too; this
-# script never kills it (see MODULE_PORTS below), so a flush there is only
+# Vesper.llm (vicarius_llm) on 5085 have both been seen live here). A standalone
+# "Annotate Images" session (port 5096) is included in the candidate list too;
+# this script never kills it (see MODULE_PORTS above), so a flush there is only
 # ever a save, never a disruption. This script does not set -e, but a failed
 # curl is swallowed and printed either way so a future -e stays safe.
 ANNOTATOR_FLUSH_PORTS=(5080 5081 5082 5083 5084 5085 5086 5087 5088 5089 5096)
@@ -224,14 +226,14 @@ assert_js_present   'boot-retry'                'popup retry link'
 ann="$(curl -s -m 5 "http://127.0.0.1:${PORT}/annotate" 2>/dev/null || true)"
 printf '%s' "$ann" | grep -q 'Annotate Images' && echo "    OK  present: /annotate standalone launch page" || { echo "    FAIL missing: /annotate page"; fail=1; }
 
-# Native Label Coverage Matrix blueprint — prove its full page mounts under
+# Native Label Coverage Matrix blueprint: prove its full page mounts under
 # /matrix and serves its own markup (sentinel: the matrix page <h1>/<title>).
 mtx="$(curl -s -m 5 "http://127.0.0.1:${PORT}/matrix/" 2>/dev/null || true)"
 assert_url_contains() { printf '%s' "$mtx" | grep -q "$1" && echo "    OK  present: $2" || { echo "    FAIL missing: $2"; fail=1; }; }
 assert_url_contains 'Coverage Matrix'       'Label Coverage Matrix page mounted at /matrix'
 assert_url_contains 'id="mx-grid"'          'matrix grid table served from blueprint'
 
-# Native Label Manager blueprint — prove its full page mounts under /labels
+# Native Label Manager blueprint: prove its full page mounts under /labels
 # and serves its own markup (sentinel: the labels page <h1> + title id).
 lbl="$(curl -s -m 5 "http://127.0.0.1:${PORT}/labels/" 2>/dev/null || true)"
 assert_lbl_contains() { printf '%s' "$lbl" | grep -q "$1" && echo "    OK  present: $2" || { echo "    FAIL missing: $2"; fail=1; }; }

@@ -94,6 +94,11 @@ class _FakeVic:
         """Stand in for the bridge's process_end, recording nothing."""
         return None
 
+    @staticmethod
+    def sidecars_for(*_args, **_kwargs) -> None:
+        """Stand in for the bridge's sidecars_for, writing nothing."""
+        return None
+
     @classmethod
     def note(cls, message: str, *_args, **_kwargs) -> None:
         """Keep one user note in memory instead of writing it to the shared

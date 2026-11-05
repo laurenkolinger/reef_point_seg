@@ -1,0 +1,9 @@
+_meta:
+  name: Black-box smoke preset
+  description: A tiny preset the black-box kit reads; not used for a real run.
+  task: segment
+  subject: coral
+params:
+  epochs: 5
+  imgsz: 320
+  model: yolo11n-seg.pt

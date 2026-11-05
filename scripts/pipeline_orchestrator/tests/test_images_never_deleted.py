@@ -92,6 +92,10 @@ class _FakeVic:
     def process_end(*_a, **_k):
         return None
 
+    @staticmethod
+    def sidecars_for(*_a, **_k):
+        return None
+
 
 appmod.vic = _FakeVic()
 appmod._flush_annotator = lambda port: (True, None)

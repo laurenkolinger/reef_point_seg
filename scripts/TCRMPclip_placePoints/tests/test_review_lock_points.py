@@ -870,6 +870,22 @@ def test_every_review_spelling_is_refused():
           'a real species code is kept when only the boolean asked for the tag')
     check('review' not in keeps_species, 'and the boolean is still dropped')
 
+    # A category of Review with an ordinary species code is the one spelling
+    # the narrower pre-fix test never read (export.py used to test species and
+    # species_code only). review_tag_requested now delegates to the shared
+    # three-key test, so this must be caught here too.
+    category_only_point = {'label': 'A', 'x': 1, 'y': 2, 'species_code': 'PA',
+                            'species_name': '', 'category': 'Review'}
+    check(E.review_tag_requested(category_only_point) is True,
+          'a category of Review alone, paired with an ordinary species code, '
+          'is still a review tag request')
+    keeps_species_for_category = E.build_sam_entry(
+        RAW_FILENAME, [category_only_point])['points'][0]
+    check(keeps_species_for_category['species'] == 'PA',
+          'a real species code is kept when only the category asked for the tag')
+    check('review' not in keeps_species_for_category,
+          'and no review flag is written for a category-only request')
+
 
 def test_review_predicate_survives_malformed_points():
     """Hostile and empty records are answered, never raised on."""
@@ -910,6 +926,26 @@ def test_export_counts_every_dropped_tag_in_a_large_batch():
           'the suspension is reported once for the whole export, not per point')
 
 
+# ── Prose over the whole template ───────────────────────────────────────────
+
+def test_the_template_carries_no_banned_prose():
+    """No em dash, no en dash, no emoji, no UVI, no banned word, in the template.
+
+    combinedAnnotate's own template already carries this guard
+    (test_annotator_copy.py's test_the_page_obeys_the_prose_rules); Place
+    Points carried none, so an edit to this template could reintroduce a
+    dash with nothing here to catch it.
+    """
+    for name, glyph in (('em dash', '—'), ('en dash', '–')):
+        check(glyph not in TEMPLATE, f'no {name} anywhere in the template')
+    check('UVI' not in TEMPLATE, 'no UVI anywhere in the template')
+    check(not re.search(r'\bland(s|ed|ing)?\b', TEMPLATE, re.I),
+          'no banned word anywhere in the template')
+    stray = sorted({c for c in TEMPLATE if 0x1F000 <= ord(c) <= 0x1FAFF
+                    or 0x2600 <= ord(c) <= 0x27BF})
+    check(not stray, f'no emoji in the template, found {stray!r}')
+
+
 CASES = [
     test_review_button_is_present_and_disabled,
     test_review_button_tooltip_is_the_locked_message,
@@ -925,6 +961,7 @@ CASES = [
     test_every_review_spelling_is_refused,
     test_review_predicate_survives_malformed_points,
     test_export_counts_every_dropped_tag_in_a_large_batch,
+    test_the_template_carries_no_banned_prose,
 ]
 
 

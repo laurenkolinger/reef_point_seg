@@ -1,8 +1,8 @@
-# Reef Point Seg
+# VEGA (`reef_point_seg`)
 
-Last updated: 2026-09-21 (LO)
+Last updated: 2026-10-29 (LO)
 
-Reef Point Seg turns TCRMP point-count records into SAM3-assisted coral masks and trains YOLO11 segmentation models from them. This glossary fixes the words the orchestrator, its sub-apps, the coverage matrix, the Bounding Boxes page and the training steps share; it is vocabulary only, and procedures live in `README.md`. Decision records live in `docs/adr/` (index at `docs/adr/README.md`): 0001 the non-TCRMP scope rule, 0002 one training surface (the VEGA main window), 0003 runs compare only on the same split and the same metric family, 0004 staged datasets carry their split pins.
+VEGA (module `reef_point_seg`, formerly named Reef Point Seg) turns TCRMP point-count records into SAM3-assisted coral masks and trains YOLO11 segmentation models from them, and trains YOLO11 detectors from staged bounding-box datasets. This glossary fixes the words the orchestrator, its sub-apps, the coverage matrix, the Bounding Boxes page and the training steps share; it is vocabulary only, and procedures live in `README.md`. Decision records live in `docs/adr/` (index at `docs/adr/README.md`): 0001 the non-TCRMP scope rule, 0002 one training surface (the VEGA main window), 0003 runs compare only on the same split and the same metric family, 0004 staged datasets carry their split pins, 0005 training recipes are chosen by a declared task and subject, 0006 Annotate Images exports are a training source, 0007 a project declares its family and the rail shows only its stages, 0008 the runs table names training data and drops comparability from the screen, 0009 a run starts from a base model and continuing from a VEGA model is the advanced choice.
 
 ## Language
 
@@ -13,7 +13,7 @@ A `run_*` directory under `inprocess/` holding `project.json`, which records the
 _Avoid_: job, run folder (as a synonym in prose), session (a session is the standalone thing below); the Metashape project of the TCRMP 3D registry is a different thing with the same word.
 
 **Display step**:
-The number an operator sees in the orchestrator sidebar, 1 to 7, where display 4 is the combined annotator and display 5, 6, and 7 are internal steps 6, 7, and 8.
+The number an operator sees on the orchestrator rail. A segmentation project shows 1 to 7, where display 4 is the combined annotator and display 5, 6, and 7 are internal steps 6, 7, and 8; a detection project shows only 1, 2, and 3, for internal steps 6, 7, and 8 (decision record 0007).
 _Avoid_: step number (without saying which kind), tile number.
 
 **Internal step**:
@@ -66,6 +66,14 @@ _Avoid_: pending (a pending mask is one not yet accepted or rejected), flagged (
 An identification assigned to a REVIEW-flagged mask from outside the pipeline and recorded in the expert-ID library with MODE USER or EXPERT; an EXPERT-mode ID locks the mask against relabel.
 _Avoid_: expert label, expert review (the round trip, not the identification), verified ID.
 
+**Returned to review**:
+The state of an exported frame that `scripts/return_frames_to_review.py` sent back to the combined annotator's queue: its `exported` mark is cleared and a dated `returned_to_review` event records who sent it back and why. Its outlines, label file, manifest row, registry rows and ledger rows stay until its next export replaces them; until then it leads the review queue, and the nightly integrity check reports it as INFO.
+_Avoid_: reopened, re-exported, reset (a reset clears a step; a returned frame keeps its outlines).
+
+**Backend key**:
+The random secret at `~/.config/vicarius/vega_backend_token`, readable only by the account that runs VEGA, which a caller on this machine sends as the `X-VEGA-Backend-Token` header so a headless training study passes the module lock (`scripts/pipeline_orchestrator/lock_status.py`, `is_backend_request`). Browsers never send it, so a locked VEGA still shows every person the lock page.
+_Avoid_: password, admin mode (the desktop's admin mode never opens a lock), bypass.
+
 ### Training and models
 
 **Composite**:
@@ -95,6 +103,14 @@ _Avoid_: warm start, resume (ultralytics `resume=` only continues a crashed run 
 **Champion**:
 The promoted run whose weights and metrics are the baseline every gate compares against, written by `POST /api/step/7/promote` (`scripts/pipeline_orchestrator/app.py`) as one family-aware record (`run_dir`, `promoted_at`, `metric_family`, `map50_95_M` or `map50_95_B`, `note`) twice: `champion.json` beside the run's own ledger, where `evaluate_run.py` reads its gate baseline, and `inprocess/_models/champion.json`, which Model Inference and the Continue from a VEGA model disclosure read. It is the model Model Inference uses unless another is picked, and the first option under Continue from a VEGA model; it is not what a run starts from unless it is chosen there.
 _Avoid_: best model, production model, baseline (the champion is the baseline; the word alone is ambiguous), set champion (say promote).
+
+**Model card**:
+The Markdown file `best.pt.card.md` beside a run's `weights/best.pt`, written when a Train run exits 0 (`scripts/pipeline_orchestrator/model_card_hook.py`, through the platform's shared writer at `vicarius/_METADATA/model_card/`) and refreshed by Evaluate with the best confidence. Its record part is rebuilt from the run's own files on every refresh; its person part (the subject and imagery source tags from the Train form, a name, a summary, notes edited in VISION) survives every refresh.
+_Avoid_: model report (a note under `_METADATA/notes/`), metadata file, run README.
+
+**Coral Intel driver**:
+`scripts/_ablation/coral_intel_vega_driver.py`, which runs the Coral Intel replication study (arms A0 to B3, and the leaky arm L0) inside one training project by calling VEGA's web API on port 5050 the way the panels do, carrying the backend key, so every model it trains is an ordinary VEGA run. Its settings are the params files in `config/study_presets/coral_intel_replication/`.
+_Avoid_: Coral Intel stager (`scripts/_boxes/ingest_coral_intel.py` stages the dataset), ablation script (`fish_ablation.py` is a different study), study runner.
 
 **Refine round**:
 One turn of the model-assisted loop: infer, seed each above-threshold detection into the annotator as a pending model mask, correct, retrain, evaluate, and append a row to `rounds.csv`.
@@ -143,7 +159,7 @@ _Avoid_: quick-train, remote training, train on Bounding Boxes (nothing trains t
 ### Outside imagery
 
 **Standalone session**:
-One Annotate Images session under `inprocess/_standalone/<session>/` with no project involved; its registry rows carry `project_id = standalone_<session>`, and the coverage matrix excludes them on purpose.
+One Annotate Images session under `inprocess/_standalone/<session>/` with no project involved; its registry rows carry `project_id = _standalone`, the coverage matrix and STATS leave them out on purpose (decision record 0001), and its export is a Train Model training source (decision record 0006).
 _Avoid_: project (a session is not one), custom import session, bring-your-own-images.
 
 **Staged box dataset**:

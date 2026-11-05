@@ -4355,7 +4355,10 @@ def _vic_end_step(step, status, notes="", outputs=None, state=None):
             project is open.
     Returns:
         None. No-op when vicarius is disabled or the step was never started
-        via the orchestrator (e.g. stale state).
+        via the orchestrator (e.g. stale state). On a success, also writes
+        this step's declared outputs' .meta.json sidecars (T20260422-204006),
+        best effort; a sidecar problem is logged by sidecars_for and never
+        reaches this caller.
     """
     state = current_project if state is None else state
     if state is None:
@@ -4376,6 +4379,9 @@ def _vic_end_step(step, status, notes="", outputs=None, state=None):
     step_name = f"step{step}_{pm.STEP_DIRS.get(s, '').split('_', 1)[-1] or 'stage'}"
     vic.process_end(step_name, event_id, status, duration,
                     outputs=outputs, notes=notes)
+    if status == "success":
+        vic.sidecars_for(step, pm.STEP_DIRS.get(s, ""),
+                         state.get("project_dir", ""), state.get("id", ""))
 
 
 def _record_step_for_owner(step, launch, succeeded, exit_code):
@@ -5038,6 +5044,13 @@ def create_app():
         # the template to skip the landing/intro screen and render the project view
         # directly. The intro block is still emitted but pre-hidden so the
         # "Switch Project" button can re-reveal it without a page reload.
+        # The desktop launcher (vicarius_ui_os/templates/module_launcher.html)
+        # cannot see the orchestrator's own session, so it stamps admin=1 on
+        # the window.open URL when its own desktop session is in admin mode;
+        # the orchestrator reads it back here to gate its Tools cluster the
+        # same way (T20260903-154500). A direct visit with no parameter, or
+        # an unrecognised value, is not admin: the gate fails closed.
+        admin = request.args.get("admin") == "1"
         return render_template(
             "index.html",
             asset_version=ASSET_VERSION,
@@ -5048,6 +5061,7 @@ def create_app():
             master_codes_csv=PATHS.get("master_codes_csv", ""),
             project_loaded=(current_project is not None),
             project_state=_state_payload(current_project),
+            admin=admin,
         )
 
     # ------------------------------------------------------------------
@@ -8679,7 +8693,10 @@ def create_app():
         <out_dir>/verifications.csv, stamped in AST with the offset. The body's
         out_dir names the run (checked against the allowed roots) so a
         verdict on an older run reaches that run's file; without it the
-        project's saved pointer is used."""
+        project's saved pointer is used. filename must name one of that run's
+        own manifest.json items, so a verdict can never be logged against a
+        tile the run never produced. The body's notes, when given, is stored
+        in the same row as free-text context; nothing reads it back today."""
         data = request.get_json(force=True, silent=True) or {}
         filename = str(data.get("filename") or "").strip()
         verdict = str(data.get("verdict") or "").strip()
@@ -8691,6 +8708,17 @@ def create_app():
         out_dir, err, status = _resolve_inference_dir(data.get("out_dir"))
         if err:
             return jsonify({"error": err}), status
+        manifest_path = os.path.join(out_dir, MANIFEST_JSON_NAME)
+        if not os.path.isfile(manifest_path):
+            return jsonify({"error": (f"no {MANIFEST_JSON_NAME} in {out_dir}: nothing to "
+                                      "verify yet")}), HTTP_NOT_FOUND
+        manifest, manifest_err = _read_json_object(manifest_path)
+        if manifest_err:
+            return jsonify({"error": manifest_err}), HTTP_SERVER_ERROR
+        known = {str(it.get("filename") or "") for it in manifest.get("items") or [] if isinstance(it, dict)}
+        if filename not in known:
+            return jsonify({"error": (f"{filename} is not one of that run's own images "
+                                      f"({MANIFEST_JSON_NAME} at {manifest_path})")}), HTTP_BAD_REQUEST
         log_path = os.path.join(out_dir, VERIFICATIONS_CSV_NAME)
         is_new = not os.path.isfile(log_path)
         try:

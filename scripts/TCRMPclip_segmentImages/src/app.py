@@ -1739,6 +1739,13 @@ def exemplar_scan(filename):
                 break
         if source_mask is None:
             return jsonify({'error': 'mask not found'}), 404
+        # Expert-review lock follow-up (2026-09-06 map item 29): an already
+        # flagged mask must never seed a scan. This app has no commit route
+        # for a scan candidate (mode='all' extends seg['masks'] directly
+        # below), so a candidate born from a flagged source would reach the
+        # frame with no chance for the operator to refuse it first.
+        if _is_review(source_mask):
+            return _review_locked_response()
 
         bbox = source_mask.get('bbox')
         if not bbox:
@@ -1753,11 +1760,17 @@ def exemplar_scan(filename):
         )
 
     elif mode == 'all':
-        # Scan using every unique accepted species as exemplar
+        # Scan using every unique accepted species as exemplar. Expert-review
+        # lock follow-up (2026-09-06 map item 29): a flagged mask is skipped,
+        # never offered as a source, checked with _is_review rather than the
+        # species string alone so a mask flagged by its boolean while
+        # carrying an ordinary species code is caught too.
         seen_species = set()
         exemplar_sources = []
         for m in seg.get('masks', []):
             if m.get('status') not in ('accepted', 'pending'):
+                continue
+            if _is_review(m):
                 continue
             sp = m.get('species', '')
             if sp and sp not in seen_species and m.get('bbox'):

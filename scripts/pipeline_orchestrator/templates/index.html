@@ -471,6 +471,7 @@
                     <div class="step-info"><div class="step-title">Annotate Images</div></div>
                 </a>
             </li>
+            {% if admin|default(false) %}
             <li class="nav-tool">
                 <a href="/boxes" target="_blank" rel="noopener"
                     title="External bounding-box datasets: ingest them, convert boxes to outlines with SAM3, and stage them as a training source the Train Model step trains from. Never enters the coverage matrix.">
@@ -478,6 +479,7 @@
                     <div class="step-info"><div class="step-title">Bounding Boxes</div></div>
                 </a>
             </li>
+            {% endif %}
         </ul>
     </div>
 

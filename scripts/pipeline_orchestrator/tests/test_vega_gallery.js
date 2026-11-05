@@ -207,6 +207,7 @@ test("test_module_exports", () => {
     "renderRunOptions", "renderEmpty", "renderError", "renderChip", "formatAst", "escapeHtml",
     "buildImageUrl", "buildRawUrl", "handleImageError", "defaultFetchJson"].forEach((name) => ok(typeof G[name] === "function", "export " + name + " is a function"));
   ok(G.BLIND_SPOT_NO_DETECTION_FRACTION === 0.2, "blind-spot threshold matches run_inference.py (0.2)");
+  ok(G.BLIND_SPOT_AVG_CONF === 0.4, "per-class blind-spot average-confidence threshold matches run_inference.py (0.4)");
   ok(G.VERDICT_EVENT === "vega:verdict", "verdict event name is vega:verdict");
   ok(G.ROOT_CLASS === "vega-gallery", "root class is vega-gallery");
 });
@@ -216,12 +217,12 @@ test("test_module_exports", () => {
 test("test_tile_shows_full_species_and_confidence_per_detection", () => {
   const m = manifestFixture();
   const html = G.renderTile(m.items[0], m, IMAGE_BASE, null, 0);
-  ok(/<i class="vg-species">Montastraea cavernosa<\/i>/.test(html), "full name in italics for MC");
-  ok(/<i class="vg-species">Siderastrea siderea<\/i>/.test(html), "full name in italics for SS");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Montastraea cavernosa<\/em><\/span>/.test(html), "full name in italics for MC, via the report card's own helper");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Siderastrea siderea<\/em><\/span>/.test(html), "full name in italics for SS, via the report card's own helper");
   ok(/vg-code[^>]*>MC</.test(html), "code MC rides beside its full name");
   ok(/vg-code[^>]*>SS</.test(html), "code SS rides beside its full name");
   ok(/0\.49</.test(html) && /0\.92</.test(html) && /0\.28</.test(html), "confidence to two decimals on every chip");
-  ok(/<i class="vg-species">Oculina varicosa<\/i>/.test(html), "a hyphenated class name with no full name reads as a binomial with spaces, in italics");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Oculina varicosa<\/em><\/span>/.test(html), "a hyphenated class name with no full name reads as a binomial with spaces, in italics");
   ok(/<span class="vg-chip" title="Oculina-varicosa">/.test(html), "the raw class name stays in the chip title");
   ok(!/vg-code[^>]*>Oculina/.test(html), "a hyphenated binomial gets no code chip");
   const chips = html.match(/<span class="vg-chip"/g) || [];
@@ -254,16 +255,61 @@ test("test_top_level_class_full_names_fill_in_for_older_items", () => {
 test("test_hyphenated_class_name_reads_as_a_binomial", () => {
   const m = manifestFixture({ class_full_names: {} });
   const chip = G.renderChip({ class: "Montastraea-cavernosa", class_id: 33, confidence: 0.5 }, m);
-  ok(/<i class="vg-species">Montastraea cavernosa<\/i>/.test(chip), "hyphen becomes a space and the name is italic");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Montastraea cavernosa<\/em><\/span>/.test(chip), "hyphen becomes a space and the name is italic");
   ok(/title="Montastraea-cavernosa"/.test(chip), "the raw class name is kept in the chip title");
   ok(!/vg-code/.test(chip), "no code chip for a binomial class name");
-  ok(/<i class="vg-species">Porites astreoides<\/i>/.test(G.renderChip({ class: "Porites_astreoides", confidence: 0.5 }, m)), "underscore form too");
-  ok(/<i class="vg-species">Agaricia agaricites humilis<\/i>/.test(G.renderChip({ class: "Agaricia-agaricites-humilis", confidence: 0.5 }, m)), "a three-part name still reads as a binomial");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Porites astreoides<\/em><\/span>/.test(G.renderChip({ class: "Porites_astreoides", confidence: 0.5 }, m)), "underscore form too");
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Agaricia agaricites humilis<\/em><\/span>/.test(G.renderChip({ class: "Agaricia-agaricites-humilis", confidence: 0.5 }, m)), "a three-part name still reads as a binomial");
   ok(/<span class="vg-class">oculina-varicosa<\/span>/.test(G.renderChip({ class: "oculina-varicosa", confidence: 0.5 }, m)), "a lowercase start is not a binomial: shown as written");
   ok(/<span class="vg-class">Oculina-Varicosa<\/span>/.test(G.renderChip({ class: "Oculina-Varicosa", confidence: 0.5 }, m)), "a capitalised epithet is not a binomial: shown as written");
   ok(/<span class="vg-class">Ab-c-d-e<\/span>/.test(G.renderChip({ class: "Ab-c-d-e", confidence: 0.5 }, m)), "four parts is not a binomial: shown as written");
+  // A full name supplied directly on the detection (not derived from the token's own
+  // hyphens) is resolved, not derived, so the token now rides beside it as a code chip
+  // too (T20260915-030000-4): the gallery no longer special-cases a code-shaped token.
   const resolved = G.renderChip({ class: "Montastraea-cavernosa", confidence: 0.5, class_full_name: "Montastraea cavernosa" }, m);
-  ok(/title="Montastraea cavernosa"/.test(resolved), "a resolved full name wins over the derived one");
+  ok(/title="Montastraea cavernosa Montastraea-cavernosa"/.test(resolved), "a resolved full name wins over the derived one");
+  ok(/vg-code[^>]*>Montastraea-cavernosa</.test(resolved), "and its token now chips beside it, since a full name was resolved for it, not derived from it");
+});
+
+test("test_species_chip_matches_report_card_for_qualifiers_and_resolved_codes", () => {
+  // T20260915-030000-4: the gallery must split a staged name's binomial prefix from its
+  // qualifiers the same way the Step 6 report card does (orchestrator_report.js's
+  // speciesNameHtml), and must chip the class token whenever a full name was resolved
+  // for it, not only when the token itself looks like a bare code.
+  const m = manifestFixture({ class_full_names: {
+    EPST_Dark: "Epinephelus striatus, Nassau grouper, dark phase",
+    PA: "Porites astreoides",
+  } });
+
+  // A fish token with qualifiers after the binomial: the binomial prefix is italic, the
+  // qualifiers stay upright, and the token rides beside it as a code chip now that a
+  // full name was resolved for it.
+  const fish = G.renderChip({ class: "EPST_Dark", confidence: 0.81 }, m);
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Epinephelus striatus<\/em><span class="vega-report-plain">, Nassau grouper, dark phase<\/span><\/span>/.test(fish),
+    "binomial prefix italic, qualifiers upright (got " + fish + ")");
+  ok(/vg-code[^>]*>EPST_Dark</.test(fish), "the qualified token rides beside the name as a code chip now that a full name was resolved for it");
+
+  // A bare coral code whose full name is a plain binomial: the whole name is italic and
+  // the code still chips beside it (already worked; pinned here beside the fix).
+  const coral = G.renderChip({ class: "PA", confidence: 0.7 }, m);
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Porites astreoides<\/em><\/span>/.test(coral), "a plain binomial with no comma reads fully italic");
+  ok(/vg-code[^>]*>PA</.test(coral), "the bare code still chips beside its full name");
+
+  // A binomial class name with no full name on file: the hyphens read as the species
+  // itself, fully italic, with no separate code chip.
+  const derived = G.renderChip({ class: "Acropora-cervicornis", confidence: 0.6 }, m);
+  ok(/<span class="vg-species"><em class="vega-report-binomial">Acropora cervicornis<\/em><\/span>/.test(derived), "a hyphenated binomial token reads fully italic with spaces");
+  ok(!/vg-code/.test(derived), "no code chip when the name was derived from the token itself, not resolved");
+
+  // A token with no full name on file anywhere: the code-only branch, unchanged.
+  const noFile = G.renderChip({ class: "ZZZQ", confidence: 0.4 }, m);
+  ok(/vg-code-only[^>]*>ZZZQ</.test(noFile), "a token with no full name on file still shows as a bare code");
+  ok(!/vega-report-binomial|vega-report-plain/.test(noFile), "no species markup when there is no full name to show");
+
+  // A class name that is not a species at all: shown as written, no italics, no chip.
+  const notSpecies = G.renderChip({ class: "Substrate_Other", confidence: 0.3 }, m);
+  ok(/<span class="vg-class">Substrate_Other<\/span>/.test(notSpecies), "a non-species class name is shown as written");
+  ok(!/vega-report-binomial|vega-report-plain|vg-code/.test(notSpecies), "no species markup and no code chip for a non-species class name");
 });
 
 test("test_no_detection_tile", () => {
@@ -392,6 +438,43 @@ test("test_blind_spot_line_threshold", () => {
      "above one in five: the blind-spot sentence (got " + above + ")");
   ok(!/blind spot/.test(G.renderHeader(make(0, 0))), "no images: no line and no division by zero");
   ok(!/blind spot/.test(G.renderHeader(make(5, 5))), "all detected: no line");
+});
+
+// confidences_by_class drives a separate <p class="vg-blind"> line from the
+// per-image one blindSpotLine already renders (both share the CSS class, so
+// these tests key on the text "average confidence", unique to the per-class
+// line, and neutralize the per-image line with with_any === items.length).
+
+test("test_per_class_blind_spot_line_from_confidences_by_class", () => {
+  const low = manifestFixture({
+    with_any: 2,
+    confidences_by_class: {
+      MC: { count: 4, avg: 0.31, min: 0.1, max: 0.5 },
+      SS: { count: 6, avg: 0.62, min: 0.4, max: 0.9 },
+      "Acropora-cervicornis": { count: 2, avg: 0.2, min: 0.1, max: 0.3 },
+    },
+  });
+  const html = G.renderHeader(low);
+  ok(html.indexOf('<p class="vg-blind"><code>Montastraea cavernosa (MC)</code>: average confidence 0.31, '
+    + 'low; the model is unsure. <code>Acropora cervicornis</code>: average confidence 0.20, low; '
+    + 'the model is unsure.</p>') >= 0,
+     "one paragraph, resolved full name with its code, a derived binomial with none, joined (got " + html + ")");
+  ok(!/Siderastrea/.test(html) && !/>SS</.test(html), "a class at or above the threshold is not mentioned");
+});
+
+test("test_per_class_blind_spot_line_absent_when_nothing_qualifies", () => {
+  ok(!/average confidence/.test(G.renderHeader(manifestFixture({ with_any: 2 }))),
+     "the default fixture carries no confidences_by_class: no per-class line");
+  const none = manifestFixture({ with_any: 2, confidences_by_class: {} });
+  ok(!/average confidence/.test(G.renderHeader(none)), "an empty confidences_by_class: no line");
+  const allConfident = manifestFixture({ with_any: 2, confidences_by_class: { MC: { count: 1, avg: 0.9 } } });
+  ok(!/average confidence/.test(G.renderHeader(allConfident)), "every class at or above the threshold: no line");
+  const malformed = manifestFixture({ with_any: 2, confidences_by_class: { MC: "not an object", SS: null } });
+  let threw = false;
+  let html = "";
+  try { html = G.renderHeader(malformed); } catch (e) { threw = true; }
+  ok(!threw, "a malformed confidences_by_class entry never throws");
+  ok(!/average confidence/.test(html), "and contributes no line");
 });
 
 test("test_overlap_line_from_render_chips_overlapping", () => {

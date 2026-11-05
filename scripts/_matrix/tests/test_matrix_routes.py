@@ -166,15 +166,29 @@ def main():
         outcome["ok"], outcome["err"] = True, ""
         check(len(calls) == n_calls + 1, "the 403 case never reached open_folder_fn")
 
-        # ---- default_open_folder with a stubbed Popen ----
-        bpmod.subprocess.Popen = lambda *a, **k: _FakeProc(None, hang=True)
-        check(bpmod.default_open_folder("/x") == (True, ""), "default_open_folder: still running after 3 s counts as success")
-        bpmod.subprocess.Popen = lambda *a, **k: _FakeProc(1, err=b"gio: nope")
-        ok, err = bpmod.default_open_folder("/x")
-        check(ok is False and "gio: nope" in err, "default_open_folder: fast non-zero exit surfaces stderr")
-        bpmod.subprocess.Popen = _blocked
-        ok, err = bpmod.default_open_folder("/x")
-        check(ok is False and "blocked" in err, "default_open_folder: spawn exception -> (False, text)")
+        # ---- T20260903-140604: no open_folder_fn -> host_open's own guard ----
+        # A mount with no open_folder_fn supplied (unlike `app` above, which
+        # always passes open_folder_stub) must fall back to
+        # host_open.open_in_file_manager, not an unguarded spawn of its own,
+        # so VICARIUS_HOST_OPEN=0 refuses before anything is spawned.
+        guard_app = Flask("matrix_routes_guard_test")
+        guard_app.register_blueprint(
+            bpmod.make_blueprint(lambda: {"inprocess_root": root, "master_codes_csv": master_codes_csv},
+                                 log_fn=lambda m: None),
+            url_prefix="/matrix")
+        guard_client = guard_app.test_client()
+        prior_host_open = os.environ.get("VICARIUS_HOST_OPEN")
+        os.environ["VICARIUS_HOST_OPEN"] = "0"
+        try:
+            r = guard_client.post("/matrix/api/open-folder", json={"project_id": "projA"})
+            body = r.get_json()
+            check(r.status_code == 500 and "VICARIUS_HOST_OPEN=0" in body.get("error", ""),
+                  f"no open_folder_fn -> default routes through host_open's guard (got {r.status_code} {body})")
+        finally:
+            if prior_host_open is None:
+                os.environ.pop("VICARIUS_HOST_OPEN", None)
+            else:
+                os.environ["VICARIUS_HOST_OPEN"] = prior_host_open
 
         # ---- preferences ----
         r = c.get("/matrix/api/preferences")
