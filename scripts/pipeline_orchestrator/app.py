@@ -111,26 +111,42 @@ STEP_DISPLAY = {
 # step4loop and editmasks carry no STEP_DISPLAY entry (they are not numbered
 # rail slots, see CONTEXT.md's Display step), so step_ref() names them by
 # title alone; Save and Close's running-step guard (T20261103-224609) is
-# what reads these two titles.
+# what reads these two titles. step4test_route (the Place + Segment routing
+# pass) and annotate (the standalone Annotate Images session) carry no
+# STEP_DISPLAY entry either, for the same reason: round 2 of the same guard
+# (review D3) is what reads theirs, after a live probe showed both were
+# stopped by Save and Close with no warning at all.
 STEP_TITLES = {
     "1": "Fetch Points",
     "2": "Fetch Labels",
     "3": "Choose Images",
     "step4test": "Place + Segment",
+    "step4test_route": "Place + Segment routing",
     "step4loop": "Refine (model loop)",
     "editmasks": "Edit Masks",
+    "annotate": "Annotate Images",
     "6": "Train Model",
     "7": "Evaluate Model",
     "8": "Model Inference",
 }
 
 # Every step key Save and Close must check before it stops anything
-# (T20261103-224609): exactly the nine step-nav-footer panels in index.html.
+# (T20261103-224609). The nine step-nav-footer panels in index.html, the
+# Place + Segment routing pass (step4test_route, app.py's _run_step4test
+# family: a GPU pass over every chosen image, not itself a footer panel but
+# a process the same kill_all() reaches) and the standalone Annotate Images
+# session (annotate, no project of its own, also reached by kill_all() since
+# the orchestrator tracks one process table regardless of which project is
+# open). review D3 (2026-11-05 round 2): a live probe showed kill_all()
+# stops step4test_route, annotate and the archived chain slots 4 and 5 with
+# no warning, because this tuple, _running_step_refs()'s only source before
+# this fix, named neither; _running_step_refs() below now also unions in
+# whatever runner.processes actually holds, so a key added here later, or
+# never added at all, is still named rather than silently dropped.
 # The CLI and Flask chain steps are tracked under their int step number (the
-# <int:step> route converter on /api/step/<int:step>/run and friends); the
-# three long-lived annotator sub-apps under their own string runner key, the
-# same ones project_quit() already flushes before kill_all().
-SAVE_CLOSE_STEP_KEYS = (1, 2, 3, "step4test", "step4loop", "editmasks", 6, 7, 8)
+# <int:step> route converter on /api/step/<int:step>/run and friends); every
+# other key here under its own string runner key.
+SAVE_CLOSE_STEP_KEYS = (1, 2, 3, "step4test", "step4test_route", "step4loop", "editmasks", "annotate", 6, 7, 8)
 
 # HTTP status for a launch refused because the step's process is still alive:
 # the request conflicts with the step's current state and nothing was spawned.
@@ -183,38 +199,58 @@ def step_ref(step):
     return f"{title} (step {num} in the sidebar)" if num else title
 
 
+_UNNAMED_RUNNING_STEP_LABEL = "another running step"
+
+
 def _running_step_refs():
     """Every step Save and Close is about to stop right now, named the way
     a person reads it on the rail (T20261103-224609): a silent kill of a
     live Train run, with no warning, was the "!!!!" in Lauren's note.
 
-    Checks runner.is_running() for every key in SAVE_CLOSE_STEP_KEYS, the
-    same nine panels project_quit()'s own kill_all() would reach. The bare
-    STEP_TITLES name is used, never step_ref()'s "(step N in the sidebar)"
-    suffix: a confirm dialog names the thing plainly, it does not cite the
-    rail. A key with no STEP_TITLES entry is skipped rather than shown by
-    its internal key, so no internal name ever reaches a person.
+    Checks runner.is_running() for every key in SAVE_CLOSE_STEP_KEYS, union
+    runner.processes' own keys (round 2, review D3): a live probe found
+    kill_all() stopping step4test_route (the Place + Segment routing pass)
+    and annotate (the standalone Annotate Images session) with no warning,
+    because SAVE_CLOSE_STEP_KEYS did not name them; both are named now, but
+    the union guards the same gap for any key this tuple still misses,
+    today or later, rather than trusting one hand-kept list to stay complete.
+    runner.processes is read defensively (getattr, never raising): a test
+    double that omits it is treated as holding nothing extra.
+
+    The bare STEP_TITLES name is used, never step_ref()'s "(step N in the
+    sidebar)" suffix: a confirm dialog names the thing plainly, it does not
+    cite the rail. A key the union finds alive but STEP_TITLES does not
+    name is still reported, as "another running step", never silently
+    dropped and never shown by its internal key: the dialog must never
+    under-report what it is about to stop just because this file has not
+    caught up with a new runner key.
 
     Returns:
         A list of {"key": <runner key, int or str>, "label": <name>} dicts,
-        one per key the runner reports alive, in rail order. A key whose own
-        is_running() call raises is treated as alive, not skipped: an
-        unreadable liveness check must ask, never silently proceed to kill
-        something it could not confirm was stopped.
+        one per key the runner reports alive, SAVE_CLOSE_STEP_KEYS first in
+        its own order, then any further live key runner.processes holds. A
+        key whose own is_running() call raises is treated as alive, not
+        skipped: an unreadable liveness check must ask, never silently
+        proceed to kill something it could not confirm was stopped.
     Example:
         _running_step_refs() -> [{"key": 6, "label": "Train Model"}]
     """
+    tracked_keys = list(getattr(runner, "processes", None) or {})
+    ordered_keys = list(SAVE_CLOSE_STEP_KEYS)
+    for key in tracked_keys:
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+
     refs = []
-    for key in SAVE_CLOSE_STEP_KEYS:
+    for key in ordered_keys:
         try:
             alive = runner.is_running(key)
         except Exception:
             alive = True
         if not alive:
             continue
-        title = STEP_TITLES.get(str(key))
-        if title:
-            refs.append({"key": key, "label": title})
+        title = STEP_TITLES.get(str(key)) or _UNNAMED_RUNNING_STEP_LABEL
+        refs.append({"key": key, "label": title})
     return refs
 
 
@@ -5208,14 +5244,29 @@ def create_app():
     @app.route("/api/project/quit", methods=["POST"])
     def project_quit():
         global current_project
+        # The request body names only one thing: confirm. Anything other
+        # than a JSON object is refused outright (review D5): a non-object
+        # body ([1], "yes") used to reach data.get("confirm") and raise
+        # AttributeError, a 500 for what is really a 400. No body at all,
+        # or a body that fails to parse, is not malformed, just unconfirmed:
+        # request.get_json(silent=True) already answers None for both, so
+        # that case reads as {} below rather than being refused.
+        data = request.get_json(silent=True)
+        if data is None:
+            data = {}
+        elif not isinstance(data, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), HTTP_BAD_REQUEST
         # Save and Close must not stop a running step with no warning
         # (T20261103-224609). A caller that has not said confirm: true gets
         # refused, with every step that is actually running, named; nothing
         # below this is reached until the caller sends confirm: true (the
         # dialog's "Stop it and close") or there was nothing to confirm.
-        data = request.get_json(silent=True) or {}
+        # confirm must be the literal JSON boolean true (review D5): a
+        # string "false", "0" or "no" is truthy in Python, so the earlier
+        # bool(...) read every one of those as confirmed.
+        confirmed = data.get("confirm") is True
         running = _running_step_refs()
-        if running and not bool(data.get("confirm")):
+        if running and not confirmed:
             return jsonify({"needs_confirmation": True, "running": running}), HTTP_CONFLICT
         # Save first (D1): runner.kill_all() below also stops any live
         # combined annotator, Refine annotator or Edit Masks, so each is
@@ -5229,6 +5280,25 @@ def create_app():
                 if not _ok:
                     vic.note(f"[orch] annotator flush failed on port {_port} "
                              f"before quit: {_reason}")
+        # Annotate Images (review D3) is a standalone session with no
+        # project of its own: Save and Close on THIS project still reaches
+        # it, because the orchestrator tracks one process table regardless
+        # of which project is open. Unlike the three annotators above, a
+        # failed flush here refuses the whole close instead of only logging
+        # a note: nobody's Annotate Images edits are lost for a project
+        # close they may have no idea is happening.
+        _annotate_port = _live_annotator_port("annotate")
+        if _annotate_port:
+            _ok, _reason = _flush_annotator(_annotate_port)
+            if not _ok:
+                vic.note(f"[orch] Annotate Images flush failed on port {_annotate_port} "
+                         f"before quit, refusing to close: {_reason}")
+                return jsonify({
+                    "error": (f"Annotate Images could not be saved ({_reason}), so Save "
+                              f"and Close stopped before touching it. Save it there, or "
+                              f"wait for it to answer, and try again."),
+                    "running": [{"key": "annotate", "label": STEP_TITLES["annotate"]}],
+                }), HTTP_CONFLICT
         runner.kill_all()
         _reset_transient_status("Project closed.")
         if current_project:

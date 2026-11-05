@@ -295,6 +295,193 @@ def test_an_unreadable_liveness_check_still_stops_once_confirmed():
         _teardown(tmp)
 
 
+# ── round 2 (2026-11-05 review), D3: the routing pass and Annotate Images ──
+
+def test_step4test_route_is_named_when_running():
+    """review D3: a live probe found Save and Close stopping the Place +
+    Segment routing pass (a GPU pass over every chosen image) with no
+    warning, because it was not in SAVE_CLOSE_STEP_KEYS at all."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only(["step4test_route"])
+    try:
+        r = client.post("/api/project/quit", json={})
+        check(r.status_code == 409, f"expected 409: {r.status_code}")
+        running = r.get_json().get("running") or []
+        check(running == [{"key": "step4test_route", "label": "Place + Segment routing"}],
+              f"the routing pass is named by its own title, not its internal key: {running}")
+    finally:
+        _teardown(tmp)
+
+
+def test_annotate_is_named_when_running_with_no_port_tracked():
+    """review D3: the standalone Annotate Images session must be named even
+    when it has no port to flush (runner.ports carries nothing for it): a
+    name comes from is_running() alone, a flush is a separate, later step."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only(["annotate"])
+    try:
+        r = client.post("/api/project/quit", json={})
+        check(r.status_code == 409, f"expected 409: {r.status_code}")
+        running = r.get_json().get("running") or []
+        check(running == [{"key": "annotate", "label": "Annotate Images"}],
+              f"Annotate Images is named: {running}")
+    finally:
+        _teardown(tmp)
+
+
+def test_annotate_with_no_tracked_port_closes_cleanly_once_confirmed():
+    """Nothing to flush (no port on record) is not an error: the close
+    proceeds once confirmed, same as any other named, confirmed step."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only(["annotate"])
+    kill_calls = []
+    orig_kill_all = appmod.runner.kill_all
+    appmod.runner.kill_all = lambda: kill_calls.append(1)
+    try:
+        r = client.post("/api/project/quit", json={"confirm": True})
+        check(r.status_code == 200, f"expected 200: {r.get_json()}")
+        check(kill_calls == [1], "kill_all still ran once confirmed")
+    finally:
+        appmod.runner.kill_all = orig_kill_all
+        _teardown(tmp)
+
+
+def test_annotate_is_flushed_before_the_close_proceeds():
+    """A tracked port for annotate is flushed before kill_all(), the same
+    discipline step4test/step4loop/editmasks already had."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only(["annotate"])
+    appmod.runner.ports = {"annotate": 5096}
+    calls = []
+    orig_flush = appmod._flush_annotator
+    orig_kill_all = appmod.runner.kill_all
+    appmod._flush_annotator = lambda port: (calls.append(("flush", port)) or (True, None))
+    appmod.runner.kill_all = lambda: calls.append(("kill_all",))
+    try:
+        r = client.post("/api/project/quit", json={"confirm": True})
+        check(r.status_code == 200, f"expected 200: {r.get_json()}")
+        check(("flush", 5096) in calls, f"annotate's port was flushed: {calls}")
+        check(calls.index(("flush", 5096)) < calls.index(("kill_all",)),
+              f"the flush precedes kill_all: {calls}")
+    finally:
+        appmod._flush_annotator = orig_flush
+        appmod.runner.kill_all = orig_kill_all
+        appmod.runner.ports = {}
+        _teardown(tmp)
+
+
+def test_annotate_flush_failure_refuses_the_close_and_names_it():
+    """review D3: "saves (flushes) Annotate Images before stopping it, or
+    refuses with its name if it cannot". A failed flush must stop the whole
+    close, not just log a note and proceed: nobody's unsaved Annotate
+    Images edits are lost for a project they may not even know is closing."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only(["annotate"])
+    appmod.runner.ports = {"annotate": 5096}
+    kill_calls = []
+    orig_flush = appmod._flush_annotator
+    orig_kill_all = appmod.runner.kill_all
+    appmod._flush_annotator = lambda port: (False, "connection refused")
+    appmod.runner.kill_all = lambda: kill_calls.append(1)
+    try:
+        r = client.post("/api/project/quit", json={"confirm": True})
+        check(r.status_code == 409, f"a failed flush refuses, it does not proceed: {r.status_code}")
+        body = r.get_json()
+        check(not body.get("success"), f"no success flag on a refusal: {body}")
+        check("Annotate Images" in (body.get("error") or ""),
+              f"the refusal names Annotate Images: {body}")
+        check(not kill_calls, "kill_all never ran: nothing was stopped on an unsaved annotator")
+        check(appmod.current_project is not None, "the project stays open")
+    finally:
+        appmod._flush_annotator = orig_flush
+        appmod.runner.kill_all = orig_kill_all
+        appmod.runner.ports = {}
+        _teardown(tmp)
+
+
+def test_a_key_outside_save_close_step_keys_is_still_named_via_the_live_union():
+    """review D3's underlying fix: the checked key set is a union of
+    SAVE_CLOSE_STEP_KEYS and whatever runner.processes actually holds, so a
+    key this file has not caught up with (the probe used the archived chain
+    slot 4) is still reported, not silently dropped, even with no title."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only([4])
+    orig_processes = appmod.runner.processes
+    appmod.runner.processes = {4: object()}
+    try:
+        r = client.post("/api/project/quit", json={})
+        check(r.status_code == 409, f"expected 409: {r.status_code}")
+        running = r.get_json().get("running") or []
+        check(running == [{"key": 4, "label": "another running step"}],
+              f"an untitled but live key is named generically, never by its raw key: {running}")
+    finally:
+        appmod.runner.processes = orig_processes
+        _teardown(tmp)
+
+
+def test_live_union_adds_nothing_when_processes_is_empty():
+    """The common case (the house fixture's own is_running=True stub, no
+    processes populated): the union contributes nothing beyond
+    SAVE_CLOSE_STEP_KEYS, so this suite's other counts stay exact."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    try:
+        r = client.post("/api/project/quit", json={})
+        running = r.get_json().get("running") or []
+        check(len(running) == len(appmod.SAVE_CLOSE_STEP_KEYS),
+              f"no extra key appears when runner.processes is empty: {len(running)}")
+    finally:
+        _teardown(tmp)
+
+
+# ── round 2 (2026-11-05 review), D5: confirm must be the JSON boolean true ──
+
+def test_confirm_as_a_string_never_confirms():
+    """review D5: bool("false") and bool("0") are both True in Python, so
+    the round 1 code (bool(data.get("confirm"))) read every one of these
+    strings as confirmed. Only the literal JSON boolean true may confirm."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only([6])
+    try:
+        for bad in ("false", "0", "no", "False", "FALSE", "true-ish"):
+            r = client.post("/api/project/quit", json={"confirm": bad})
+            check(r.status_code == 409, f"confirm={bad!r} (a string) must still ask: {r.status_code}")
+        r = client.post("/api/project/quit", json={"confirm": True})
+        check(r.status_code == 200, f"the real boolean True still confirms: {r.status_code}")
+    finally:
+        _teardown(tmp)
+
+
+def test_confirm_as_the_number_one_never_confirms():
+    """Only True, not merely truthy, confirms: 1 == True in Python but is
+    not True by identity, and JSON's 1 decodes to the int 1, not a bool."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only([6])
+    try:
+        r = client.post("/api/project/quit", json={"confirm": 1})
+        check(r.status_code == 409, f"confirm=1 (an int) must still ask: {r.status_code}")
+    finally:
+        _teardown(tmp)
+
+
+def test_a_non_object_json_body_is_a_400_not_a_crash():
+    """review D5: a JSON array or a bare string used to reach
+    data.get("confirm") and raise AttributeError, a 500 for what is really
+    a 400: the caller sent the wrong shape, not a server bug."""
+    client, tmp, state, export_dir = fbk._client_with_project()
+    _running_only([])
+    try:
+        for bad_body, label in (([1, 2], "a JSON array"), ('"yes"', "a bare JSON string"),
+                                (3, "a bare JSON number"), ("true", "a bare JSON boolean")):
+            r = client.post("/api/project/quit", data=bad_body if isinstance(bad_body, str) else None,
+                            json=bad_body if not isinstance(bad_body, str) else None,
+                            content_type="application/json")
+            check(r.status_code == 400, f"{label} is refused with 400, not a crash: got {r.status_code}")
+            check("JSON object" in (r.get_json() or {}).get("error", ""),
+                  f"{label}: the refusal names the expected shape in one plain sentence: {r.get_json()}")
+    finally:
+        _teardown(tmp)
+
+
 def main():
     print("SAVE AND CLOSE CONFIRM (T20261103-224609):")
     for name, fn in [
@@ -310,6 +497,16 @@ def main():
         ("test_a_malformed_body_is_treated_as_no_confirmation", test_a_malformed_body_is_treated_as_no_confirmation),
         ("test_an_unreadable_liveness_check_fails_closed_to_asking", test_an_unreadable_liveness_check_fails_closed_to_asking),
         ("test_an_unreadable_liveness_check_still_stops_once_confirmed", test_an_unreadable_liveness_check_still_stops_once_confirmed),
+        ("test_step4test_route_is_named_when_running", test_step4test_route_is_named_when_running),
+        ("test_annotate_is_named_when_running_with_no_port_tracked", test_annotate_is_named_when_running_with_no_port_tracked),
+        ("test_annotate_with_no_tracked_port_closes_cleanly_once_confirmed", test_annotate_with_no_tracked_port_closes_cleanly_once_confirmed),
+        ("test_annotate_is_flushed_before_the_close_proceeds", test_annotate_is_flushed_before_the_close_proceeds),
+        ("test_annotate_flush_failure_refuses_the_close_and_names_it", test_annotate_flush_failure_refuses_the_close_and_names_it),
+        ("test_a_key_outside_save_close_step_keys_is_still_named_via_the_live_union", test_a_key_outside_save_close_step_keys_is_still_named_via_the_live_union),
+        ("test_live_union_adds_nothing_when_processes_is_empty", test_live_union_adds_nothing_when_processes_is_empty),
+        ("test_confirm_as_a_string_never_confirms", test_confirm_as_a_string_never_confirms),
+        ("test_confirm_as_the_number_one_never_confirms", test_confirm_as_the_number_one_never_confirms),
+        ("test_a_non_object_json_body_is_a_400_not_a_crash", test_a_non_object_json_body_is_a_400_not_a_crash),
     ]:
         run(name, fn)
     print(f"\n{_pass} passed, {_fail} failed")

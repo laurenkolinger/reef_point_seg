@@ -3634,28 +3634,44 @@ document.addEventListener('keydown', (e) => {
 // no confirmation: when a step is running the server refuses (409,
 // needs_confirmation) and names it, rather than stopping it silently
 // (T20261103-224609: a live Train run was killed with no warning, the
-// "!!!!" in Lauren's note). Popped-out service windows are left alone until
-// the operator has actually agreed to close, so choosing Keep working loses
-// nothing on screen.
+// "!!!!" in Lauren's note). A refusal that is not needs_confirmation (round
+// 2, review D3: Annotate Images could not be saved) is reported, never
+// treated as success. Popped-out service windows, and this window itself,
+// are left alone until the server has actually confirmed the project
+// closed, so Keep working, or a refusal, loses nothing on screen.
 async function saveAndClose() {
     const data = await post('/api/project/quit', {});
     if (data && data.needs_confirmation) {
         openSaveCloseConfirm(data.running || []);
         return;
     }
-    await finishSaveAndClose(false);
+    if (!data || data.error || !data.success) {
+        alert('Save and Close did not finish: ' + ((data && data.error) || 'the server did not answer as expected.'));
+        return;
+    }
+    finishSaveAndClose();
 }
 
-// The part of Save and Close that actually ends the session: closes any
-// popped-out service window, tells the server to stop and save (again, with
-// confirm, when a running step was just named and accepted; the first,
-// unconfirmed POST already did the work when nothing was running), then
-// returns to the VICARIUS desktop. window.close() succeeds when this was a
-// script-opened window.
-async function finishSaveAndClose(confirmed) {
+// Re-sends Save and Close with confirm: true, after the operator accepted
+// the confirm dialog's "Stop it and close". A refusal here (review D3: an
+// Annotate Images flush that failed, named in the error) is reported, not
+// silently treated as success.
+async function confirmSaveAndClose() {
+    const data = await post('/api/project/quit', { confirm: true });
+    if (!data || data.error || !data.success) {
+        alert('Save and Close did not finish: ' + ((data && data.error) || 'the server did not answer as expected.'));
+        return;
+    }
+    finishSaveAndClose();
+}
+
+// The part of Save and Close that actually ends the session, reached only
+// once the server has confirmed the project closed: closes any popped-out
+// service window, then returns to the VICARIUS desktop. window.close()
+// succeeds when this was a script-opened window.
+function finishSaveAndClose() {
     try { Object.values(serviceWindows).forEach(w => { try { w.close(); } catch(e){} }); } catch(e){}
     serviceWindows = {};
-    if (confirmed) await post('/api/project/quit', { confirm: true });
     state = null;
     // This window was opened by the VICARIUS UI; close it to return there. If the
     // browser refuses (tab not script-opened), bounce so the user never reaches
@@ -3691,7 +3707,7 @@ function openSaveCloseConfirm(running) {
     const okBtn = document.getElementById('confirm-ok-btn');
     if (okBtn) {
         okBtn.textContent = plural ? 'Stop them and close' : 'Stop it and close';
-        okBtn.onclick = () => { closeConfirmModal(); finishSaveAndClose(true); };
+        okBtn.onclick = () => { closeConfirmModal(); confirmSaveAndClose(); };
     }
     const ov = document.getElementById('confirm-overlay');
     if (ov) ov.classList.add('visible');
