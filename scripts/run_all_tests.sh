@@ -466,6 +466,10 @@ SUITES=(
   # the annotator/Edit Masks process (POST /api/flush) before it kills it,
   # including the step4loop/run reorder (flush + stop precede the seeder).
   "py pipeline_orchestrator/tests/test_flush_before_kill.py"
+  # T20261103-224609: Save and Close asks before it stops a running step
+  # (POST /api/project/quit refuses with the running steps named, confirm:
+  # true proceeds) instead of killing it silently.
+  "py pipeline_orchestrator/tests/test_save_and_close_confirm.py"
   # No-re-screening at the orchestrator layer (2026-09-27 VEGA annotator
   # tidy-up plan): _run_step3 writes prior_screening_input.json and passes
   # --prior-screening; every annotator launch (configure via step4test,

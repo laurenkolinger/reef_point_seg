@@ -1061,7 +1061,7 @@ function renderStepNavFooters() {
             // export - it only stops the service. Label reflects that.
             resetBtn = `<button class="btn btn-outline btn-sm" onclick='openResetConfirm("editmasks")' title="Stop the Edit Masks service. This never deletes or changes any mask; your export is untouched.">Reset Step</button>`;
         }
-        const saveCloseBtn = `<button class="btn btn-outline btn-sm" onclick="saveAndClose()" title="Save the project as-is and close this window. Stops running sub-tools; you can reopen and resume later.">Save and Close</button>`;
+        const saveCloseBtn = `<button class="btn btn-outline btn-sm" onclick="saveAndClose()" title="Save the project as-is and close this window. VEGA asks first if a step is still running; you can reopen and resume later.">Save and Close</button>`;
 
         // RIGHT zone: Next. Neutral by default, pink once this numeric step is
         // completed; non-numeric panels keep Next neutral.
@@ -3585,6 +3585,12 @@ function openResetConfirm(step, exportedInfo) {
 function closeConfirmModal() {
     const ov = document.getElementById('confirm-overlay');
     if (ov) ov.classList.remove('visible');
+    // Save and Close is the only caller that relabels the Cancel button
+    // (to "Keep working"); every dismissal path runs through here, so this
+    // is the one place that resets it back to the shared default for the
+    // next caller (Reset Step, Promote).
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    if (cancelBtn) cancelBtn.textContent = 'Cancel';
 }
 
 // Keyboard: Escape closes whichever dialog is up, Enter confirms the reset /
@@ -3605,19 +3611,71 @@ document.addEventListener('keydown', (e) => {
     okBtn.click();
 });
 
-// Save the project and close this window. Stops running sub-tools server-side
-// (/api/project/quit calls pm.save_project + runner.kill_all) and returns to
-// the setup screen; window.close() succeeds when this was a script-opened window.
+// Save the project and close this window. Asks /api/project/quit first with
+// no confirmation: when a step is running the server refuses (409,
+// needs_confirmation) and names it, rather than stopping it silently
+// (T20261103-224609: a live Train run was killed with no warning, the
+// "!!!!" in Lauren's note). Popped-out service windows are left alone until
+// the operator has actually agreed to close, so choosing Keep working loses
+// nothing on screen.
 async function saveAndClose() {
+    const data = await post('/api/project/quit', {});
+    if (data && data.needs_confirmation) {
+        openSaveCloseConfirm(data.running || []);
+        return;
+    }
+    await finishSaveAndClose(false);
+}
+
+// The part of Save and Close that actually ends the session: closes any
+// popped-out service window, tells the server to stop and save (again, with
+// confirm, when a running step was just named and accepted; the first,
+// unconfirmed POST already did the work when nothing was running), then
+// returns to the VICARIUS desktop. window.close() succeeds when this was a
+// script-opened window.
+async function finishSaveAndClose(confirmed) {
     try { Object.values(serviceWindows).forEach(w => { try { w.close(); } catch(e){} }); } catch(e){}
     serviceWindows = {};
-    await post('/api/project/quit', {});
+    if (confirmed) await post('/api/project/quit', { confirm: true });
     state = null;
     // This window was opened by the VICARIUS UI; close it to return there. If the
     // browser refuses (tab not script-opened), bounce so the user never reaches
     // a local home screen.
     try { window.close(); } catch(e) {}
     bounceToVicarius();
+}
+
+// A natural-language list of names: "A", "A and B", or "A, B and C".
+function joinStepNames(names) {
+    if (names.length <= 1) return names[0] || 'A step';
+    if (names.length === 2) return names[0] + ' and ' + names[1];
+    return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
+// Opens the shared confirm modal naming every step Save and Close is about
+// to stop, so nothing running is ended without the operator seeing it named
+// first. Confirm stops them and closes; Keep working (Cancel, relabelled)
+// leaves the project exactly as it was, nothing touched.
+function openSaveCloseConfirm(running) {
+    const names = running.map(r => r.label);
+    const plural = names.length > 1;
+    const titleEl = document.getElementById('confirm-title');
+    if (titleEl) titleEl.textContent = 'Close this project?';
+    const msgEl = document.getElementById('confirm-msg');
+    if (msgEl) {
+        msgEl.textContent = joinStepNames(names) + (plural
+            ? ' are running. Save and Close stops them now and keeps what each has saved so far.'
+            : ' is running. Save and Close stops it now and keeps what it has saved so far.');
+    }
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    if (cancelBtn) cancelBtn.textContent = 'Keep working';
+    const okBtn = document.getElementById('confirm-ok-btn');
+    if (okBtn) {
+        okBtn.textContent = plural ? 'Stop them and close' : 'Stop it and close';
+        okBtn.onclick = () => { closeConfirmModal(); finishSaveAndClose(true); };
+    }
+    const ov = document.getElementById('confirm-overlay');
+    if (ov) ov.classList.add('visible');
 }
 
 // ── Remap browsing (Step 2) ─────────────────────────────────────────────────

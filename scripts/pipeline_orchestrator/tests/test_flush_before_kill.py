@@ -896,6 +896,12 @@ def test_editmasks_reset_flushes_before_kill_and_never_touches_export():
 
 
 def test_project_quit_flushes_every_tracked_annotator_before_kill_all():
+    # T20261103-224609: _client_with_project() sets is_running to always
+    # report True (below), so project_quit() now sees every step as running
+    # and refuses without confirm: true. This suite is about flush ordering,
+    # not the confirm gate (that lives in test_workflow_design_conformance.py
+    # and test_save_and_close_confirm.py), so the POST carries the
+    # confirmation already given.
     client, tmp, state, export_dir = _client_with_project()
     calls = []
     orig_flush = appmod._flush_annotator
@@ -904,7 +910,7 @@ def test_project_quit_flushes_every_tracked_annotator_before_kill_all():
     appmod._flush_annotator = lambda port: (calls.append(("flush", port)) or (True, None))
     appmod.runner.kill_all = lambda: calls.append(("kill_all",))
     try:
-        r = client.post("/api/project/quit", json={})
+        r = client.post("/api/project/quit", json={"confirm": True})
         check(r.status_code == 200, f"expected 200: {r.get_json()}")
         for expected_port in (5080, 5081, 5083):
             check(("flush", expected_port) in calls, f"expected a flush of port {expected_port}: {calls}")

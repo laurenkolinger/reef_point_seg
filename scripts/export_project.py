@@ -47,6 +47,16 @@ COPY_CHUNK_BYTES = 4 * 1024 * 1024
 FREE_SPACE_MARGIN_BYTES = 2 * 1024 ** 3
 SAVED_FILE_MODE = 0o664  # mkstemp's owner-only default would hide a record from the server's sync.
 
+# Export progress (T20261103-224609): one small JSON file per run, read by
+# whatever polls for a progress bar, written at most every PROGRESS_INTERVAL_S
+# seconds from inside the per-file copy loop below. Never the synced drive
+# (ADR 0014): the default folder is this account's own local state directory,
+# and VICARIUS_VEGA_EXPORT_STATE_DIR moves it, for a test, or a future host
+# where that default is wrong.
+PROGRESS_STATE_DIR_ENV = "VICARIUS_VEGA_EXPORT_STATE_DIR"
+DEFAULT_PROGRESS_STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "vicarius", "vega_export")
+PROGRESS_INTERVAL_S = 2.0
+
 # What travels. Everything else stays on the mainframe and is listed in the record.
 INCLUDED_TOP_FILES = ("project.json",)
 INCLUDED_DIRS = ("step2_recodeSpecies", "step3_chooseImages", STEP4_DIR)
@@ -330,6 +340,86 @@ def write_json(path, payload):
     os.replace(tmp, path)
 
 
+def progress_state_dir():
+    """Return the folder export progress files live in.
+
+    Returns:
+        str: the VICARIUS_VEGA_EXPORT_STATE_DIR override when it is set
+        (a test, or a host where the default is wrong), else this
+        account's own local state folder under ~/.local/state/vicarius.
+        Never a path under the synced drive (ADR 0014).
+    """
+    return os.environ.get(PROGRESS_STATE_DIR_ENV) or DEFAULT_PROGRESS_STATE_DIR
+
+
+def progress_path(run):
+    """Return the progress file path for one export of run_* folder `run`.
+
+    Parameters:
+        run: the run_* folder name (not a full path) the export is for.
+    Returns:
+        str: "<progress_state_dir()>/<run>.json".
+    """
+    return os.path.join(progress_state_dir(), "%s.json" % run)
+
+
+def write_export_progress(run, files_done, files_total, bytes_done, bytes_total):
+    """Write (or overwrite) the export progress file for one run, atomically.
+
+    Called from the per-file copy loop in publish(), at most once every
+    PROGRESS_INTERVAL_S seconds. A progress readout is never allowed to
+    fail the export itself: any OSError here (an unwritable state folder,
+    a full disk) is swallowed rather than raised.
+
+    Parameters:
+        run: the run_* folder name the progress file is named for.
+        files_done: files copied so far.
+        files_total: files the export will copy in total.
+        bytes_done: bytes copied so far.
+        bytes_total: bytes the export will copy in total.
+    Returns:
+        None.
+    Example:
+        write_export_progress("run_26-11-02_AT", 3, 10, 30000, 100000)
+    """
+    try:
+        folder = progress_state_dir()
+        os.makedirs(folder, exist_ok=True)
+        payload = {
+            "run": run,
+            "files_done": files_done, "files_total": files_total,
+            "bytes_done": bytes_done, "bytes_total": bytes_total,
+            "updated_at": now_ast(),
+        }
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".progress.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, SAVED_FILE_MODE)
+        os.replace(tmp, progress_path(run))
+    except OSError:
+        pass
+
+
+def clear_export_progress(run):
+    """Remove the progress file for one run, once its export has ended.
+
+    Called from publish()'s finally block, so the file is removed whether
+    the export succeeded, failed, or was refused before any file copied.
+
+    Parameters:
+        run: the run_* folder name.
+    Returns:
+        None. A file that was never written, or an unwritable state
+        folder, is not an error.
+    """
+    try:
+        os.unlink(progress_path(run))
+    except OSError:
+        pass
+
+
 def clear_leftovers(dest, run):
     """Remove staging folders a stopped copy of this project left behind.
 
@@ -444,9 +534,21 @@ def publish(project, dest, by, update=False, force=False, dry_run=False, repo=VE
     os.makedirs(working)
     try:
         listing = {}
-        for rel, full in files:
+        bytes_done = 0
+        files_total = len(files)
+        write_export_progress(run, 0, files_total, 0, total)
+        last_progress_write = time.monotonic()
+        for index, (rel, full) in enumerate(files, start=1):
             size, sha = copy_with_hash(full, os.path.join(working, *rel.split("/")))
             listing[rel] = {"size": size, "sha256": sha}
+            bytes_done += size
+            now = time.monotonic()
+            # At most every PROGRESS_INTERVAL_S seconds, except the last file,
+            # which always writes so a reader never sees a stale 90% after a
+            # fast finish on a slow poll.
+            if index == files_total or now - last_progress_write >= PROGRESS_INTERVAL_S:
+                write_export_progress(run, index, files_total, bytes_done, total)
+                last_progress_write = now
         screening_note = refresh_prior_screening(project, working, root, repo)
         screening_rel = STEP4_DIR + "/prior_screening.json"
         screening_path = os.path.join(working, *screening_rel.split("/"))
@@ -474,6 +576,10 @@ def publish(project, dest, by, update=False, force=False, dry_run=False, repo=VE
     except BaseException:
         shutil.rmtree(working, ignore_errors=True)
         raise
+    finally:
+        # Removed whether the copy finished, failed, or was interrupted: a
+        # stopped export leaves no progress file claiming to still be live.
+        clear_export_progress(run)
     log_note = ""
     try:
         append_log(dest, {"at": now_ast(), "by": by, "run": run, "rev": previous_rev + 1, "files": len(files),

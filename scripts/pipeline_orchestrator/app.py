@@ -108,15 +108,29 @@ STEP_DISPLAY = {
 }
 
 # Sidebar title per step key, so an error names the tile the reader can see.
+# step4loop and editmasks carry no STEP_DISPLAY entry (they are not numbered
+# rail slots, see CONTEXT.md's Display step), so step_ref() names them by
+# title alone; Save and Close's running-step guard (T20261103-224609) is
+# what reads these two titles.
 STEP_TITLES = {
     "1": "Fetch Points",
     "2": "Fetch Labels",
     "3": "Choose Images",
     "step4test": "Place + Segment",
+    "step4loop": "Refine (model loop)",
+    "editmasks": "Edit Masks",
     "6": "Train Model",
     "7": "Evaluate Model",
     "8": "Model Inference",
 }
+
+# Every step key Save and Close must check before it stops anything
+# (T20261103-224609): exactly the nine step-nav-footer panels in index.html.
+# The CLI and Flask chain steps are tracked under their int step number (the
+# <int:step> route converter on /api/step/<int:step>/run and friends); the
+# three long-lived annotator sub-apps under their own string runner key, the
+# same ones project_quit() already flushes before kill_all().
+SAVE_CLOSE_STEP_KEYS = (1, 2, 3, "step4test", "step4loop", "editmasks", 6, 7, 8)
 
 # HTTP status for a launch refused because the step's process is still alive:
 # the request conflicts with the step's current state and nothing was spawned.
@@ -167,6 +181,41 @@ def step_ref(step):
     if not title:
         return f"step {key}"
     return f"{title} (step {num} in the sidebar)" if num else title
+
+
+def _running_step_refs():
+    """Every step Save and Close is about to stop right now, named the way
+    a person reads it on the rail (T20261103-224609): a silent kill of a
+    live Train run, with no warning, was the "!!!!" in Lauren's note.
+
+    Checks runner.is_running() for every key in SAVE_CLOSE_STEP_KEYS, the
+    same nine panels project_quit()'s own kill_all() would reach. The bare
+    STEP_TITLES name is used, never step_ref()'s "(step N in the sidebar)"
+    suffix: a confirm dialog names the thing plainly, it does not cite the
+    rail. A key with no STEP_TITLES entry is skipped rather than shown by
+    its internal key, so no internal name ever reaches a person.
+
+    Returns:
+        A list of {"key": <runner key, int or str>, "label": <name>} dicts,
+        one per key the runner reports alive, in rail order. A key whose own
+        is_running() call raises is treated as alive, not skipped: an
+        unreadable liveness check must ask, never silently proceed to kill
+        something it could not confirm was stopped.
+    Example:
+        _running_step_refs() -> [{"key": 6, "label": "Train Model"}]
+    """
+    refs = []
+    for key in SAVE_CLOSE_STEP_KEYS:
+        try:
+            alive = runner.is_running(key)
+        except Exception:
+            alive = True
+        if not alive:
+            continue
+        title = STEP_TITLES.get(str(key))
+        if title:
+            refs.append({"key": key, "label": title})
+    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -5159,6 +5208,15 @@ def create_app():
     @app.route("/api/project/quit", methods=["POST"])
     def project_quit():
         global current_project
+        # Save and Close must not stop a running step with no warning
+        # (T20261103-224609). A caller that has not said confirm: true gets
+        # refused, with every step that is actually running, named; nothing
+        # below this is reached until the caller sends confirm: true (the
+        # dialog's "Stop it and close") or there was nothing to confirm.
+        data = request.get_json(silent=True) or {}
+        running = _running_step_refs()
+        if running and not bool(data.get("confirm")):
+            return jsonify({"needs_confirmation": True, "running": running}), HTTP_CONFLICT
         # Save first (D1): runner.kill_all() below also stops any live
         # combined annotator, Refine annotator or Edit Masks, so each is
         # flushed before that kill reaches it. _live_annotator_port confirms
