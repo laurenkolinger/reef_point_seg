@@ -642,7 +642,7 @@
 
                 <div class="form-row">
                     <div class="form-group">
-                        {%- set t = "Set how many frame-instances of each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target. A larger target builds a bigger training set and makes every later step slower." -%}
+                        {%- set t = "Set how many instances of each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target; one image can hold more than one instance of a label, so this does not mean 1000 images. A larger target builds a bigger training set and makes every later step slower." -%}
                         <div class="field-head">
                             <label for="s3-target">Instances per label</label>
                             {{ q(t, "the per-label target") }}

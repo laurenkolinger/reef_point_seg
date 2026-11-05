@@ -1159,6 +1159,30 @@ def test_task9_stats_tab():
     check("GRID" not in stats_js, "the old GRID hex constant is gone")
 
 
+def test_stats_tooltips_distinguish_instances_from_images():
+    """T20261103-195358: a count of masks or instances is not a count of
+    images, and one image can carry several; the Totals tooltip and the two
+    per-image chart captions say so plainly, never only the at-least-one
+    phrasing that a reader could still read as a 1:1 count."""
+    tpl = _read(TEMPLATE)
+    check("one image can carry more than one mask" in tpl,
+          "the Totals tooltip spells out that masks and images are not the same count")
+    totals_tip_start = tpl.index('title="Totals count the masks')
+    totals_tip = tpl[totals_tip_start:tpl.index('"', totals_tip_start + 7)]
+    check("one image can carry more than one mask" in totals_tip,
+          "the clause sits inside the Totals tooltip itself, not elsewhere on the page")
+
+    year_tip_start = tpl.index('title="Each column is the number of images from one survey year')
+    year_tip = tpl[year_tip_start:tpl.index('"', year_tip_start + 7)]
+    check("never the same count as Masks by year" in year_tip,
+          "Images reviewed per year contrasts itself with Masks by year")
+
+    site_tip_start = tpl.index('title="Each bar is the number of images from one site')
+    site_tip = tpl[site_tip_start:tpl.index('"', site_tip_start + 7)]
+    check("one image can carry more than one mask" in site_tip,
+          "Images reviewed per site carries the same clarification")
+
+
 def main():
     test_node_check()
     test_template_markers()
@@ -1181,6 +1205,7 @@ def main():
     test_task7b_attention()
     test_task8_drawer()
     test_task9_stats_tab()
+    test_stats_tooltips_distinguish_instances_from_images()
     _cleanup()
     check(not os.path.exists(_TMP_REG), "temp registry dir removed")
     print()

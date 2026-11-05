@@ -807,6 +807,20 @@ def test_the_wordy_disclosure_summaries_were_trimmed():
           "the Step 6 advanced disclosure reads \"Advanced hyperparameters\" alone")
 
 
+def test_step3_target_tooltip_says_instances_are_not_images():
+    """T20261103-195358: VEGA's counts of masks, boxes or instances are
+    never counts of images, and one image can carry more than one; the
+    Step 3 target field's tooltip says so plainly rather than only naming
+    "frame-instances", a compound a reader could still flatten to a picture
+    count."""
+    tpl = _read(_TPL)
+    check("does not mean 1000 images" in tpl,
+          "the Step 3 target tooltip spells out that instances are not images")
+    check("Set how many instances of each selected label" in tpl,
+          "the tooltip still opens with the action, dropping the frame- jargon")
+    check("id=\"s3-target\"" in tpl, "the field itself is still present")
+
+
 # ── RELICS ──────────────────────────────────────────────────────────
 def test_the_expert_review_surface_left_nothing_behind():
     """The Expert Review I/O tile was permanently inert while its panel, its
@@ -885,6 +899,7 @@ if __name__ == "__main__":
     run(test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag)
     print("LABEL LENGTH AND COUNT WORDING (T20261103-195450, T20261103-195358):")
     run(test_the_wordy_disclosure_summaries_were_trimmed)
+    run(test_step3_target_tooltip_says_instances_are_not_images)
     print("RELICS:")
     run(test_the_expert_review_surface_left_nothing_behind)
     run(test_dead_page_css_is_gone)
