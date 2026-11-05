@@ -108,15 +108,45 @@ STEP_DISPLAY = {
 }
 
 # Sidebar title per step key, so an error names the tile the reader can see.
+# step4loop and editmasks carry no STEP_DISPLAY entry (they are not numbered
+# rail slots, see CONTEXT.md's Display step), so step_ref() names them by
+# title alone; Save and Close's running-step guard (T20261103-224609) is
+# what reads these two titles. step4test_route (the Place + Segment routing
+# pass) and annotate (the standalone Annotate Images session) carry no
+# STEP_DISPLAY entry either, for the same reason: round 2 of the same guard
+# (review D3) is what reads theirs, after a live probe showed both were
+# stopped by Save and Close with no warning at all.
 STEP_TITLES = {
     "1": "Fetch Points",
     "2": "Fetch Labels",
     "3": "Choose Images",
     "step4test": "Place + Segment",
+    "step4test_route": "Place + Segment routing",
+    "step4loop": "Refine (model loop)",
+    "editmasks": "Edit Masks",
+    "annotate": "Annotate Images",
     "6": "Train Model",
     "7": "Evaluate Model",
     "8": "Model Inference",
 }
+
+# Every step key Save and Close must check before it stops anything
+# (T20261103-224609). The nine step-nav-footer panels in index.html, the
+# Place + Segment routing pass (step4test_route, app.py's _run_step4test
+# family: a GPU pass over every chosen image, not itself a footer panel but
+# a process the same kill_all() reaches) and the standalone Annotate Images
+# session (annotate, no project of its own, also reached by kill_all() since
+# the orchestrator tracks one process table regardless of which project is
+# open). review D3 (2026-11-05 round 2): a live probe showed kill_all()
+# stops step4test_route, annotate and the archived chain slots 4 and 5 with
+# no warning, because this tuple, _running_step_refs()'s only source before
+# this fix, named neither; _running_step_refs() below now also unions in
+# whatever runner.processes actually holds, so a key added here later, or
+# never added at all, is still named rather than silently dropped.
+# The CLI and Flask chain steps are tracked under their int step number (the
+# <int:step> route converter on /api/step/<int:step>/run and friends); every
+# other key here under its own string runner key.
+SAVE_CLOSE_STEP_KEYS = (1, 2, 3, "step4test", "step4test_route", "step4loop", "editmasks", "annotate", 6, 7, 8)
 
 # HTTP status for a launch refused because the step's process is still alive:
 # the request conflicts with the step's current state and nothing was spawned.
@@ -167,6 +197,61 @@ def step_ref(step):
     if not title:
         return f"step {key}"
     return f"{title} (step {num} in the sidebar)" if num else title
+
+
+_UNNAMED_RUNNING_STEP_LABEL = "another running step"
+
+
+def _running_step_refs():
+    """Every step Save and Close is about to stop right now, named the way
+    a person reads it on the rail (T20261103-224609): a silent kill of a
+    live Train run, with no warning, was the "!!!!" in Lauren's note.
+
+    Checks runner.is_running() for every key in SAVE_CLOSE_STEP_KEYS, union
+    runner.processes' own keys (round 2, review D3): a live probe found
+    kill_all() stopping step4test_route (the Place + Segment routing pass)
+    and annotate (the standalone Annotate Images session) with no warning,
+    because SAVE_CLOSE_STEP_KEYS did not name them; both are named now, but
+    the union guards the same gap for any key this tuple still misses,
+    today or later, rather than trusting one hand-kept list to stay complete.
+    runner.processes is read defensively (getattr, never raising): a test
+    double that omits it is treated as holding nothing extra.
+
+    The bare STEP_TITLES name is used, never step_ref()'s "(step N in the
+    sidebar)" suffix: a confirm dialog names the thing plainly, it does not
+    cite the rail. A key the union finds alive but STEP_TITLES does not
+    name is still reported, as "another running step", never silently
+    dropped and never shown by its internal key: the dialog must never
+    under-report what it is about to stop just because this file has not
+    caught up with a new runner key.
+
+    Returns:
+        A list of {"key": <runner key, int or str>, "label": <name>} dicts,
+        one per key the runner reports alive, SAVE_CLOSE_STEP_KEYS first in
+        its own order, then any further live key runner.processes holds. A
+        key whose own is_running() call raises is treated as alive, not
+        skipped: an unreadable liveness check must ask, never silently
+        proceed to kill something it could not confirm was stopped.
+    Example:
+        _running_step_refs() -> [{"key": 6, "label": "Train Model"}]
+    """
+    tracked_keys = list(getattr(runner, "processes", None) or {})
+    ordered_keys = list(SAVE_CLOSE_STEP_KEYS)
+    for key in tracked_keys:
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+
+    refs = []
+    for key in ordered_keys:
+        try:
+            alive = runner.is_running(key)
+        except Exception:
+            alive = True
+        if not alive:
+            continue
+        title = STEP_TITLES.get(str(key)) or _UNNAMED_RUNNING_STEP_LABEL
+        refs.append({"key": key, "label": title})
+    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -4355,7 +4440,10 @@ def _vic_end_step(step, status, notes="", outputs=None, state=None):
             project is open.
     Returns:
         None. No-op when vicarius is disabled or the step was never started
-        via the orchestrator (e.g. stale state).
+        via the orchestrator (e.g. stale state). On a success, also writes
+        this step's declared outputs' .meta.json sidecars (T20260422-204006),
+        best effort; a sidecar problem is logged by sidecars_for and never
+        reaches this caller.
     """
     state = current_project if state is None else state
     if state is None:
@@ -4376,6 +4464,9 @@ def _vic_end_step(step, status, notes="", outputs=None, state=None):
     step_name = f"step{step}_{pm.STEP_DIRS.get(s, '').split('_', 1)[-1] or 'stage'}"
     vic.process_end(step_name, event_id, status, duration,
                     outputs=outputs, notes=notes)
+    if status == "success":
+        vic.sidecars_for(step, pm.STEP_DIRS.get(s, ""),
+                         state.get("project_dir", ""), state.get("id", ""))
 
 
 def _record_step_for_owner(step, launch, succeeded, exit_code):
@@ -5038,6 +5129,13 @@ def create_app():
         # the template to skip the landing/intro screen and render the project view
         # directly. The intro block is still emitted but pre-hidden so the
         # "Switch Project" button can re-reveal it without a page reload.
+        # The desktop launcher (vicarius_ui_os/templates/module_launcher.html)
+        # cannot see the orchestrator's own session, so it stamps admin=1 on
+        # the window.open URL when its own desktop session is in admin mode;
+        # the orchestrator reads it back here to gate its Tools cluster the
+        # same way (T20260903-154500). A direct visit with no parameter, or
+        # an unrecognised value, is not admin: the gate fails closed.
+        admin = request.args.get("admin") == "1"
         return render_template(
             "index.html",
             asset_version=ASSET_VERSION,
@@ -5048,6 +5146,7 @@ def create_app():
             master_codes_csv=PATHS.get("master_codes_csv", ""),
             project_loaded=(current_project is not None),
             project_state=_state_payload(current_project),
+            admin=admin,
         )
 
     # ------------------------------------------------------------------
@@ -5145,6 +5244,30 @@ def create_app():
     @app.route("/api/project/quit", methods=["POST"])
     def project_quit():
         global current_project
+        # The request body names only one thing: confirm. Anything other
+        # than a JSON object is refused outright (review D5): a non-object
+        # body ([1], "yes") used to reach data.get("confirm") and raise
+        # AttributeError, a 500 for what is really a 400. No body at all,
+        # or a body that fails to parse, is not malformed, just unconfirmed:
+        # request.get_json(silent=True) already answers None for both, so
+        # that case reads as {} below rather than being refused.
+        data = request.get_json(silent=True)
+        if data is None:
+            data = {}
+        elif not isinstance(data, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), HTTP_BAD_REQUEST
+        # Save and Close must not stop a running step with no warning
+        # (T20261103-224609). A caller that has not said confirm: true gets
+        # refused, with every step that is actually running, named; nothing
+        # below this is reached until the caller sends confirm: true (the
+        # dialog's "Stop it and close") or there was nothing to confirm.
+        # confirm must be the literal JSON boolean true (review D5): a
+        # string "false", "0" or "no" is truthy in Python, so the earlier
+        # bool(...) read every one of those as confirmed.
+        confirmed = data.get("confirm") is True
+        running = _running_step_refs()
+        if running and not confirmed:
+            return jsonify({"needs_confirmation": True, "running": running}), HTTP_CONFLICT
         # Save first (D1): runner.kill_all() below also stops any live
         # combined annotator, Refine annotator or Edit Masks, so each is
         # flushed before that kill reaches it. _live_annotator_port confirms
@@ -5157,6 +5280,25 @@ def create_app():
                 if not _ok:
                     vic.note(f"[orch] annotator flush failed on port {_port} "
                              f"before quit: {_reason}")
+        # Annotate Images (review D3) is a standalone session with no
+        # project of its own: Save and Close on THIS project still reaches
+        # it, because the orchestrator tracks one process table regardless
+        # of which project is open. Unlike the three annotators above, a
+        # failed flush here refuses the whole close instead of only logging
+        # a note: nobody's Annotate Images edits are lost for a project
+        # close they may have no idea is happening.
+        _annotate_port = _live_annotator_port("annotate")
+        if _annotate_port:
+            _ok, _reason = _flush_annotator(_annotate_port)
+            if not _ok:
+                vic.note(f"[orch] Annotate Images flush failed on port {_annotate_port} "
+                         f"before quit, refusing to close: {_reason}")
+                return jsonify({
+                    "error": (f"Annotate Images could not be saved ({_reason}), so Save "
+                              f"and Close stopped before touching it. Save it there, or "
+                              f"wait for it to answer, and try again."),
+                    "running": [{"key": "annotate", "label": STEP_TITLES["annotate"]}],
+                }), HTTP_CONFLICT
         runner.kill_all()
         _reset_transient_status("Project closed.")
         if current_project:
@@ -8679,7 +8821,10 @@ def create_app():
         <out_dir>/verifications.csv, stamped in AST with the offset. The body's
         out_dir names the run (checked against the allowed roots) so a
         verdict on an older run reaches that run's file; without it the
-        project's saved pointer is used."""
+        project's saved pointer is used. filename must name one of that run's
+        own manifest.json items, so a verdict can never be logged against a
+        tile the run never produced. The body's notes, when given, is stored
+        in the same row as free-text context; nothing reads it back today."""
         data = request.get_json(force=True, silent=True) or {}
         filename = str(data.get("filename") or "").strip()
         verdict = str(data.get("verdict") or "").strip()
@@ -8691,6 +8836,17 @@ def create_app():
         out_dir, err, status = _resolve_inference_dir(data.get("out_dir"))
         if err:
             return jsonify({"error": err}), status
+        manifest_path = os.path.join(out_dir, MANIFEST_JSON_NAME)
+        if not os.path.isfile(manifest_path):
+            return jsonify({"error": (f"no {MANIFEST_JSON_NAME} in {out_dir}: nothing to "
+                                      "verify yet")}), HTTP_NOT_FOUND
+        manifest, manifest_err = _read_json_object(manifest_path)
+        if manifest_err:
+            return jsonify({"error": manifest_err}), HTTP_SERVER_ERROR
+        known = {str(it.get("filename") or "") for it in manifest.get("items") or [] if isinstance(it, dict)}
+        if filename not in known:
+            return jsonify({"error": (f"{filename} is not one of that run's own images "
+                                      f"({MANIFEST_JSON_NAME} at {manifest_path})")}), HTTP_BAD_REQUEST
         log_path = os.path.join(out_dir, VERIFICATIONS_CSV_NAME)
         is_new = not os.path.isfile(log_path)
         try:
@@ -9606,7 +9762,10 @@ def create_app():
 
     @app.route("/annotate")
     def annotate_page():
-        return render_template("annotate.html", asset_version=ASSET_VERSION)
+        # Same admin flag the main page reads at ~line 5053: a direct visit
+        # with no parameter, or an unrecognised value, is not admin.
+        admin = request.args.get("admin") == "1"
+        return render_template("annotate.html", asset_version=ASSET_VERSION, admin=admin)
 
     @app.route("/api/annotate/run", methods=["POST"])
     def annotate_run():

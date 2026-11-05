@@ -1,8 +1,8 @@
-# Pipeline orchestrator: improvement backlog
+# Pipeline orchestrator: improvement backlog (April 2026)
 
-Running notes from the 2026-04-16/17 review sessions. Nothing here is implemented unless marked **[DONE]**. Pick items off as we go.
+Historical record: the backlog from the review sessions of 2026-04-16 to 2026-04-18, before the module became VEGA. Items marked **[DONE]** were built then; the file was not updated afterwards, so an open item here may since have been built or dropped. The live backlog is the TODO log at `/mnt/rip/vicarius_drive/vicarius/_METADATA/logs/todo.md` (area `reef_point_seg`), and what changed since is in `changelog.md`.
 
-## What's the user's next priority?
+## Triage of the open items, April 2026
 
 Quick triage of items NOT yet done, roughly ordered by how much they block real work:
 
@@ -20,7 +20,6 @@ Quick triage of items NOT yet done, roughly ordered by how much they block real 
 | 10 | **Lock down legacy `output_11april26` fallbacks** | A | Already works because orchestrator supplies env vars; removing fallback is cleanup |
 | 11 | **Step 4 tile-mode**, view 2-4 frames side-by-side and annotate as one continuous bunch | Z | Ergonomic win for long review sessions; moderate scope (see § Z below) |
 
-Ask which you want to tackle when you're back and I'll pick it up.
 
 ---
 

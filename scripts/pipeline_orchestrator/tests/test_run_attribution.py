@@ -104,6 +104,10 @@ class _FakeVic:
         return None
 
     @staticmethod
+    def sidecars_for(*_a, **_k):
+        return None
+
+    @staticmethod
     def note(*_a, **_k):
         return None
 

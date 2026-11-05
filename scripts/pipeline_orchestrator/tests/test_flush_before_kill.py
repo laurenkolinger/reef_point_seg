@@ -896,6 +896,12 @@ def test_editmasks_reset_flushes_before_kill_and_never_touches_export():
 
 
 def test_project_quit_flushes_every_tracked_annotator_before_kill_all():
+    # T20261103-224609: _client_with_project() sets is_running to always
+    # report True (below), so project_quit() now sees every step as running
+    # and refuses without confirm: true. This suite is about flush ordering,
+    # not the confirm gate (that lives in test_workflow_design_conformance.py
+    # and test_save_and_close_confirm.py), so the POST carries the
+    # confirmation already given.
     client, tmp, state, export_dir = _client_with_project()
     calls = []
     orig_flush = appmod._flush_annotator
@@ -904,7 +910,7 @@ def test_project_quit_flushes_every_tracked_annotator_before_kill_all():
     appmod._flush_annotator = lambda port: (calls.append(("flush", port)) or (True, None))
     appmod.runner.kill_all = lambda: calls.append(("kill_all",))
     try:
-        r = client.post("/api/project/quit", json={})
+        r = client.post("/api/project/quit", json={"confirm": True})
         check(r.status_code == 200, f"expected 200: {r.get_json()}")
         for expected_port in (5080, 5081, 5083):
             check(("flush", expected_port) in calls, f"expected a flush of port {expected_port}: {calls}")
@@ -1066,8 +1072,9 @@ def test_step4loop_run_with_no_live_annotator_skips_flush_and_still_seeds():
 # ── Shell scripts: flush precedes every kill (checked statically) ──────────
 # restart_reef_point_seg.sh and run_pipeline.sh are launchers, not something
 # this suite may execute for real: both hard-code real, fixed ports (5055,
-# 5065, 5066, 5070, 5075, 5080) that they fuser-kill/lsof-kill regardless of
-# any $PORT argument, and restart_reef_point_seg.sh spawns a real orchestrator
+# 5065, 5066, 5070, 5075, and 5080 in restart_reef_point_seg.sh) that they
+# fuser-kill/lsof-kill regardless of any $PORT argument, and
+# restart_reef_point_seg.sh spawns a real orchestrator
 # process via setsid. Stubbing every external command each one calls (ss,
 # fuser, pkill, curl, setsid, lsof, kill, xdg-open, tail, date, sleep) well
 # enough to run them for real, on a box where another session's GPU training
@@ -1156,6 +1163,18 @@ def test_run_pipeline_script_is_valid_bash_and_flushes_before_every_kill():
         check(kill_idx is not None, f"expected to find the kill line: {needle}")
         check(flush_idx < kill_idx,
               f"the flush block (line {flush_idx}) must precede '{needle}' (line {kill_idx})")
+
+    # The desktop runs this script on every VEGA project create or open while
+    # the orchestrator is down, and its port sweep used to free 5080 too, which
+    # is VICAR Lab's port (vicarlab's server.py), so a VEGA launch ended the
+    # lab site. This clone's annotator on 5080 is stopped by its entry-script
+    # pattern instead, so 5080 stays out of the sweep.
+    sweep_idx = _first_line_with(lines, 'for p in "$PORT"')
+    check(sweep_idx is not None, "expected the port sweep loop")
+    check(sweep_idx is not None and not re.search(r"\b5080\b", lines[sweep_idx]),
+          "run_pipeline.sh's port sweep must not free 5080, VICAR Lab's port")
+    check('"TCRMPclip_combinedAnnotate/src/app.py"' in text,
+          "the combined annotator stays a stale pattern, so one on 5080 is still stopped")
 
 
 def test_shell_scripts_only_flush_annotator_owned_ports():

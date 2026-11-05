@@ -23,7 +23,7 @@ on every call, so a purged project simply stops contributing.
 
 import os
 import re
-import subprocess
+import sys
 
 from flask import Blueprint, jsonify, render_template, request, send_file
 
@@ -36,6 +36,19 @@ from .preferences import Preferences, validate_choice
 from .stats import compute_stats, purge_test_rows
 
 _PKG = os.path.dirname(os.path.abspath(__file__))
+
+# host_open.py (the VICARIUS_HOST_OPEN=0 / temp-dir guard every host folder
+# spawn on this platform must go through, T20260903-140604) lives one level
+# down from scripts/, in pipeline_orchestrator/, not directly under _PKG's
+# parent, so it needs its own sys.path entry: when this blueprint is mounted
+# inside the running orchestrator, pipeline_orchestrator is already on
+# sys.path (it is app.py's own directory), but this module must also import
+# cleanly on its own, e.g. under a test that imports _matrix.blueprint
+# directly. Mirrors _boxes/blueprint.py's identical _ORCHESTRATOR_DIR entry.
+_ORCHESTRATOR_DIR = os.path.join(os.path.dirname(_PKG), "pipeline_orchestrator")
+if _ORCHESTRATOR_DIR not in sys.path:
+    sys.path.insert(0, _ORCHESTRATOR_DIR)
+import host_open  # noqa: E402
 
 # Cache-bust for the shared assets (vicarius_workflow.css, vicarius_tooltips.js)
 # and this blueprint's own static/ files. Bump on any template or asset edit.
@@ -54,33 +67,6 @@ _INITIALS_RE = re.compile(r"^[A-Za-z]{1,4}$")
 _LOGGED_UNREADABLE_NAME_TABLES = set()
 
 
-def default_open_folder(path):
-    """Spawn ``xdg-open <path>`` detached with stderr captured. A launch still
-    running after 3 s counts as success (the file manager keeps the process
-    alive); a fast non-zero exit surfaces its stderr. Returns (ok, err)."""
-    env = dict(os.environ)
-    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != "/usr/bin"]
-    env["PATH"] = os.pathsep.join(["/usr/bin"] + parts)
-    try:
-        proc = subprocess.Popen(
-            ["xdg-open", path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            env=env,
-        )
-    except Exception as exc:
-        return False, str(exc)
-    try:
-        _out, err = proc.communicate(timeout=3)
-    except subprocess.TimeoutExpired:
-        return True, ""
-    if proc.returncode not in (0, None):
-        text = (err or b"").decode("utf-8", "replace").strip()
-        return False, text[:400] or f"xdg-open exited with code {proc.returncode}"
-    return True, ""
-
-
 def _json_body():
     data = request.get_json(silent=True)
     return data if isinstance(data, dict) else {}
@@ -88,7 +74,12 @@ def _json_body():
 
 def make_blueprint(paths_provider, *, name='matrix', log_fn=None, open_folder_fn=None):
     log = log_fn or (lambda m: print(f"[matrix] {m}"))
-    open_folder = open_folder_fn or default_open_folder
+    # T20260903-140604: route every spawn through the one shared guard
+    # (VICARIUS_HOST_OPEN=0, the temp-dir refusal) instead of this
+    # blueprint's own xdg-open call, so a caller that mounts it with no
+    # open_folder_fn (a test, or a future second mount point) still gets the
+    # guard rather than an unguarded spawn.
+    open_folder = open_folder_fn or host_open.open_in_file_manager
     bp = Blueprint(name, __name__,
                    template_folder=os.path.join(_PKG, 'templates'),
                    static_folder=os.path.join(_PKG, 'static'),
@@ -145,7 +136,11 @@ def make_blueprint(paths_provider, *, name='matrix', log_fn=None, open_folder_fn
         # The app-level static endpoint (not this blueprint's own), where the
         # host serves the shared vicarius_workflow.css / vicarius_tooltips.js.
         shared = url_for('static', filename='_').rsplit('/_', 1)[0]
-        return render_template('matrix/index.html', base=base, shared=shared, v=MATRIX_ASSET_VERSION)
+        # Same admin flag the orchestrator's own index() reads: a direct
+        # visit with no parameter, or an unrecognised value, is not admin
+        # (T20261103-195450: the guided tour mounts only in admin mode).
+        admin = request.args.get('admin') == '1'
+        return render_template('matrix/index.html', base=base, shared=shared, v=MATRIX_ASSET_VERSION, admin=admin)
 
     # The whole matrix as JSON (the contract in builder.build_matrix).
     @bp.route('/api/data')

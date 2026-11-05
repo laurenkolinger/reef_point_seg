@@ -12,6 +12,7 @@ Output structure per year:
 """
 
 import csv
+import importlib.util
 import json
 import os
 import shutil
@@ -20,6 +21,49 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 LORES_LONG_EDGE = 1920
+
+# The combined annotator's mask_ops.py holds the one spelling test every
+# in-project annotator shares (review_tag_requested, normalise_review_value):
+# case, whitespace, invisible characters and look-alike letters from another
+# script, and all three string keys (species, species_code AND category).
+# This file used to keep its own, narrower copy that never read the category
+# key. Loaded by file path under a private name, the same way
+# scripts/_matrix/composite.py borrows that app's export_yolo.py: a plain
+# `import mask_ops` would collide in sys.modules with whichever annotator's
+# own same-named mask_ops a caller already loaded in this process.
+_SHARED_MASK_OPS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    'TCRMPclip_combinedAnnotate', 'src', 'mask_ops.py')
+
+
+def _load_shared_review_test():
+    """Load combinedAnnotate's mask_ops.py under a private module name.
+
+    Returns:
+        The imported module, so this file can call its review_tag_requested
+        and normalise_review_value and test a point exactly the way every
+        annotator tests a mask.
+
+    Raises:
+        ImportError: when importlib cannot even build a loader for the path
+            (a malformed location, not a missing file).
+        FileNotFoundError: when the path is well-formed but the file is not
+            there; spec_from_file_location builds a loader for a path that
+            does not exist, so the read only fails once exec_module() opens
+            it. Either way this fails loudly here at import time rather than
+            silently exporting a tag this file no longer knows how to spell.
+    """
+    spec = importlib.util.spec_from_file_location(
+        '_place_points_shared_mask_ops', _SHARED_MASK_OPS_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(
+            f"cannot load the shared review-tag test from {_SHARED_MASK_OPS_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_shared_mask_ops = _load_shared_review_test()
 
 # ── Expert-review flag lock, 2026-09-06 (LO) ─────────────────────────
 # Lauren Olinger suspended expert-review flagging across every annotator on
@@ -210,11 +254,15 @@ def _load_fonts_3(size_large=48, size_small=28, size_tiny=20):
 def _reads_as_review(value):
     """Report whether one field value spells the REVIEW code.
 
-    Case and surrounding whitespace are normalised, so a hand-edited frame file
-    carrying ' review ' is caught as readily as the front end's own 'REVIEW'.
+    Delegates to combinedAnnotate's shared normalise_review_value, so a hand-
+    edited frame file carrying ' review ', an invisible character inside the
+    word, or a look-alike letter borrowed from another script is caught the
+    same way every annotator's own read predicate catches it, not just plain
+    case and whitespace.
 
     Args:
-        value: any field value; a non-string answers False rather than raising.
+        value: any field value; anything that does not normalise to text
+            answers False rather than raising.
 
     Returns:
         True when the value reads as the expert-review code.
@@ -223,34 +271,36 @@ def _reads_as_review(value):
         >>> _reads_as_review(' Review ')
         True
     """
-    if not isinstance(value, str):
-        return False
-    return value.strip().upper() == REVIEW_CODE
+    return _shared_mask_ops.normalise_review_value(value) == _shared_mask_ops.REVIEW_TAG
 
 
 def review_tag_requested(pt):
     """Report whether one point asks to be flagged for expert review.
 
-    Deliberately broader than the downstream read predicate: it tests the
-    'review' key for truth and both species spellings independently, so closing
-    one arm never leaves another open.
+    Delegates to combinedAnnotate's shared review_tag_requested, so this file
+    tests the SAME three string keys every annotator tests (species,
+    species_code and category, independently, never as a fallback chain) and
+    the same review boolean, instead of the narrower pair (species and
+    species_code only) this file used to read on its own. Closing one arm
+    never leaves another open.
 
     Args:
-        pt: a point dict from a Place Points frame. Anything that is not a dict
-            answers False, so a malformed record can never stop an export.
+        pt: a point dict from a Place Points frame. Anything with no dict-like
+            get() answers False, so a malformed record can never stop an
+            export.
 
     Returns:
-        True when the point carries an expert-review tag in any of its spellings.
+        True when the point carries an expert-review tag in any of its
+        spellings, including a category of Review with no species and no
+        boolean.
 
     Example:
         >>> review_tag_requested({'species_code': 'REVIEW'})
         True
+        >>> review_tag_requested({'category': 'Review'})
+        True
     """
-    if not isinstance(pt, dict):
-        return False
-    if pt.get('review'):
-        return True
-    return _reads_as_review(pt.get('species_code')) or _reads_as_review(pt.get('species'))
+    return _shared_mask_ops.review_tag_requested(pt)
 
 
 def count_review_tag_requests(points):

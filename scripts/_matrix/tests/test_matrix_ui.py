@@ -1008,6 +1008,37 @@ def test_render_via_blueprint():
         check(not os.path.exists(root), "temp inprocess root removed")
 
 
+def test_admin_gate_for_the_tour():
+    """T20261103-195450: the unverified guided tour mounts only in admin
+    mode. The matrix page reads the same ?admin=1 flag the orchestrator's
+    own index() does and exposes it to vega_tour.js as window.VEGA_TOUR_ADMIN,
+    fail-closed: a direct visit with no parameter, or an unrecognised value,
+    is not admin."""
+    from flask import Flask
+    from _matrix import make_blueprint
+
+    root = tempfile.mkdtemp(prefix="mx_ui_admin_")
+    try:
+        app = Flask(__name__)
+        app.register_blueprint(
+            make_blueprint(lambda: {"inprocess_root": root}, log_fn=lambda m: None,
+                           open_folder_fn=lambda p: (False, "stubbed")),
+            url_prefix="/matrix",
+        )
+        c = app.test_client()
+        off = c.get("/matrix/").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = false;" in off, "no ?admin= param renders the flag false")
+        wrong = c.get("/matrix/?admin=yes").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = false;" in wrong, "an unrecognised admin value still fails closed")
+        on = c.get("/matrix/?admin=1").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = true;" in on, "?admin=1 renders the flag true")
+        flag_at = on.index("window.VEGA_TOUR_ADMIN")
+        engine_at = on.index("vega_tour.js")
+        check(flag_at < engine_at, "the flag is written before the tour engine script tag")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # ── 8. Task 7: Matrix tab (legend, filters, grid heads, name helpers) ──
 def test_task7_matrix_tab():
     main = _read(JS_FILES["matrix.js"])
@@ -1128,6 +1159,41 @@ def test_task9_stats_tab():
     check("GRID" not in stats_js, "the old GRID hex constant is gone")
 
 
+def test_stats_tooltips_distinguish_instances_from_images():
+    """T20261103-195358: a count of masks or instances is not a count of
+    images, and one image can carry several; the Totals tooltip and the two
+    per-image chart captions say so plainly, never only the at-least-one
+    phrasing that a reader could still read as a 1:1 count.
+
+    Round 2 (review D4): the two counts are equal whenever every counted
+    image carries exactly one mask (common with one rare species ticked
+    under Species shown), so the clause says the mask count CAN be larger,
+    or the two counts CAN differ, never that they are "never the same" or
+    unconditionally "differ": both are false the moment a chart shows a
+    1:1 image-to-mask ratio, which the chart beside the tooltip can do."""
+    tpl = _read(TEMPLATE)
+    check("one image can carry more than one mask" in tpl,
+          "the Totals tooltip spells out that masks and images are not always the same count")
+    for overclaim in ("the two counts are never the same", "never the same count as Masks by year",
+                      "never the same count as Masks by site"):
+        check(overclaim not in tpl, f"the round 1 universal claim is gone: {overclaim!r}")
+
+    totals_tip_start = tpl.index('title="Totals count the masks')
+    totals_tip = tpl[totals_tip_start:tpl.index('"', totals_tip_start + 7)]
+    check("one image can carry more than one mask, so the mask count can be larger" in totals_tip,
+          f"the Totals tooltip states a possibility, not a universal: {totals_tip!r}")
+
+    year_tip_start = tpl.index('title="Each column is the number of images from one survey year')
+    year_tip = tpl[year_tip_start:tpl.index('"', year_tip_start + 7)]
+    check("so this can differ from Masks by year" in year_tip,
+          f"Images reviewed per year contrasts itself with Masks by year, as a possibility: {year_tip!r}")
+
+    site_tip_start = tpl.index('title="Each bar is the number of images from one site')
+    site_tip = tpl[site_tip_start:tpl.index('"', site_tip_start + 7)]
+    check("so the two counts can differ" in site_tip,
+          f"Images reviewed per site carries the same clarification, as a possibility: {site_tip!r}")
+
+
 def main():
     test_node_check()
     test_template_markers()
@@ -1145,10 +1211,12 @@ def main():
     test_task6_training_rail()
     test_categories_node()
     test_render_via_blueprint()
+    test_admin_gate_for_the_tour()
     test_task7_matrix_tab()
     test_task7b_attention()
     test_task8_drawer()
     test_task9_stats_tab()
+    test_stats_tooltips_distinguish_instances_from_images()
     _cleanup()
     check(not os.path.exists(_TMP_REG), "temp registry dir removed")
     print()

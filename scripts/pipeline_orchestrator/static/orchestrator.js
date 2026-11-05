@@ -65,6 +65,25 @@ function _setServerDownBanner(down) {
     el.style.display = down ? 'block' : 'none';
 }
 
+// Whether this window's own address carries admin=1, the same read app.py's
+// index() does server-side. Used to carry admin mode onward into windows
+// this page opens (T20261103-195450 round 2, review D1): without this, an
+// admin who opens the Combined Annotator, Refine Review or Edit Masks popup
+// from an admin pipeline window loses admin mode (and the guided tour) the
+// moment that window opens, since each is its own page with its own address.
+function isAdminMode() {
+    return new URLSearchParams(window.location.search).get('admin') === '1';
+}
+
+// url with admin=1 added when this window is itself in admin mode, matching
+// the vicarius_ui_os launcher's own withAdmin() naming and behaviour;
+// unchanged when this window is not admin, or url is empty.
+function withAdmin(url) {
+    if (!url || !isAdminMode()) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}admin=1`;
+}
+
 async function api(url, opts = {}) {
     try {
         const resp = await fetch(url, {
@@ -1061,7 +1080,7 @@ function renderStepNavFooters() {
             // export - it only stops the service. Label reflects that.
             resetBtn = `<button class="btn btn-outline btn-sm" onclick='openResetConfirm("editmasks")' title="Stop the Edit Masks service. This never deletes or changes any mask; your export is untouched.">Reset Step</button>`;
         }
-        const saveCloseBtn = `<button class="btn btn-outline btn-sm" onclick="saveAndClose()" title="Save the project as-is and close this window. Stops running sub-tools; you can reopen and resume later.">Save and Close</button>`;
+        const saveCloseBtn = `<button class="btn btn-outline btn-sm" onclick="saveAndClose()" title="Save the project as-is and close this window. VEGA asks first if a step is still running; you can reopen and resume later.">Save and Close</button>`;
 
         // RIGHT zone: Next. Neutral by default, pink once this numeric step is
         // completed; non-numeric panels keep Next neutral.
@@ -2678,7 +2697,7 @@ async function openStep4testWindow(uiPort, win) {
     // Surface any routing-skip warnings in the panel (non-fatal): they tell the
     // operator that N of M frames were dropped (see routing_report.json).
     renderStep4testWarnings(window._step4testWarnings);
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         // Navigate the popup we opened on the click. No blocker risk here.
         try { win.location.href = url; } catch (e) {}
@@ -3071,7 +3090,7 @@ async function finishStep4loopOpen(r, win) {
         return;
     }
 
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         try { win.location.href = url; } catch (e) {}
         try { win.focus(); } catch (e) {}
@@ -3269,7 +3288,7 @@ async function finishEditMasksOpen(r, win) {
         return;
     }
 
-    const url = `http://localhost:${port}/?orchestrated=1`;
+    const url = withAdmin(`http://localhost:${port}/?orchestrated=1`);
     if (win && !win.closed) {
         try { win.location.href = url; } catch (e) {}
         try { win.focus(); } catch (e) {}
@@ -3585,6 +3604,12 @@ function openResetConfirm(step, exportedInfo) {
 function closeConfirmModal() {
     const ov = document.getElementById('confirm-overlay');
     if (ov) ov.classList.remove('visible');
+    // Save and Close is the only caller that relabels the Cancel button
+    // (to "Keep working"); every dismissal path runs through here, so this
+    // is the one place that resets it back to the shared default for the
+    // next caller (Reset Step, Promote).
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    if (cancelBtn) cancelBtn.textContent = 'Cancel';
 }
 
 // Keyboard: Escape closes whichever dialog is up, Enter confirms the reset /
@@ -3605,19 +3630,87 @@ document.addEventListener('keydown', (e) => {
     okBtn.click();
 });
 
-// Save the project and close this window. Stops running sub-tools server-side
-// (/api/project/quit calls pm.save_project + runner.kill_all) and returns to
-// the setup screen; window.close() succeeds when this was a script-opened window.
+// Save the project and close this window. Asks /api/project/quit first with
+// no confirmation: when a step is running the server refuses (409,
+// needs_confirmation) and names it, rather than stopping it silently
+// (T20261103-224609: a live Train run was killed with no warning, the
+// "!!!!" in Lauren's note). A refusal that is not needs_confirmation (round
+// 2, review D3: Annotate Images could not be saved) is reported, never
+// treated as success. Popped-out service windows, and this window itself,
+// are left alone until the server has actually confirmed the project
+// closed, so Keep working, or a refusal, loses nothing on screen.
 async function saveAndClose() {
+    const data = await post('/api/project/quit', {});
+    if (data && data.needs_confirmation) {
+        openSaveCloseConfirm(data.running || []);
+        return;
+    }
+    if (!data || data.error || !data.success) {
+        alert('Save and Close did not finish: ' + ((data && data.error) || 'the server did not answer as expected.'));
+        return;
+    }
+    finishSaveAndClose();
+}
+
+// Re-sends Save and Close with confirm: true, after the operator accepted
+// the confirm dialog's "Stop it and close". A refusal here (review D3: an
+// Annotate Images flush that failed, named in the error) is reported, not
+// silently treated as success.
+async function confirmSaveAndClose() {
+    const data = await post('/api/project/quit', { confirm: true });
+    if (!data || data.error || !data.success) {
+        alert('Save and Close did not finish: ' + ((data && data.error) || 'the server did not answer as expected.'));
+        return;
+    }
+    finishSaveAndClose();
+}
+
+// The part of Save and Close that actually ends the session, reached only
+// once the server has confirmed the project closed: closes any popped-out
+// service window, then returns to the VICARIUS desktop. window.close()
+// succeeds when this was a script-opened window.
+function finishSaveAndClose() {
     try { Object.values(serviceWindows).forEach(w => { try { w.close(); } catch(e){} }); } catch(e){}
     serviceWindows = {};
-    await post('/api/project/quit', {});
     state = null;
     // This window was opened by the VICARIUS UI; close it to return there. If the
     // browser refuses (tab not script-opened), bounce so the user never reaches
     // a local home screen.
     try { window.close(); } catch(e) {}
     bounceToVicarius();
+}
+
+// A natural-language list of names: "A", "A and B", or "A, B and C".
+function joinStepNames(names) {
+    if (names.length <= 1) return names[0] || 'A step';
+    if (names.length === 2) return names[0] + ' and ' + names[1];
+    return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
+// Opens the shared confirm modal naming every step Save and Close is about
+// to stop, so nothing running is ended without the operator seeing it named
+// first. Confirm stops them and closes; Keep working (Cancel, relabelled)
+// leaves the project exactly as it was, nothing touched.
+function openSaveCloseConfirm(running) {
+    const names = running.map(r => r.label);
+    const plural = names.length > 1;
+    const titleEl = document.getElementById('confirm-title');
+    if (titleEl) titleEl.textContent = 'Close this project?';
+    const msgEl = document.getElementById('confirm-msg');
+    if (msgEl) {
+        msgEl.textContent = joinStepNames(names) + (plural
+            ? ' are running. Save and Close stops them now and keeps what each has saved so far.'
+            : ' is running. Save and Close stops it now and keeps what it has saved so far.');
+    }
+    const cancelBtn = document.getElementById('confirm-cancel-btn');
+    if (cancelBtn) cancelBtn.textContent = 'Keep working';
+    const okBtn = document.getElementById('confirm-ok-btn');
+    if (okBtn) {
+        okBtn.textContent = plural ? 'Stop them and close' : 'Stop it and close';
+        okBtn.onclick = () => { closeConfirmModal(); confirmSaveAndClose(); };
+    }
+    const ov = document.getElementById('confirm-overlay');
+    if (ov) ov.classList.add('visible');
 }
 
 // ── Remap browsing (Step 2) ─────────────────────────────────────────────────

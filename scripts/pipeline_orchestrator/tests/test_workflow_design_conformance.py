@@ -131,19 +131,21 @@ def _read(path):
     return _CACHE[path]
 
 
-def _render(project_state):
+def _render(project_state, admin=False):
     """templates/index.html rendered through Jinja with stand-ins for every
     variable app.py's index() passes.
 
     Parameters:
         project_state: the project payload the page branches its copy on; {}
             renders the page as a segmentation project.
+        admin: the admin flag index() reads from ?admin=1 (T20260903-154500);
+            False renders the page as a direct, non-admin visit.
     Returns:
         The rendered HTML as a string.
     Example:
         _render({"training_source": {"task_default": "detect"}})
     """
-    key = ("render", repr(project_state))
+    key = ("render", repr(project_state), admin)
     if key not in _CACHE:
         from jinja2 import Environment, FileSystemLoader
         env = Environment(
@@ -161,6 +163,7 @@ def _render(project_state):
             master_codes_csv="/stub/master_codes.csv",
             project_loaded=False,
             project_state=project_state,
+            admin=admin,
         )
     return _CACHE[key]
 
@@ -653,10 +656,25 @@ def test_no_banned_word_or_character():
 
 def test_the_window_names_its_author():
     """Every VICARIUS window Lauren builds names her in small text at the
-    bottom of the page."""
+    bottom of the page, and the page closes the first screen there instead of
+    hanging the footer one full viewport below it (T20260922-005800):
+    .app-container's min-height must leave room for the footer's own height,
+    named once as a custom property, rather than claiming the whole viewport
+    for itself before the footer, which sits after it in the markup, ever
+    gets a share."""
     for name, html in _both():
         check("Lauren Olinger" in html, f"{name}: the page footer must name its author")
         check('class="page-foot"' in html, f"{name}: the page footer is missing")
+    css = _read(_CSS)
+    body = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    foot_h_decl = re.search(r"--([\w-]*foot[\w-]*)\s*:\s*[\d.]+px", body, re.IGNORECASE)
+    check(foot_h_decl, "style.css names no footer-height custom property for .app-container to subtract")
+    foot_h_var = foot_h_decl.group(1)
+    container = re.search(r"\.app-container\s*\{([^{}]*)\}", body)
+    check(container, "no .app-container block in style.css")
+    check(re.search(r"min-height:\s*calc\([^)]*var\(--" + re.escape(foot_h_var) + r"\)", container.group(1)),
+          f".app-container's min-height must subtract var(--{foot_h_var}) so the footer "
+          f"closes the first screen; found: {container.group(1).strip()!r}")
 
 
 def test_no_paragraph_of_explanation_is_rendered_on_screen():
@@ -731,6 +749,106 @@ def test_every_id_the_scripts_read_still_exists():
     check(not missing, f"ids the scripts read but the page no longer has: {sorted(set(missing))}")
 
 
+# ── ADMIN GATE ──────────────────────────────────────────────────────
+def test_bounding_boxes_tool_is_hidden_outside_admin_mode():
+    """T20260903-154500: Bounding Boxes is not needed day to day, so the
+    Tools cluster link renders only when the desktop's admin mode stamped
+    ?admin=1 on this window, which index() reads back as the admin flag
+    passed here. Routes stay reachable by URL regardless (not a security
+    gate, a navigation one); only the link in this cluster is at stake."""
+    for admin, html in (("segmentation, no admin", _render({}, admin=False)),
+                        ("detection, no admin", _render({"training_source": {"task_default": "detect"}}, admin=False))):
+        check('href="/boxes"' not in html, f"{admin}: no Bounding Boxes link without admin")
+    for admin, html in (("segmentation, admin", _render({}, admin=True)),
+                        ("detection, admin", _render({"training_source": {"task_default": "detect"}}, admin=True))):
+        check('href="/boxes"' in html, f"{admin}: Bounding Boxes link present in admin mode")
+
+
+def test_other_tools_cluster_links_reach_the_same_pages_with_or_without_admin():
+    """The admin gate (whether the tile is shown at all) wraps only the
+    Bounding Boxes entry; Coverage Matrix, Label Manager and Annotate Images
+    are reachable either way. Round 2 (review D1): their own href now also
+    carries admin=1 while this page is admin, tested separately below, so
+    this check matches the href's own page, not the full string."""
+    off = _render({}, admin=False)
+    on = _render({}, admin=True)
+    for name, path in (("Coverage Matrix", "/matrix"), ("Label Manager", "/labels"), ("Annotate Images", "/annotate")):
+        check(f'href="{path}"' in off, f"{name} ({path}) is present without admin")
+        check(f'href="{path}?admin=1"' in on, f"{name} ({path}) carries admin=1 onward while this page is admin")
+
+
+def test_tools_cluster_links_carry_admin_onward_so_the_tour_is_not_stranded():
+    """T20261103-195450 round 2 (review D1): an admin who follows a Tools
+    link away from the pipeline window must stay admin on the far side, or
+    the 12 tour steps living on the Coverage Matrix, the Label Manager and
+    the annotator (per vega_tour_content.js's own surface field) are
+    unreachable to the one person who is supposed to be able to verify the
+    tour. Without admin=1, the link must read exactly as it did before this
+    fix: no stray query string on an ordinary visit."""
+    on = _render({}, admin=True)
+    off = _render({}, admin=False)
+    for path in ("/matrix", "/labels", "/annotate"):
+        check(f'href="{path}?admin=1" target="_blank"' in on,
+              f"{path} carries admin=1 onward in admin mode: {path}")
+        check(f'href="{path}" target="_blank"' in off,
+              f"{path} carries no admin parameter outside admin mode: {path}")
+        check(f'href="{path}?admin=1&amp;' not in on and f'href="{path}&amp;admin=1"' not in on,
+              f"{path} is not double-escaped or malformed by the admin substitution")
+
+
+def test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag():
+    """T20261103-195450: the unverified guided tour mounts only in admin
+    mode. window.VEGA_TOUR_ADMIN, read by static/vega_tour.js at mount, must
+    carry the exact same admin value index() computed from ?admin=1, fail
+    closed (an unrecognised value is not admin, exercised by every other
+    admin-gate test in this section already rendering admin=False as the
+    "off" case)."""
+    off = _render({}, admin=False)
+    on = _render({}, admin=True)
+    check("window.VEGA_TOUR_ADMIN = false;" in off, "admin=False renders the flag as false")
+    check("window.VEGA_TOUR_ADMIN = true;" in on, "admin=True renders the flag as true")
+    flag_at = on.index("window.VEGA_TOUR_ADMIN")
+    engine_at = on.index("vega_tour.js")
+    check(flag_at < engine_at, "the flag is written before the tour engine script tag reads it")
+
+
+def test_the_wordy_disclosure_summaries_were_trimmed():
+    """T20261103-195450: a menu, rail, step title or button label reads
+    about five words or fewer; the words it dropped still live in the
+    control's own tooltip, never silently lost."""
+    tpl = _read(_TPL)
+    check("Make points from scratch (run occasionally)" not in tpl,
+          "the from-scratch summary dropped its parenthetical")
+    check(">Make points from scratch</summary>" in tpl, "and reads short on its own")
+    check("occasional" in tpl, "the cadence moved into the tooltip instead of vanishing")
+    check("Why a label sometimes does not reach its target" not in tpl,
+          "the Step 3 disclosure summary was trimmed")
+    check(">Why a label misses its target</summary>" in tpl, "to its short form")
+    check("Advanced hyperparameters (augmentation, LR, loss weights)" not in tpl,
+          "the Step 6 advanced disclosure dropped its parenthetical")
+    check(re.search(r'<summary[^>]*>\s*Advanced hyperparameters\s*</summary>', tpl) is not None,
+          "the Step 6 advanced disclosure reads \"Advanced hyperparameters\" alone")
+
+
+def test_step3_target_tooltip_matches_what_the_selector_counts():
+    """T20261103-195358 round 2 (review D2): the selector counts a label
+    once per image (scripts/TCRMPcvr_chooseImages/src/select_images.py
+    builds a 0/1 image-by-label presence matrix, select_images.py:1274,
+    before adding to each label's count per chosen image, :838-839), so
+    the Step 3 target counts images showing a label, not raw instances; a
+    round 1 tooltip said the opposite ("one image can hold more than one
+    instance... does not mean 1000 images"), which is true of masks drawn
+    later but false of this selector's own count."""
+    tpl = _read(_TPL)
+    check("Set how many images showing each selected label" in tpl,
+          "the tooltip opens by naming what the selector counts: images, not instances")
+    check("An image counts once toward every selected label it shows" in tpl,
+          "the tooltip states the selector's actual per-image, per-label rule")
+    check("one image can hold more than one instance of a label, so this does not mean 1000 images" not in tpl,
+          "the round 1 wording, which claimed the opposite of what the selector does, is gone")
+    check("id=\"s3-target\"" in tpl, "the field itself is still present")
+
+
 # ── RELICS ──────────────────────────────────────────────────────────
 def test_the_expert_review_surface_left_nothing_behind():
     """The Expert Review I/O tile was permanently inert while its panel, its
@@ -803,6 +921,14 @@ if __name__ == "__main__":
     run(test_no_hardcoded_off_token_colour_in_the_template)
     print("ID CONTRACT:")
     run(test_every_id_the_scripts_read_still_exists)
+    print("ADMIN GATE:")
+    run(test_bounding_boxes_tool_is_hidden_outside_admin_mode)
+    run(test_other_tools_cluster_links_reach_the_same_pages_with_or_without_admin)
+    run(test_tools_cluster_links_carry_admin_onward_so_the_tour_is_not_stranded)
+    run(test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag)
+    print("LABEL LENGTH AND COUNT WORDING (T20261103-195450, T20261103-195358):")
+    run(test_the_wordy_disclosure_summaries_were_trimmed)
+    run(test_step3_target_tooltip_matches_what_the_selector_counts)
     print("RELICS:")
     run(test_the_expert_review_surface_left_nothing_behind)
     run(test_dead_page_css_is_gone)

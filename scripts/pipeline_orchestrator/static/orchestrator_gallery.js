@@ -2,11 +2,13 @@
  *
  * Reads GET /api/step/8/runs and GET /api/step/8/manifest?out_dir=<abs> and
  * renders a run picker, a header of counts and thresholds, and one tile per
- * image with the overlay, the filename, one chip per detection (full species
- * name, code beside it, confidence to two decimals) and the yes/no/skip
- * verdict buttons. A verdict press dispatches a bubbling CustomEvent named
- * "vega:verdict" with detail {out_dir, filename, verdict} on the card root;
- * the host page posts it.
+ * image with the overlay, the filename, one chip per detection (the full
+ * species name split into an italic binomial and upright qualifiers the way
+ * orchestrator_report.js's speciesNameHtml renders it, its class token beside
+ * it as a code chip whenever a full name was resolved for it, confidence to
+ * two decimals) and the yes/no/skip verdict buttons. A verdict press
+ * dispatches a bubbling CustomEvent named "vega:verdict" with detail
+ * {out_dir, filename, verdict} on the card root; the host page posts it.
  *
  * Pure render functions (data in, HTML string out) are kept apart from the
  * DOM glue so Node 18 can test them. Every string that comes from a manifest
@@ -17,6 +19,16 @@
  */
 (function (globalScope) {
   'use strict';
+
+  /** The Step 6 report card's module, which renderChip reuses for
+   *  speciesNameHtml so the gallery chip and the report table split a staged
+   *  name's binomial prefix from its qualifiers the same way: read off
+   *  window.VegaReport in the browser (index.html loads orchestrator_report.js
+   *  first), required directly in Node, where each script's own globalScope
+   *  check leaves window unset. */
+  const VegaReport = (typeof module !== 'undefined' && module.exports)
+    ? require('./orchestrator_report.js')
+    : (globalScope && globalScope.VegaReport) || null;
 
   // ---------------------------------------------------------------- constants
 
@@ -39,13 +51,14 @@
    *  appears; the same constant as BLIND_SPOT_NO_DETECTION_FRACTION in
    *  scripts/TCRMPtrain_oceankindCV/src/run_inference.py, strict greater-than. */
   const BLIND_SPOT_NO_DETECTION_FRACTION = 0.2;
+  /** Average confidence below which a class reads as a blind spot; the same
+   *  constant as BLIND_SPOT_AVG_CONF in run_inference.py, strict less-than. */
+  const BLIND_SPOT_AVG_CONF = 0.4;
   const CONFIDENCE_DECIMALS = 2;
   const THRESHOLD_DECIMALS = 2;
   const PERCENT = 100;
   /** A class name that is a bare species code: capitals and digits, short. */
   const BARE_CODE_PATTERN = /^[A-Z0-9]{1,8}$/;
-  /** A full name that reads as a species binomial: Genus species, with up to one more epithet. */
-  const BINOMIAL_PATTERN = /^[A-Z][a-z]+(?: [a-z-]+){1,2}$/;
   /** A class name written as a binomial with separators (Acropora-cervicornis, Porites_astreoides):
    *  the rule run_inference.py applies to the overlays (BINOMIAL_TOKEN_RE and BINOMIAL_SEPARATOR_RE). */
   const BINOMIAL_TOKEN_PATTERN = /^[A-Z][a-z]+(?:[ _-][a-z]+){1,2}$/;
@@ -229,11 +242,15 @@
   }
 
   /**
-   * Render one detection chip: the species in full with its code beside it and
-   * the confidence to two decimals. A bare code with no full name on file is
-   * shown as the code with a tooltip saying so; a class name written as a
-   * binomial with separators reads with spaces, in italics, with the raw class
-   * name in the chip's title; anything else is shown as written.
+   * Render one detection chip: the species in full, with its class token
+   * beside it as a code chip whenever a full name was resolved for it (looked
+   * up or supplied on the detection, never when the name was merely derived
+   * from the token's own hyphens), and the confidence to two decimals. The
+   * full name itself runs through orchestrator_report.js's speciesNameHtml,
+   * the Step 6 report card's own helper, so a binomial prefix is italic and
+   * any qualifiers after a comma stay upright on both surfaces. A bare code
+   * with no full name on file is shown as the code with a tooltip saying so;
+   * anything else is shown as written.
    * @param {Object} det one manifest detection
    * @param {Object} manifest the manifest
    * @returns {string} HTML
@@ -246,10 +263,12 @@
     let name;
     let plainName;
     if (info.fullName) {
-      const nameTag = BINOMIAL_PATTERN.test(info.fullName) ? 'i' : 'span';
-      name = '<' + nameTag + ' class="vg-species">' + escapeHtml(info.fullName) + '</' + nameTag + '>';
+      const nameHtml = VegaReport && typeof VegaReport.speciesNameHtml === 'function'
+        ? VegaReport.speciesNameHtml(info.fullName)
+        : escapeHtml(info.fullName);
+      name = '<span class="vg-species">' + nameHtml + '</span>';
       plainName = info.derived ? info.className : info.fullName;
-      if (info.isCode) {
+      if (!info.derived) {
         name += ' <span class="vg-code">' + escapeHtml(info.className) + '</span>';
         plainName += ' ' + info.className;
       }
@@ -458,6 +477,36 @@
   }
 
   /**
+   * One sentence per class whose average confidence reads as a blind spot,
+   * from the manifest's own aggregated confidences_by_class ({count, avg,
+   * min, max} per class token). Mirrors run_inference.py's
+   * blind_spot_summary low-average branch; that function's other branch
+   * (a high share of low-confidence individual predictions) needs the raw
+   * per-prediction list, which the manifest does not carry, so it has no
+   * front-end equivalent here.
+   * @param {Object} manifest
+   * @returns {string} '' when no class reads as a blind spot
+   */
+  function perClassBlindSpotLine(manifest) {
+    const m = manifest && typeof manifest === 'object' ? manifest : {};
+    const byClass = m.confidences_by_class && typeof m.confidences_by_class === 'object' ? m.confidences_by_class : {};
+    const bits = Object.keys(byClass).map((label) => {
+      const stats = byClass[label];
+      const avg = stats && typeof stats === 'object' ? finiteOrNull(stats.avg) : null;
+      if (avg === null || avg >= BLIND_SPOT_AVG_CONF) return '';
+      const info = describeDetection({ class: label }, m);
+      // Same convention as renderChip: a looked-up or supplied full name
+      // carries its code in parentheses; a name merely derived from the
+      // token's own hyphens, or no full name at all, stands alone.
+      const shown = info.fullName && !info.derived ? info.fullName + ' (' + label + ')'
+        : (info.fullName || label);
+      return '<code>' + escapeHtml(shown) + '</code>: average confidence ' + avg.toFixed(CONFIDENCE_DECIMALS)
+        + ', low; the model is unsure.';
+    }).filter(Boolean);
+    return bits.join(' ');
+  }
+
+  /**
    * Render the header block: counts, blind spot, thresholds, skipped, errors.
    * @param {Object} manifest
    * @returns {string} HTML, one <p> per line
@@ -474,6 +523,8 @@
     lines.push('<p class="vg-counts">' + plural(nImages, 'image') + ', ' + plural(total, 'detection') + ', ' + (nImages - withAny) + ' with none.</p>');
     const blind = blindSpotLine(nImages, withAny);
     if (blind) lines.push('<p class="vg-blind">' + blind + '</p>');
+    const classBlind = perClassBlindSpotLine(m);
+    if (classBlind) lines.push('<p class="vg-blind">' + classBlind + '</p>');
     lines.push('<p>' + thresholdLine(m) + '</p>');
     const skipped = skippedLine(m);
     if (skipped) lines.push('<p>' + skipped + '</p>');
@@ -849,6 +900,7 @@
     VERDICT_EVENT: VERDICT_EVENT,
     VERDICTS: VERDICTS,
     BLIND_SPOT_NO_DETECTION_FRACTION: BLIND_SPOT_NO_DETECTION_FRACTION,
+    BLIND_SPOT_AVG_CONF: BLIND_SPOT_AVG_CONF,
   });
 
   if (typeof module !== 'undefined' && module.exports) {

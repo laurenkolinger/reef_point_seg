@@ -1,0 +1,33 @@
+{
+  "preset": {
+    "happy": {
+      "description": "A tiny preset the black-box kit reads; not used for a real run.",
+      "id": "__bb_happy.yaml",
+      "name": "Black-box smoke preset",
+      "params": {
+        "epochs": 5,
+        "imgsz": 320,
+        "model": "yolo11n-seg.pt"
+      }
+    },
+    "malformed_id": "__bb_malformed.yaml"
+  },
+  "source_summary": {
+    "kind": "standalone",
+    "label_noun": "outlines",
+    "n_background": 0,
+    "n_classes": 1,
+    "n_images": 10,
+    "n_labels": 10,
+    "ok": true,
+    "pictures_sentence": "10 images, 10 outlines, 1 class",
+    "split": {
+      "approximate": true,
+      "n_test": 1,
+      "n_train": 7,
+      "n_valid": 2,
+      "rule": "random",
+      "sentence": "Random split: 70% train, 20% validation, 10% test, about 7 / 2 / 1 images."
+    }
+  }
+}

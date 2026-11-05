@@ -1,9 +1,12 @@
-# VICARIUS Integration Notes
+# VEGA (`reef_point_seg`): VICARIUS integration notes
 
-This document captures how the coral-segmentation pipeline plugs into the
-VICARIUS platform (`/mnt/rip/vicarius_drive/vicarius`). It covers the event
-stream, the UI aesthetic, and the module contract. The module is already
-migrated and lives at `vicarius/modules/reef_point_seg/`.
+Last updated: 2026-10-29 (LO)
+
+This document captures how VEGA (module `reef_point_seg`, the coral-segmentation
+and detection pipeline) plugs into the VICARIUS platform
+(`/mnt/rip/vicarius_drive/vicarius`). It covers the event stream, the page design,
+and the module contract. The module lives at `vicarius/modules/reef_point_seg/`;
+the full contract is `README.md` at the repo root.
 
 Read `/mnt/rip/vicarius_drive/vicarius/_DOCS/reference/TEN_COMMANDMENTS.md` alongside
 this document, the commandments are the governing discipline.
@@ -36,19 +39,22 @@ absent (useful for collaborators without the platform installed).
 
 | Orchestrator action | VICARIUS event | Module tag | Notes |
 |--|--|--|--|
-| `POST /api/project/create` | `user_note` | `reef_point_seg` | `"[orch] project <name> created at <dir>"` |
-| `POST /api/project/open` | `user_note` | `reef_point_seg` | `"[orch] project <name> reopened"` |
+| `POST /api/project/open` | `user_note` | `reef_point_seg` | `"[orch] project '<name>' reopened"` |
 | `POST /api/step/<n>/run` | `process_start` | `reef_point_seg.step<n>_<name>` | `purpose` drawn from step config + project purpose; returns `event_id` for later linkage |
 | step completion | `process_end` (status=success) | same | `duration_sec` + `outputs=[step_dir]`; `parent_event_id` links to the `process_start` |
-| step error | `process_end` (status=failed) | same | `notes` contains the last ~20 log lines |
-| `POST /api/project/quit` | `user_note` | `reef_point_seg` | `"[orch] project closed"` |
-| SAM3 driver kick | `user_note` | `reef_point_seg.step5_segmentImages` | `"[orch] SAM3 driver kicked for batch <n>"` |
+| step error | `process_end` (status=failed) | same | `notes` names the exit code or the error |
+| annotator saves, flushes and housekeeping | `user_note` | `reef_point_seg` | `"[orch] ..."` lines, for example a flush that merged or wrote a conflict file, or routed images moved to `_superseded/` |
+
+The desktop's launcher on port 5090 creates a project (it mints the `run_*`
+folder), so the orchestrator writes no event of its own for a new project.
 
 The expert-review round-trip writes outside the event stream: REVIEW-flagged
 masks go to the GitHub-Pages review repo (`/mnt/tear/REVIEW_reefpointseg`) and
 the cross-project `inprocess/_expert_id_library/` via `scripts/_reefreview/`.
-The re-runnable Add Expert IDs tile (`TCRMPclip_addExpertIDs`, port 5075) folds
-returned expert CSVs back in.
+The Add Expert IDs tool (`scripts/TCRMPclip_addExpertIDs/`, port 5075, run by
+hand since its tile left the rail) folds returned expert CSVs back in. Every
+annotator has refused new expert-review flags since 2026-09-06, and publishing
+to the review repo is suspended with them.
 
 ### 1.3 Query recipes
 
@@ -79,46 +85,25 @@ sqlite3 ... \
 
 ---
 
-## 2. UI aesthetic, mapping to VICARIUS style
+## 2. Page design
 
-The orchestrator UI was re-themed to match
-`/mnt/rip/vicarius_drive/vicarius_ui_os/static/theme.css`. The contract:
+The VEGA main window and the Coverage Matrix follow the VICARIUS workflow page design,
+`/mnt/rip/vicarius_drive/docs/superpowers/specs/2026-09-02-workflow-page-design.md`
+(tokens, chrome, copy rules, tooltips). The palette, the shape tokens, the
+tooltip glyph and bubble, the focus ring and the button geometry come from the
+shared block `scripts/pipeline_orchestrator/static/vicarius_workflow.css`, which
+`templates/index.html` links first. `static/style.css` adds only what the
+orchestrator page needs on top: the sidebar rail, the step cards, the form
+primitives, a faint 20 px pixel grid and a scanline overlay (`body::before` and
+`body::after`), a crosshair cursor, and the modals.
 
-### 2.1 Colors
+- **Fonts.** Three roles: Inter for prose and labels, Syne for page titles and
+  section heads, Space Mono for buttons, inputs, ids and counts.
+- **Copy.** Every field carries a `?` glyph and every section heading an `i`
+  glyph with a one- or two-sentence tooltip; no emoji anywhere.
 
-| Role | Value |
-|------|-------|
-| Background | `#0a0a0f` / `#050508` (near-black layers) |
-| Body text | `#F5EDF0` (soft off-white) |
-| Primary accent | `#FFB3D9` (bubblegum pink) |
-| Strong accent | `#E20074` (T-Mobile magenta) |
-| Success | `#00FFB3` |
-| Warning | `#FFB800` |
-| Error | `#FF4D6D` |
-
-### 2.2 Typography
-
-- **Body**: Inter 15px, line-height 1.6, letter-spacing 0.01em, never fall below 14px.
-- **Code / logs**: Space Mono, same size as body.
-- **Headings**: Syne / Space Grotesk, 600-700 weight, no tracking games.
-- **Wordmark accent only**: Silkscreen (the pixel font) for decorative "VICARIUS"-style stamps. Never use it for content.
-
-### 2.3 Chrome
-
-- Border-radius 2px everywhere (square-ish).
-- `cursor: crosshair` on the body.
-- 20px pixel grid overlay, opacity 0.04.
-- Horizontal scanline overlay, opacity 0.22.
-- No emoji, replace with plain text (`[done]`, `[running]`, `[ERR]`).
-
-### 2.4 File-level changes (relative to upstream orchestrator)
-
-- `scripts/pipeline_orchestrator/static/style.css`, full palette + type rewrite.
-- `scripts/pipeline_orchestrator/static/orchestrator.js`, any emoji literals replaced with plain text.
-- `scripts/pipeline_orchestrator/templates/index.html`, Google Fonts imports + `.grid-overlay` + `.scanlines` divs.
-
-CSS class names and HTML structure are identical to upstream so no
-JavaScript logic changes.
+Class names and HTML structure are kept stable so `static/orchestrator.js`
+keeps working unchanged.
 
 ---
 
@@ -127,14 +112,21 @@ JavaScript logic changes.
 See `module.yaml` at this repo's root for the full spec. Highlights:
 
 - `type: pipeline`, multi-step; launches its own orchestrator UI.
-- `ui.style: launcher`, the VICARIUS UI renders a Launch button plus a list
-  of in-process runs (`inprocess/run_*`), not the generic input/output form.
+- `ui.style: launcher`, the VICARIUS UI renders the launcher view (a label
+  coverage strip, the four dashboards, and the projects under
+  `inprocess/run_*` with create and open), not the generic input/output form.
+  There is no Launch button: creating or opening a project boots the
+  orchestrator.
 - Three external inputs declared: `tcrmp_cvr`, `tcrmp_clip`, `cpc_all`.
-- Thirteen outputs declared, each bound to a data-dictionary descriptor under
-  `_METADATA/dictionary/datasets/`: the step outputs (all_points, master
-  codes, recoded points, selected frames, click prompts, YOLO bundle, trained
-  model, eval report, eval metrics, inference manifest) plus the
-  expert-review bundle and expert-ID library. `all_points` emits EML.
+- 29 `outputs` entries, each bound to one of 27 data-dictionary descriptors
+  under `_METADATA/dictionary/datasets/` (the evaluation report and metrics
+  are each bound twice, in a project and in `_models/_eval/`). Most carry
+  `eml: true`; the README's Outputs section lists every entry and says where
+  the EML comes from.
+- `gpu.stages` names the GPU right-of-way tier of every stage that takes a
+  card (human for the routing pass and the annotators, vega for Train,
+  Evaluate and Infer); the README's troubleshooting section says how VICARIUS
+  grants cards per stage.
 - Five user-facing parameters (target species, target instances, epochs,
   imgsz, base model), the full hyperparameter surface still exists behind
   the UI but these five are the common customization points.
@@ -146,9 +138,11 @@ See `module.yaml` at this repo's root for the full spec. Highlights:
 The module is migrated. Its layout:
 
 - `github_repo/`, the code, config, and docs (git-tracked).
-- `inprocess/`, live runs (`run_*`) plus the cross-project
-  `_expert_id_library/`. This is where projects live; it is the
+- `inprocess/`, live runs (`run_*`) plus the cross-project stores
+  `_expert_id_library/`, `_mask_registry/`, `_composite/`, `_models/`,
+  `_bbox/` and `_standalone/`. This is where projects live; it is the
   `projects_dir` in `config/pipeline.yaml`.
+- `archive/`, archived `run_*` projects.
 - `misc/`, module-root scratch per platform convention.
 
 `config/pipeline.yaml` points `projects_dir` at
@@ -171,13 +165,15 @@ products:
 
 - Step 4 raw-image copies: keep source basename (`TCRMP20180502_clip_BIX_T103.jpeg`).
 - Step 5 YOLO labels: `{source_id}.txt` sharing the source basename.
-- Step 6 runs: `{project_id}_{YYYYMMDD_HHMMSS}` if user leaves `run_name` blank.
+- Step 6 runs: `{project name}_{YYYYMMDD_HHMMSS}` when the Run name field is left blank.
 - Step 8 inference outputs: `overlays/{source_id}.jpg`. No crops are written:
   `--save_crops` is accepted for compatibility and recorded under
   `ignored_flags` in `manifest.json`.
 
-When the model is promoted to VICARIUS `/models/`, use semantic versioning
-per the naming convention:
+Promote (on the Evaluate panel) names the module's champion in
+`inprocess/_models/champion.json`; VICARIUS has no platform-wide model folder.
+A model copied out of VEGA for publication takes a semantic version per the
+naming convention:
 
 ```
 coral_seg_v1.0.0_20260421.pt      # initial release
@@ -185,7 +181,10 @@ coral_seg_v1.1.0_20260505.pt      # minor update (more training data)
 coral_seg_v2.0.0_20261001.pt      # major update (class set changed)
 ```
 
-Model cards go alongside with the same basename + `.md`.
+Each trained model's card is the file named for its weights, `best.pt.card.md`
+beside `best.pt`, written by the Train step and refreshed by Evaluate
+(platform decision record
+`/mnt/rip/vicarius_drive/docs/adr/0011-every-trained-model-carries-a-card-beside-its-weights.md`).
 
 ---
 
@@ -195,20 +194,25 @@ Model cards go alongside with the same basename + `.md`.
       Dropbox clip dir are read-only. No step writes into them.
 - [x] **II. Naming conventions**, TCRMP pattern honored through every
       stage; all intermediate outputs derive from source basenames.
-- [x] **III. Every file has metadata**, each step writes a
-      `config_log.json`; `project.json` captures the full run state.
+- [x] **III. Every file has metadata**, the annotator sub-apps write a
+      `config_log.json`, every YOLO export writes its own `eml.xml`, every
+      trained model carries its card, and `project.json` captures the full
+      run state.
 - [x] **IV. Modules atomic**, each sub-tool does one thing and has a
       standalone `run.sh` / `setup_env.sh`.
-- [x] **V. Document as you build**, `docs/NOTES_pipeline_improvements.md`
-      is the rolling changelog; this file updates alongside code changes.
-- [x] **VI. Prompt for purpose**, project creation UI asks for name +
-      purpose; `process_start` events carry that purpose string.
-- [x] **VII. Test before production**, `inprocess/run_demo_*` and
-      `inprocess/run_test_*` are retained for smoke tests.
+- [x] **V. Document as you build**, `changelog.md` records every batch,
+      newest first; this file updates alongside code changes.
+- [x] **VI. Prompt for purpose**, project creation asks for initials and a
+      purpose (the project name fills itself in); `process_start` events
+      carry the purpose string.
+- [x] **VII. Test before production**, `scripts/run_all_tests.sh` runs
+      every suite against throwaway copies of the shared stores, so no test
+      writes live data.
 - [x] **VIII. Log everything**, VICARIUS event stream captures start,
       end, user notes; each step also writes a per-step log file.
 - [x] **IX. Version code, track data**, `.gitignore` excludes
       `supporting_data/` + `env/`; live runs live outside `github_repo/`
-      under `inprocess/`; NAS handles data backup.
+      under `inprocess/`; `scripts/snapshot_runs.py` copies `inprocess/`
+      nightly to `/mnt/tear/vega_run_snapshots/daily/`.
 - [x] **X. Keep it simple, then grow**, plain Flask, plain JS, single
       YAML config, one env. No React, no build step, no SPA framework.

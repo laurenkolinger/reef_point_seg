@@ -1155,6 +1155,7 @@
     reportUrl: reportUrl,
     previewImageUrl: previewImageUrl,
     speciesFromClassName: speciesFromClassName,
+    speciesNameHtml: speciesNameHtml,
     metricFamily: metricFamily,
     buildRows: buildRows,
     sortRows: sortRows,

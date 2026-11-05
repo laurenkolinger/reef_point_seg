@@ -55,6 +55,14 @@
 {%- macro sec(text, about) -%}
 <button type="button" class="tip" aria-label="About {{ about }}" title="{{ text }}"><span aria-hidden="true">i</span></button>
 {%- endmacro -%}
+{#- T20261103-195450 round 2 (review D1): a Tools link must carry admin=1
+    onward when this page is itself in admin mode, the same way the desktop
+    launcher stamps it on the window.open URL that opens this page, or an
+    admin who follows a Tools link away from the pipeline window loses the
+    guided tour on the far side even though they never left admin mode. -#}
+{%- macro tool_href(path) -%}
+{{ path }}{{ '?admin=1' if admin|default(false) else '' }}
+{%- endmacro -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -451,26 +459,27 @@
             <!-- Tools: full pages that live beside the pipeline rather than in
                  it. Each opens in its own tab so the step you were on stays put. -->
             <li class="nav-tool">
-                <a href="/matrix" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/matrix') }}" target="_blank" rel="noopener"
                     title="Cross-project grid of every image against every label, with the training-set builder. Opens in a new tab.">
                     <div class="step-circle">&#9638;</div>
                     <div class="step-info"><div class="step-title">Coverage Matrix</div></div>
                 </a>
             </li>
             <li class="nav-tool">
-                <a href="/labels" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/labels') }}" target="_blank" rel="noopener"
                     title="Edit the canonical label vocabulary, compose a remap, or recode by hand. Opens in a new tab.">
                     <div class="step-circle">&#9782;</div>
                     <div class="step-info"><div class="step-title">Label Manager</div></div>
                 </a>
             </li>
             <li class="nav-tool">
-                <a href="/annotate" target="_blank" rel="noopener"
+                <a href="{{ tool_href('/annotate') }}" target="_blank" rel="noopener"
                     title="Annotate any folder of images outside a pipeline project. Opens in a new tab.">
                     <div class="step-circle">&#9998;</div>
                     <div class="step-info"><div class="step-title">Annotate Images</div></div>
                 </a>
             </li>
+            {% if admin|default(false) %}
             <li class="nav-tool">
                 <a href="/boxes" target="_blank" rel="noopener"
                     title="External bounding-box datasets: ingest them, convert boxes to outlines with SAM3, and stage them as a training source the Train Model step trains from. Never enters the coverage matrix.">
@@ -478,6 +487,7 @@
                     <div class="step-info"><div class="step-title">Bounding Boxes</div></div>
                 </a>
             </li>
+            {% endif %}
         </ul>
     </div>
 
@@ -518,7 +528,7 @@
                 </div>
 
                 <details class="advanced">
-                    <summary title="Open the from-scratch path, which parses about 839 raw survey workbooks spanning 2001 to 2025 instead of reusing a point table. VEGA takes 2 to 5 minutes over them and writes about 2.3 million point rows and about 130 label codes.">Make points from scratch (run occasionally)</summary>
+                    <summary title="Open the occasional full-rebuild path, which parses about 839 raw survey workbooks spanning 2001 to 2025 instead of reusing a point table. VEGA takes 2 to 5 minutes over them and writes about 2.3 million point rows and about 130 label codes.">Make points from scratch</summary>
                     <div class="form-group">
                         {%- set t = "Type the folder holding the raw survey workbooks. VEGA reads every .xlsx below it, across all three historical layouts, into one point table and one label-code table." -%}
                         <div class="field-head">
@@ -640,7 +650,7 @@
 
                 <div class="form-row">
                     <div class="form-group">
-                        {%- set t = "Set how many frame-instances of each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target. A larger target builds a bigger training set and makes every later step slower." -%}
+                        {%- set t = "Set how many images showing each selected label VEGA aims to gather, 1000 by default and passed to the selector as --target. An image counts once toward every selected label it shows, so a project with several labels holds fewer images than the labels times this number, and the masks drawn on them later can outnumber the images. A larger target builds a bigger training set and makes every later step slower." -%}
                         <div class="field-head">
                             <label for="s3-target">Instances per label</label>
                             {{ q(t, "the per-label target") }}
@@ -688,7 +698,7 @@
                 </div>
 
                 <details class="advanced">
-                    <summary title="Open the three data reasons a label can finish under its instance target, and what the selection log says when one does.">Why a label sometimes does not reach its target</summary>
+                    <summary title="Open the three data reasons a label can finish under its instance target, and what the selection log says when one does.">Why a label misses its target</summary>
                     <ul>
                         <li><strong>Not enough frames exist.</strong> A rare label may appear in fewer frames than the target, so every available frame is taken and the count still falls short.</li>
                         <li><strong>Year range.</strong> Earliest year and Latest year shrink the pool. A label common only outside that window will be scarce inside it.</li>
@@ -1462,7 +1472,7 @@
                 <details style="margin-top:8px">
                     <summary style="cursor:pointer;color:var(--pink);font-weight:600;padding:6px 0"
                         title="Open the training task and subject, the augmentation, the learning-rate and the loss-weight settings. The defaults suit most runs.">
-                        Advanced hyperparameters (augmentation, LR, loss weights)
+                        Advanced hyperparameters
                     </summary>
 
                     <!-- Training task and subject. The two together are what choose a
@@ -2259,17 +2269,20 @@
 </div>
 
 <!-- Generic confirm modal (styled replacement for the browser confirm()).
-     Reused by Reset Step and by the Step 7 Rounds table's Promote action;
-     both set #confirm-title/#confirm-msg/#confirm-ok-btn text before opening. -->
+     Reused by Reset Step, the Step 7 Rounds table's Promote action, and
+     Save and Close (T20261103-224609); each sets #confirm-title/#confirm-msg/
+     #confirm-ok-btn text before opening, and Save and Close also relabels
+     #confirm-cancel-btn to "Keep working"; closeConfirmModal() always resets
+     it back to "Cancel" so the next caller sees the shared default. -->
 <div class="confirm-overlay" id="confirm-overlay" aria-hidden="true">
     <div class="confirm-modal">
         <div class="confirm-title" id="confirm-title">Reset this step?</div>
         <div class="confirm-msg" id="confirm-msg"></div>
         <div class="confirm-actions">
-            <button class="btn btn-outline btn-sm" onclick="closeConfirmModal()"
+            <button class="btn btn-outline btn-sm" id="confirm-cancel-btn" onclick="closeConfirmModal()"
                 title="Close this dialog and change nothing. The Escape key does the same.">Cancel</button>
             <button class="btn btn-danger btn-sm" id="confirm-ok-btn"
-                title="Carry out the action described above. The Enter key does the same while this dialog is open.">Confirm Reset</button>
+                title="Carry out this button's own named action. The Enter key does the same while this dialog is open.">Confirm Reset</button>
         </div>
     </div>
 </div>
@@ -2279,6 +2292,8 @@
 <script src="/static/orchestrator_runs.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_report.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_gallery.js?v={{ asset_version }}"></script>
+    <!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
+    <script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
     <script src="/static/vega_tour_content.js?v={{ asset_version }}"></script>
     <script src="/static/vega_tour.js?v={{ asset_version }}"></script>
 </body>

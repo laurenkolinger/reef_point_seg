@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "updated": "2026-10-30 00:00 AST",
+  "locks": {
+    "reef_point_seg": {
+      "locked": false,
+      "by": "LO",
+      "ts": "2026-10-30 00:00 AST"
+    }
+  }
+}

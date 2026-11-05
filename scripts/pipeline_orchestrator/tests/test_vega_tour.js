@@ -294,6 +294,11 @@ function fakeWindow(opts) {
     innerWidth: 1280, innerHeight: 900, scrollX: 0, scrollY: 0,
     addEventListener() {}, removeEventListener() {},
     opened: [], replaced: [],
+    // T20261103-195450: the tour mounts only in admin mode. Every test in
+    // this file below the ADMIN GATE section exercises the engine once
+    // mounted, which is squarely an admin-mode scenario, so admin defaults
+    // on here; the gate's own tests pass {admin: false} to turn it off.
+    VEGA_TOUR_ADMIN: opts.admin !== false,
   };
   const href = opts.href || "http://127.0.0.1:5050/";
   w.location = { href: href, search: searchOf(href), pathname: opts.pathname || "/", origin: (String(href).match(/^[a-z]+:\/\/[^/?#]*/i) || [""])[0] };
@@ -1049,6 +1054,94 @@ test("test_a_store_that_throws_never_breaks_the_tour", () => {
   const s = T.readState(throwingStorage());
   eq(s.track, null, "readState answers empty state");
   ok(T.writeState(throwingStorage(), { track: "boxes" }) === false, "writeState reports the failure and does not throw");
+});
+
+// ── admin gate ───────────────────────────────────────────────────────
+// T20261103-195450 (LO): the tour is unverified, so it mounts only when the
+// page was opened in admin mode. window.VEGA_TOUR_ADMIN carries that flag;
+// a page that never sets it, or sets anything other than true, gets no
+// chip, no resume offer and no handoff pickup. tour=1 opens the tour on
+// load, admin permitting.
+section("ADMIN GATE:");
+test("test_nothing_mounts_without_the_admin_flag", () => {
+  const doc = orchestratorDoc();
+  const { tour } = make(doc, { admin: false });
+  tour.mount();
+  ok(!$(doc, ".vega-tour-chip"), "no Tutorial chip without admin");
+  ok(!tour.isOpen(), "and nothing opens");
+});
+
+test("test_a_missing_admin_flag_is_treated_as_false", () => {
+  const doc = orchestratorDoc();
+  const { tour, env } = make(doc, { admin: false });
+  delete env.window.VEGA_TOUR_ADMIN;
+  tour.mount();
+  ok(!$(doc, ".vega-tour-chip"), "an unset flag fails closed, same as admin=false");
+});
+
+test("test_a_saved_place_still_offers_nothing_outside_admin_mode", () => {
+  const storage = memStorage({ "vega.tour.track": "boxes", "vega.tour.at": "train-start", "vega.tour.furthest": "9", "vega.tour.open": "1" });
+  const { tour, doc } = make(orchestratorDoc(), { storage, admin: false });
+  tour.mount();
+  ok(!$(doc, ".vega-tour-resume"), "no resume callout without admin, even with a place saved");
+  ok(!$(doc, ".vega-tour-chip"), "no chip either");
+});
+
+test("test_admin_mode_mounts_the_chip_as_before", () => {
+  const doc = orchestratorDoc();
+  const { tour } = make(doc, { admin: true });
+  tour.mount();
+  ok($(doc, ".vega-tour-chip"), "the Tutorial chip appears in admin mode");
+  ok(!tour.isOpen(), "but nothing opens itself without tour=1");
+});
+
+test("test_tour_equals_1_starts_the_tour_when_admin_is_on", () => {
+  const doc = orchestratorDoc();
+  const made = make(doc, { href: "http://127.0.0.1:5050/?admin=1&tour=1", admin: true });
+  made.tour.mount();
+  ok(made.tour.isOpen(), "tour=1 opens the tour on load");
+  eq(made.tour.index(), 0, "at the first step, the same as pressing the Tutorial chip fresh");
+  ok(made.env.window.location.href.indexOf("tour=1") < 0, `tour=1 is taken out of the address bar: ${made.env.window.location.href}`);
+  ok(made.env.window.location.href.indexOf("admin=1") > 0, "and the rest of the address, admin included, is untouched");
+});
+
+test("test_tour_equals_1_is_ignored_without_admin", () => {
+  const doc = orchestratorDoc();
+  const made = make(doc, { href: "http://127.0.0.1:5050/?tour=1", admin: false });
+  made.tour.mount();
+  ok(!made.tour.isOpen(), "tour=1 starts nothing without admin");
+  ok(!$(doc, ".vega-tour-chip"), "and no chip appears either");
+});
+
+test("test_tour_equals_1_with_a_non_1_value_is_ignored", () => {
+  for (const bad of ["?tour=0", "?tour=yes", "?tour=true", "?tour="]) {
+    const doc = orchestratorDoc();
+    const made = make(doc, { href: "http://127.0.0.1:5050/" + bad, admin: true });
+    made.tour.mount();
+    ok(!made.tour.isOpen(), `a query of ${bad} never starts the tour`);
+  }
+});
+
+test("test_a_handoff_outranks_tour_equals_1", () => {
+  const doc = orchestratorDoc();
+  const made = make(doc, { href: "http://127.0.0.1:5050/?vega_tour=boxes%3Atrain-model&tour=1", admin: true });
+  made.tour.mount();
+  ok(made.tour.isOpen(), "the tour opens");
+  eq(made.tour.current().id, "train-model", "at the handed-off step, not the first step tour=1 would have opened");
+});
+
+test("test_parseTourStart_and_stripTourStart_are_pure_and_strict", () => {
+  ok(T.parseTourStart("?tour=1"), "tour=1 alone");
+  ok(T.parseTourStart("?a=1&tour=1"), "tour=1 after another param");
+  ok(T.parseTourStart("?a=1&tour=1&b=2"), "tour=1 in the middle");
+  ok(!T.parseTourStart("?tour=0"), "tour=0 is not tour=1");
+  ok(!T.parseTourStart("?tour=11"), "a value merely starting with 1 is not 1");
+  ok(!T.parseTourStart(""), "an empty string");
+  ok(!T.parseTourStart(null), "null never throws");
+  eq(T.stripTourStart("http://x/?tour=1"), "http://x/", "tour=1 alone is stripped to a bare path");
+  eq(T.stripTourStart("http://x/?a=1&tour=1"), "http://x/?a=1", "a leading param is kept");
+  eq(T.stripTourStart("http://x/?tour=1&a=1"), "http://x/?a=1", "a trailing param is kept");
+  eq(T.stripTourStart("http://x/?a=1"), "http://x/?a=1", "a URL with no tour param is unchanged");
 });
 
 // ── handoff across windows ───────────────────────────────────────────

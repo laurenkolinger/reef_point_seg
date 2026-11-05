@@ -21,14 +21,13 @@ import signal
 import sys
 import json
 import argparse
-import subprocess
 import tempfile
 import threading
 import numpy as np
 import cv2
 from datetime import datetime, timedelta, timezone
 
-from flask import Flask, render_template, request, jsonify, send_file
+from flask import Flask, render_template, request, jsonify, send_file, g
 from flask_cors import CORS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -510,13 +509,19 @@ def _dirty_on_success(view):
     call instead, so this wrapper never marks it dirty again right after it
     just saved), so flush_before_exit() and the pre-kill POST /api/flush know
     there is unsaved work without re-deriving it from each route's
-    internals, and a validation failure (400/404/409, a mask left exactly as
-    it was) never marks a request dirty that changed nothing. Reads
-    `filename` from the route's own URL argument when it has one, so the
-    dirty-frames set stays precise without every route marking itself by
-    hand. functools.wraps keeps the wrapped function's __name__, which Flask
-    uses as the endpoint name, so stacking this under @app.route registers
-    no duplicate endpoint.
+    internals, and a validation failure (400/404/409) never marks a request
+    dirty that changed nothing. A view that already determined its own
+    write changed nothing (a mask left exactly as it was, T20261016-223000)
+    opts out the same way on an otherwise-successful answer, by setting
+    flask.g.skip_dirty_mark = True before it returns; update_masks does this
+    for a resend that matches what the store already holds, so a frame
+    switch that re-sends unchanged statuses no longer marks the frame dirty
+    and no longer diverts a later expert-ID import to the conflict file for
+    no reason. Reads `filename` from the route's own URL argument when it
+    has one, so the dirty-frames set stays precise without every route
+    marking itself by hand. functools.wraps keeps the wrapped function's
+    __name__, which Flask uses as the endpoint name, so stacking this under
+    @app.route registers no duplicate endpoint.
 
     A route that calls into SAM3 (add/refine/rebox/commit) runs that
     inference INSIDE this lock too: splitting "compute the mask, then lock
@@ -533,7 +538,8 @@ def _dirty_on_success(view):
                 status = result[1] if len(result) > 1 else 200
             else:
                 status = getattr(result, 'status_code', 200)
-            if isinstance(status, int) and status < 400:
+            if (isinstance(status, int) and status < 400
+                    and not g.get('skip_dirty_mark', False)):
                 _mark_dirty(filename=kwargs.get('filename'))
         return result
     return wrapper
@@ -2057,6 +2063,61 @@ def _frame_has_accepted(seg):
     return any(m.get('status') == 'accepted' for m in seg.get('masks', []))
 
 
+# Durable audit trail of every CHANGED mask status (T20261016-223000): a
+# 2026-10-16 review found no record of individual status writes existed,
+# since segmentations.json keeps only the final state. Lives beside
+# segmentations.json in the project's export_dir (step4test_combinedAnnotate),
+# shared with the combined annotator, which produced the same project's masks.
+MASK_STATUS_LOG_NAME = 'mask_status_log.jsonl'
+
+
+def _append_mask_status_log(export_dir, filename, mask_id, old_status, new_status, species, reviewer):
+    """Append one JSON line recording a changed mask status.
+
+    Writes to ``<export_dir>/mask_status_log.jsonl``: append-only, never
+    rewritten, flushed and fsynced before returning so a concurrent reader
+    never sees a partial line (mirrors return_frames_to_review.append_log's
+    own write-flush-fsync pattern). Call only under _store_write_lock, the
+    same lock a concurrent save takes, so two writers' lines can never
+    interleave mid-line.
+
+    Args:
+        export_dir: the project's step4test_combinedAnnotate directory.
+        filename: the frame (image) the mask belongs to.
+        mask_id: the mask's id on that frame.
+        old_status: the mask's status before this write.
+        new_status: the mask's status after this write (differs from
+            old_status; callers only log an actual change).
+        species: the mask's species code at the time of the write.
+        reviewer: the initials recorded on the mask, else ''.
+
+    A write failure, including a UnicodeError from a species or reviewer
+    value that cannot be encoded as UTF-8 (an unpaired surrogate reaches
+    this function unvalidated, since relabel accepts any JSON string), is
+    logged and swallowed, never raised: a missing audit line must never
+    block the status change it describes from being saved.
+    """
+    record = {
+        'at': ast_now(),
+        'frame': filename,
+        'mask_id': mask_id,
+        'old_status': old_status,
+        'new_status': new_status,
+        'species': species or '',
+        'reviewer': reviewer or '',
+    }
+    line = json.dumps(record, ensure_ascii=False) + '\n'
+    path = os.path.join(export_dir, MASK_STATUS_LOG_NAME)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, _SAVED_FILE_MODE)
+        with os.fdopen(fd, 'a', encoding='utf-8') as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+    except (OSError, UnicodeError) as exc:
+        log(f"mask status log write failed for mask {mask_id} on {filename} (non-fatal): {exc}")
+
+
 @app.route('/api/image/<path:filename>/masks', methods=['PUT'])
 @_dirty_on_success
 def update_masks(filename):
@@ -2108,6 +2169,8 @@ def update_masks(filename):
     locked_ids = []
     review_locked_ids = []
     edited_masks = []  # masks actually mutated this call (relabel and/or status)
+    changed = False  # True once some mask's value actually differs (T20261016-223000)
+    export_dir = session['export_dir']
     for mask in seg.get('masks', []):
         mid = str(mask['id'])
         locked = _is_expert_locked(mask)
@@ -2133,6 +2196,8 @@ def update_masks(filename):
                 review_locked_ids.append(mask['id'])
                 continue
             if 'species' in info:
+                if mask.get('species') != info['species']:
+                    changed = True
                 mask['species'] = info['species']
                 _stamp_reviewer(mask)
                 mutated = True
@@ -2141,10 +2206,17 @@ def update_masks(filename):
                 # above. In practice this line is unreachable for a flagged
                 # mask, because _is_expert_locked refuses the whole mask before
                 # the relabel body is read, so this app cannot clear a tag.
-                mask['review'] = bool(info['review'])
+                new_review = bool(info['review'])
+                if mask.get('review') != new_review:
+                    changed = True
+                mask['review'] = new_review
             if 'category' in info:
+                if mask.get('category') != info['category']:
+                    changed = True
                 mask['category'] = info['category']
             if 'name' in info:
+                if mask.get('name') != info['name']:
+                    changed = True
                 mask['name'] = info['name']
         if wants_status:
             new_status = updates[mid]
@@ -2152,21 +2224,31 @@ def update_masks(filename):
                 needs_species.append(mask['id'])
                 # Refused: leave status as-is (do not accept an unlabeled mask).
             else:
+                old_status = mask.get('status')
                 mask['status'] = new_status
                 _stamp_reviewer(mask)
                 mutated = True
+                if old_status != new_status:
+                    changed = True
+                    _append_mask_status_log(export_dir, filename, mask['id'], old_status,
+                                             new_status, mask.get('species'), mask.get('reviewer'))
         if mutated:
             edited_masks.append(mask)
 
     seg['reviewed'] = True
     _stamp_provenance(seg, filename)
+    if not changed:
+        # A resend that matches what the store already holds (every frame
+        # switch restates every mask's CURRENT status): skip the dirty mark
+        # so an expert-ID import that arrives for this frame still merges
+        # cleanly instead of being diverted to the conflict file.
+        g.skip_dirty_mark = True
     # Registry upsert on edit: relabeling or deleting (status -> rejected) a
     # mask must update its canonical registry row IMMEDIATELY, not only at
     # the next export -- that's the whole point of this editor (fixing the
     # already-exported backlog). Locked masks never reach edited_masks (the
     # `continue` above skips them before mutation), so they are never
     # upserted here. Non-fatal: a registry hiccup must never break the edit.
-    export_dir = session['export_dir']
     for mask in edited_masks:
         _upsert_registry_row(filename, mask, export_dir)
     # ok is False only when EVERY requested mutation was refused as locked.
@@ -4341,17 +4423,22 @@ def status():
 
 
 def _host_open(path):
-    """xdg-open a path on the host (host-only by design). Returns (ok, err)."""
+    """Open a path in the host file manager. Returns (ok, err).
+
+    Delegates to host_open.open_in_file_manager (T20260903-140604) so the
+    VICARIUS_HOST_OPEN=0 and temp-dir refusals in that one shared module are
+    the only spawn path on this platform, the same guard the coverage matrix
+    and the orchestrator's own folder routes use. A missing path is refused
+    here, before the guard runs, which is the refusal this route already
+    answered with.
+    """
     if not path or not os.path.exists(path):
         return False, f'path not found: {path}'
-    try:
-        subprocess.Popen(['xdg-open', path],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True, ''
-    except FileNotFoundError:
-        return False, 'xdg-open not available on this host'
-    except Exception as e:
-        return False, str(e)
+    orchestrator_dir = os.path.join(REPO_DIR, 'pipeline_orchestrator')
+    if orchestrator_dir not in sys.path:
+        sys.path.insert(0, orchestrator_dir)
+    import host_open
+    return host_open.open_in_file_manager(path)
 
 
 @app.route('/api/open_export_folder', methods=['POST'])

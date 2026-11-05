@@ -99,6 +99,10 @@
   };
   // The name of the query parameter that carries the place to another address.
   var HANDOFF_PARAM = 'vega_tour';
+  // The name of the query parameter that opens the tour on load (T20261103-195450:
+  // the admin control panel starts it this way). Admin mode permitting; parsing
+  // the parameter is separate from deciding whether it is allowed to act.
+  var TOUR_START_PARAM = 'tour';
   var TRACKS = ['boxes', 'outlines'];
   // A stable id on each page the tour visits, and the surface it names.
   var SURFACE_IDS = [
@@ -387,6 +391,31 @@
     if (TRACKS.indexOf(bits[0]) < 0) return null;
     if (!/^[a-z0-9-]+$/.test(bits[1])) return null;
     return { track: bits[0], step: bits[1] };
+  }
+
+  /**
+   * Whether a query string asks the tour to start now ("tour=1"). A page
+   * carrying this with no admin flag on is still refused by the caller; this
+   * only reads the parameter, strictly, so "tour=0" or "tour=yes" never match.
+   * @param {string} search the query part of an address ("?a=1&tour=1")
+   * @returns {boolean}
+   */
+  function parseTourStart(search) {
+    var re = new RegExp('[?&]' + TOUR_START_PARAM + '=1(?:&|#|$)');
+    return re.test(String(search === null || search === undefined ? '' : search));
+  }
+
+  /**
+   * The same URL with the tour-start parameter taken out, so a reload or a
+   * bookmark of the address never replays it.
+   * @param {string} url
+   * @returns {string}
+   */
+  function stripTourStart(url) {
+    var s = String(url === null || url === undefined ? '' : url);
+    var re = new RegExp('([?&])' + TOUR_START_PARAM + '=1(&)?', 'g');
+    var out = s.replace(re, function (all, lead, trail) { return trail ? lead : ''; });
+    return out.replace(/\?(#|$)/, '$1');
   }
 
   /**
@@ -1113,6 +1142,24 @@
       try { hist.replaceState(null, '', cleaned); } catch (e) { /* a page that forbids it */ }
     }
 
+    /** Whether this page's own address asks the tour to start now ("?tour=1"). */
+    function urlTourStart() {
+      var loc = win && win.location ? win.location : null;
+      if (!loc) return false;
+      var search = loc.search !== undefined && loc.search !== null ? loc.search : '';
+      return parseTourStart(search) || parseTourStart(loc.href || '');
+    }
+
+    /** Take the tour-start parameter out of the address bar, leaving the rest. */
+    function clearUrlTourStart() {
+      var hist = win && win.history ? win.history : null;
+      var loc = win && win.location ? win.location : null;
+      if (!hist || typeof hist.replaceState !== 'function' || !loc || !loc.href) return;
+      var cleaned = stripTourStart(loc.href);
+      if (cleaned === loc.href) return;
+      try { hist.replaceState(null, '', cleaned); } catch (e) { /* a page that forbids it */ }
+    }
+
     /** Record the moment the Train button locks, whichever step is open. */
     function installLaunchWatch() {
       if (launchObserver || !MO || surface() !== 'orchestrator') return;
@@ -1268,16 +1315,30 @@
        * this window, and otherwise offer to resume when the tour was open.
        * A handoff outranks the offer: the student was sent here by the tour a
        * moment ago and has already answered that question.
+       *
+       * T20261103-195450 (LO): the tour is unverified, so it mounts only when
+       * the page was opened in admin mode (window.VEGA_TOUR_ADMIN, which each
+       * wired template sets from the same admin flag the orchestrator already
+       * reads from ?admin=1). A page that never sets the flag, or sets it to
+       * anything other than true, gets no chip, no resume offer and no
+       * handoff pickup: the gate fails closed, the same way admin itself does.
        */
       mount: function () {
+        if (win.VEGA_TOUR_ADMIN !== true) return;
         var sent = urlHandoff();
-        if (!surface() && !readState(storage).at && !sent) return;
+        var startNow = urlTourStart();
+        if (!surface() && !readState(storage).at && !sent && !startNow) return;
         buildChip();
         if (win.addEventListener) win.addEventListener('storage', onStorage);
         if (sent) {
           clearUrlHandoff();
           writeState(storage, { moving: null });
           this.start({ track: sent.track, step: sent.step });
+          return;
+        }
+        if (startNow) {
+          clearUrlTourStart();
+          this.start({});
           return;
         }
         var st = readState(storage);
@@ -1430,8 +1491,11 @@
     stripHandoff: stripHandoff,
     withHandoff: withHandoff,
     parseHandoff: parseHandoff,
+    parseTourStart: parseTourStart,
+    stripTourStart: stripTourStart,
     STORE_PREFIX: STORE_PREFIX,
     HANDOFF_PARAM: HANDOFF_PARAM,
+    TOUR_START_PARAM: TOUR_START_PARAM,
     KEYS: KEYS,
     SURFACE_IDS: SURFACE_IDS,
     TRACKS: TRACKS

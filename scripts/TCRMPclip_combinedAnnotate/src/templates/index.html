@@ -7002,7 +7002,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 });
 </script>
-{% if orchestrator_url %}<script src="{{ orchestrator_url }}/static/vega_tour_content.js?v=20260917-plain"></script>
+{% if orchestrator_url %}<!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
+<script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
+<script src="{{ orchestrator_url }}/static/vega_tour_content.js?v=20260917-plain"></script>
 <script src="{{ orchestrator_url }}/static/vega_tour.js?v=20260917-plain"></script>{% endif %}
 </body>
 </html>

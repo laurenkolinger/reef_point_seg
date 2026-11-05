@@ -1463,6 +1463,51 @@ def test_style_css_declares_font_tokens():
           "the wordmark keeps its Silkscreen literal but its monospace fallback reads the token")
 
 
+# ── T20261103-224609: Save and Close asks before it stops a running step ──
+def test_save_and_close_confirm_dialog_is_wired():
+    """Save and Close no longer kills every running step on the first click
+    (orchestrator.js). The actual decision (what counts as running, who gets
+    named) is server-side and covered by test_save_and_close_confirm.py;
+    this is a static check that the client reads the server's refusal and
+    drives the shared confirm modal rather than closing unconditionally."""
+    js = open(_JS, encoding="utf-8").read()
+    check("async function saveAndClose()" in js, "saveAndClose exists")
+    check("needs_confirmation" in js, "saveAndClose reads the server's refusal before closing anything")
+    check("function openSaveCloseConfirm(" in js, "the confirm-dialog builder exists")
+    check("function finishSaveAndClose(" in js, "the close-and-stop half is split out of saveAndClose")
+    check("async function confirmSaveAndClose(" in js, "the confirmed-retry half is its own function")
+    check("confirm: true" in js, "the confirmed retry carries confirm: true back to the server")
+    check("function joinStepNames(" in js, "a natural-language join names more than one running step")
+    check("'Keep working'" in js, "the Cancel button is relabelled Keep working for this dialog")
+    # review D3 round 2: a refusal that is not needs_confirmation (Annotate
+    # Images could not be saved) must be reported, never silently treated as
+    # a closed project; both the first POST and the confirmed retry check
+    # data.error / data.success before calling finishSaveAndClose().
+    save_at = js.index("async function saveAndClose()")
+    confirm_fn_at = js.index("async function confirmSaveAndClose(")
+    save_body = js[save_at:confirm_fn_at]
+    check("data.error" in save_body and "data.success" in save_body,
+          f"saveAndClose() checks the response before treating it as success: {save_body!r}")
+    finish_fn_at = js.index("function finishSaveAndClose(")
+    confirm_body = js[confirm_fn_at:finish_fn_at]
+    check("data.error" in confirm_body and "data.success" in confirm_body,
+          f"confirmSaveAndClose() checks the response too: {confirm_body!r}")
+    sc_at = js.index("function openSaveCloseConfirm(")
+    sc_end = js.index("\nfunction ", sc_at + 1)
+    sc_body = js[sc_at:sc_end]
+    check("okBtn.onclick" in sc_body and "confirmSaveAndClose()" in sc_body,
+          f"the dialog's OK button is wired to the confirmed retry: {sc_body!r}")
+    ccm_at = js.index("function closeConfirmModal(")
+    next_fn_at = js.index("\nfunction ", ccm_at + 1)
+    reset_region = js[ccm_at:next_fn_at]
+    check("'Cancel'" in reset_region,
+          f"closeConfirmModal() resets the Cancel label back to the shared default for Reset Step/Promote: {reset_region!r}")
+
+    tpl = open(_TPL, encoding="utf-8").read()
+    check('id="confirm-cancel-btn"' in tpl, "the shared modal's Cancel button carries an id to relabel")
+    check(tpl.count('id="confirm-cancel-btn"') == 1, "exactly one Cancel button carries that id")
+
+
 # ── main ───────────────────────────────────────────────────────────
 
 # 2026-09-17 (LO), decision record 0006: the training-source picker knows three kinds.
@@ -1556,6 +1601,8 @@ if __name__ == "__main__":
     run(test_no_off_palette_teal_in_index_html)
     run(test_boot_overlay_uses_canonical_palette)
     run(test_style_css_declares_font_tokens)
+    print("SAVE AND CLOSE CONFIRM (T20261103-224609):")
+    run(test_save_and_close_confirm_dialog_is_wired)
 
     failed = [r for r in _RESULTS if not r[1]]
     print(f"\n{len(_RESULTS) - len(failed)}/{len(_RESULTS)} passed.")

@@ -8,6 +8,16 @@ the spelling test (review_tag_requested), the non-mutating scrub
 and the merge helper (_merge_review_state). The last case proves the whole
 reversal is one constant.
 
+One group of cases near the end is the exception: the 2026-09-06 lock's own
+follow-up list named a gap its first pass left open (map items 15 and 16;
+TODO T20260906-201608) where a find-similar scan could still seed a candidate
+from an existing flagged mask. That gap lives in app.py, not mask_ops.py, so
+those cases import app.py (SAM stubbed by its own test-only
+_StubExemplarEngine, never loaded for real) the same headless way
+test_exemplar_no_persist.py already does, and the last of them drives the
+real /exemplar route to prove the HTTP-visible refusal, the one Flask
+test_client case in this file.
+
 Masks flagged before that decision must keep their tag, so every case here
 checks that preservation is untouched: review_uid, reviews[] and expert_id
 still travel across a merge, and an already flagged survivor stays flagged.
@@ -35,6 +45,15 @@ import numpy as np
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, SRC)
 import mask_ops  # noqa: E402
+
+# Pin config the same way test_exemplar_no_persist.py does, before `import
+# app`, so the backend reads a deterministic target-species set at import
+# time. Only the exemplar-lock cases near the end of this file use `A`;
+# importing it here loads no SAM engine (app.py loads SAM3 only inside a
+# running request against a real session, never at import).
+os.environ.setdefault('TCRMP_TARGET_SPECIES', 'PA')
+os.environ.setdefault('TCRMP_MANUAL_ANNOTATE', '1')
+import app as A  # noqa: E402
 
 _fail = 0
 
@@ -535,6 +554,149 @@ def test_a_species_containing_the_word_is_still_allowed():
           f"{mask_ops.review_tags_dropped()}")
 
 
+# ── Exemplar scan: a flagged mask never reseeds a candidate ────────────────
+# Map items 15 and 16 (module docstring). 48 x 64, with every fixture mask's
+# block kept left of column 28, matches test_exemplar_no_persist.py's own
+# fixture exactly, which _StubExemplarEngine assumes: its candidates always
+# appear at rows y0..y0+16, columns 30..62, so a fixture mask's exclusion zone
+# (15 px dilation) never crowds the candidate out.
+_EXEMPLAR_H, _EXEMPLAR_W = 48, 64
+
+
+def _exemplar_mask(mask_id, species, review, x0):
+    """One mask dict for the exemplar fixtures below: an 8x8 block at (x0, 4).
+
+    Args:
+        mask_id: the mask's id in the fixture seg.
+        species: the species string to give it ('REVIEW' for a flagged
+            fixture mask, an ordinary code otherwise).
+        review: the review boolean to give it.
+        x0: the left edge of the 8x8 block. Callers keep it below 28 so the
+            block's dilated exclusion zone never reaches the stub engine's
+            fixed candidate columns (30..62).
+
+    Returns:
+        dict: id, status, species, category, review, bbox and rle, enough for
+        both _exemplar_sources_all and _filter_exemplar_results to read.
+    """
+    binary = np.zeros((_EXEMPLAR_H, _EXEMPLAR_W), dtype=bool)
+    binary[4:12, x0:x0 + 8] = True
+    return {
+        'id': mask_id, 'status': 'accepted', 'species': species,
+        'category': 'Review' if review else 'Coral', 'review': review,
+        'bbox': [x0, 4, x0 + 8, 12],
+        'rle': mask_ops.rle_encode(binary),
+    }
+
+
+def _exemplar_seg(flagged_species='REVIEW', flagged_review=True):
+    """A seg with one flagged mask (id 0) and one ordinary PA mask (id 1).
+
+    Both sides of the flag are given a real bbox and rle, so a test can tell
+    "excluded because flagged" apart from "excluded because it lacked the
+    geometry every source needs anyway".
+    """
+    return {
+        'image_height': _EXEMPLAR_H, 'image_width': _EXEMPLAR_W,
+        'masks': [
+            _exemplar_mask(0, flagged_species, flagged_review, x0=4),
+            _exemplar_mask(1, 'PA', False, x0=16),
+        ],
+    }
+
+
+def test_exemplar_sources_all_skips_a_review_flagged_mask():
+    """mode='all' never offers an existing flagged mask as a source (map item 15).
+
+    Checked with _is_review, not the species string alone: a mask flagged by
+    its boolean while carrying an ordinary species code is caught too, which
+    is not how the 130 masks already on disk are shaped but a predicate must
+    not assume that shape.
+    """
+    seg = _exemplar_seg()
+    sources = A._exemplar_sources_all(seg)
+    check(all(s['id'] != 0 for s in sources),
+          "the flagged mask (species REVIEW) is not offered as a source")
+    check(any(s['id'] == 1 for s in sources),
+          "the ordinary PA mask is still offered as a source")
+
+    seg_bool_only = _exemplar_seg(flagged_species='PA', flagged_review=True)
+    sources_bool_only = A._exemplar_sources_all(seg_bool_only)
+    check(all(s['id'] != 0 for s in sources_bool_only),
+          "a mask with review=True and an ordinary species is skipped too")
+
+
+def test_exemplar_candidates_mode_this_refuses_a_flagged_source():
+    """mode='this' raises on a flagged source; an ordinary source still scans
+    normally (map item 16). The route's translation of this into the shared
+    409 is proven below, in test_exemplar_route_refuses_a_flagged_this_scan.
+    """
+    seg = _exemplar_seg()
+    try:
+        A._exemplar_candidates(seg, mode='this', threshold=0.4, mask_id=0,
+                               engine=A._StubExemplarEngine(n=2))
+        check(False, "scanning from the flagged mask did not raise")
+    except PermissionError:
+        check(True, "scanning from the flagged mask (id 0) raises PermissionError")
+    except Exception as exc:  # noqa: BLE001  (the point of the case)
+        check(False, "scanning from the flagged mask raised "
+              f"{type(exc).__name__}, not PermissionError")
+
+    cands = A._exemplar_candidates(seg, mode='this', threshold=0.4, mask_id=1,
+                                   engine=A._StubExemplarEngine(n=2))
+    check(len(cands) == 2,
+          f"scanning from the ordinary mask (id 1) still returns candidates, "
+          f"got {len(cands)}")
+
+
+def test_exemplar_candidates_mode_all_never_seeded_from_the_flagged_mask():
+    """mode='all' returns candidates from the ordinary source only, and every
+    candidate carries ITS species, never the flagged mask's."""
+    seg = _exemplar_seg()
+    cands = A._exemplar_candidates(seg, mode='all', threshold=0.4, mask_id=None,
+                                   engine=A._StubExemplarEngine(n=2))
+    check(len(cands) == 2,
+          f"only the ordinary PA source seeds candidates, got {len(cands)}")
+    check(all(c.get('species') == 'PA' for c in cands),
+          "every candidate carries the ordinary source's species, got "
+          f"{[c.get('species') for c in cands]}")
+
+
+def test_exemplar_route_refuses_a_flagged_this_scan():
+    """POST /exemplar answers the shared 409 refusal for a flagged 'this'
+    source, and still succeeds for mode='all' with no REVIEW in
+    species_scanned. The one route-level (Flask test_client) case in this
+    file; see the module docstring for why. SAM stays stubbed throughout.
+    """
+    A.app.config['TESTING'] = True
+    A.session['sam_engine'] = A._StubExemplarEngine(n=2)
+    A.session.setdefault('segmentations', {})
+    A._ensure_image_embedded = lambda fn: True
+    filename = 'exemplar_lock_core_test.jpg'
+    seg = _exemplar_seg()
+    seg['image_path'] = filename
+    A.session['segmentations'][filename] = seg
+
+    client = A.app.test_client()
+    resp = client.post(f'/api/image/{filename}/exemplar',
+                       json={'mode': 'this', 'mask_id': 0, 'threshold': 0.4})
+    check(resp.status_code == 409,
+          f"a 'this' scan against the flagged mask is refused, got {resp.status_code}")
+    body = resp.get_json() or {}
+    check(body.get('review_locked') is True
+          and body.get('error') == mask_ops.REVIEW_LOCKED_MSG,
+          f"the refusal carries the shared review-lock shape, got {body!r}")
+
+    resp_all = client.post(f'/api/image/{filename}/exemplar',
+                           json={'mode': 'all', 'threshold': 0.4})
+    check(resp_all.status_code == 200,
+          f"mode='all' on the same frame still succeeds, got {resp_all.status_code}")
+    body_all = resp_all.get_json() or {}
+    check(body_all.get('ok') is True
+          and 'REVIEW' not in (body_all.get('species_scanned') or []),
+          f"mode='all' never reports REVIEW as a scanned species, got {body_all!r}")
+
+
 TESTS = (
     test_review_tag_requested_catches_every_spelling,
     test_review_tag_requested_catches_the_category_spelling,
@@ -551,6 +713,10 @@ TESTS = (
     test_merge_still_carries_review_history,
     test_merge_of_two_already_flagged_masks_is_unchanged,
     test_lock_constant_is_the_single_switch,
+    test_exemplar_sources_all_skips_a_review_flagged_mask,
+    test_exemplar_candidates_mode_this_refuses_a_flagged_source,
+    test_exemplar_candidates_mode_all_never_seeded_from_the_flagged_mask,
+    test_exemplar_route_refuses_a_flagged_this_scan,
 )
 
 

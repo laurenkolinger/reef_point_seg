@@ -13,6 +13,15 @@ tested in `scripts/_reefreview/tests/test_coverage.py`, 6/6 green incl. a smoke
 test over the real 1.6M-row census: 113,058 images parsed in ~3.3s). UI + the
 "build a project from a plan" wiring are **not built yet**, this doc is the map.
 
+Status on 2026-10-29 (LO): the planner described here is still not built, and
+nothing outside its tests imports `scripts/_reefreview/coverage.py`. What
+VEGA has instead is the coverage matrix at `/matrix`: its MATRIX and STATS
+tabs show which image has been reviewed for which label across every
+project, and its TRAINING SETS tab builds a training set from masks that
+already exist and mints a training project from it. Choosing target codes
+and counts and getting back the fewest extra images to review is not on any
+page.
+
 ---
 
 ## 1. Why this works: the data we already have

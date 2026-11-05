@@ -103,6 +103,10 @@ class _FakeVic:
     def process_end(*_a, **_k):
         return None
 
+    @staticmethod
+    def sidecars_for(*_a, **_k):
+        return None
+
     @classmethod
     def note(cls, message, *_a, **_k):
         cls.notes.append(message)

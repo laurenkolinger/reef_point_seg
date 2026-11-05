@@ -33,9 +33,10 @@ inputs:
 # OUTPUTS - data-dictionary contract
 # ------------------------------------------------------------------------------
 # Each entry binds a physical artifact to a dataset descriptor under
-# _METADATA/dictionary/datasets/`<dataset>`.yaml. eml: true triggers EML 2.2.0
-# generation at run finalisation; entries with eml: false are awaiting a
-# descriptor (DD-C to draft).
+# _METADATA/dictionary/datasets/`<dataset>`.yaml. eml: true marks an output for
+# an EML 2.2.0 record (from _METADATA/eml/generate.py; every YOLO export also
+# writes its own eml.xml); eml: false marks a living store, a working folder or
+# a second binding whose EML the first entry already covers (README, Outputs).
 outputs:
   - dataset: "reef_point_seg_all_points"               # step1 all_points.csv
     path_template: "${projects_dir}/{project_id}/step1_makeAllPoints/all_points.csv"
@@ -287,3 +288,7 @@ ui:
     # saved and selected_frames.csv exists. Omit the key to keep the typed
     # Project-name box (tagfab and every other launcher).
     naming: "auto"
+    # Export project on each card, to the location the admin control panel sets
+    # (docs/superpowers/specs/2026-11-02-vega-project-export-import-design.md).
+    project_transfer:
+      script: "scripts/export_project.py"

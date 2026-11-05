@@ -92,6 +92,10 @@ class _FakeVic:
     def process_end(*_a, **_k):
         return None
 
+    @staticmethod
+    def sidecars_for(*_a, **_k):
+        return None
+
     @classmethod
     def note(cls, message, *_a, **_k):
         cls.notes.append(message)
@@ -488,6 +492,53 @@ def test_step8_verify_refuses_outside_roots_and_a_bad_verdict():
         shutil.rmtree(outside, ignore_errors=True)
 
 
+def test_step8_verify_refuses_a_filename_not_in_the_run_manifest():
+    fx = _make_fixture()
+    try:
+        client = _client(fx)
+        # fx["old"]'s manifest (n_images=2) carries img0.jpg and img1.jpg only.
+        r = client.post("/api/step/8/verify", json={"out_dir": fx["old"], "filename": "img9.jpg", "verdict": "yes"})
+        data = r.get_json() or {}
+        check(r.status_code == 400 and "img9.jpg" in str(data.get("error", "")),
+              f"a filename the run's own manifest does not list answers 400 naming it: {r.status_code} {data}")
+        check(not _read_verdicts(fx["old"]), "nothing written for an unknown filename")
+        r = client.post("/api/step/8/verify", json={"out_dir": fx["old"], "filename": "img1.jpg", "verdict": "yes"})
+        check(r.status_code == 200, f"a filename the manifest does list still succeeds: {r.status_code} {r.get_json()}")
+        check(_read_verdicts(fx["old"])[0]["filename"] == "img1.jpg", "the known filename reached the log")
+        # A run whose manifest.json is missing entirely (not finished, or pre-manifest legacy
+        # folder), inside the open project's own allowed step8 root so this exercises the
+        # missing-manifest branch rather than the outside-roots refusal.
+        no_manifest = os.path.join(fx["step8"], "no_manifest_run")
+        os.makedirs(no_manifest, exist_ok=True)
+        r = client.post("/api/step/8/verify", json={"out_dir": no_manifest, "filename": "x.jpg", "verdict": "yes"})
+        check(r.status_code == 404, f"no manifest.json at all answers 404, not a crash: {r.status_code} {r.get_json()}")
+    finally:
+        _close(fx)
+
+
+def test_step8_verify_refuses_cleanly_when_the_manifest_items_is_null():
+    """A manifest.json whose items key is present but set to null (a damaged
+    or hand-edited file, never written by run_inference.py itself) must
+    answer a clean 400 naming the filename, not crash: dict.get(key, default)
+    only falls back to default when key is absent, not when its value is
+    None, so the route must use the file's own "or []" idiom rather than
+    manifest.get("items", [])."""
+    fx = _make_fixture()
+    try:
+        null_items_run = os.path.join(fx["step8"], "null_items_run")
+        _write(os.path.join(null_items_run, "manifest.json"), json.dumps({"items": None}))
+        client = _client(fx)
+        r = client.post("/api/step/8/verify",
+                        json={"out_dir": null_items_run, "filename": "img0.jpg", "verdict": "yes"})
+        data = r.get_json() or {}
+        check(r.status_code == 400 and "img0.jpg" in str(data.get("error", "")),
+              f"a null items list reads as empty and answers 400 naming the filename, not a 500 crash: "
+              f"{r.status_code} {data}")
+        check(not _read_verdicts(null_items_run), "nothing written when items is null")
+    finally:
+        _close(fx)
+
+
 # ---------------------------------------------------------------------------
 # POST /api/step/8/run
 # ---------------------------------------------------------------------------
@@ -572,6 +623,8 @@ if __name__ == "__main__":
     print("POST /api/step/8/verify:")
     run(test_step8_verify_writes_to_the_given_out_dir)
     run(test_step8_verify_refuses_outside_roots_and_a_bad_verdict)
+    run(test_step8_verify_refuses_a_filename_not_in_the_run_manifest)
+    run(test_step8_verify_refuses_cleanly_when_the_manifest_items_is_null)
     print("POST /api/step/8/run:")
     run(test_step8_launch_carries_device_and_codes_csv_and_no_save_crops)
     run(test_step8_launch_omits_device_when_blank_and_warns_on_a_missing_codes_file)

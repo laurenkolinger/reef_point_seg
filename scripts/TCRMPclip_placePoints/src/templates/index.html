@@ -256,7 +256,7 @@ body::after {
   box-shadow: inset 0 0 0 4px var(--success), inset 0 0 24px rgba(0, 255, 179, 0.25);
 }
 .canvas-wrap.aux-active::after {
-  content: 'AUX MODE — click to log a side observation (L to exit)';
+  content: 'AUX MODE: click to log a side observation (L to exit)';
   position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
   background: var(--success); color: var(--bg); padding: 5px 14px;
   font-weight: 700; font-size: 11px; letter-spacing: 0.08em;
@@ -294,7 +294,7 @@ body::after {
   background: rgba(255, 45, 155, 0.18); border-color: #ff2d9b;
   box-shadow: inset 3px 0 0 0 #ff2d9b;
 }
-/* Ctrl+click multi-selection in the pane — distinct cyan tint so a whole set
+/* Ctrl+click multi-selection in the pane: distinct cyan tint so a whole set
    can be picked and deleted together (Del). */
 .point-list li.multisel {
   background: rgba(0, 212, 255, 0.16); border-color: var(--cyan);
@@ -456,7 +456,7 @@ body::after {
   text-transform: uppercase; letter-spacing: 0.06em;
 }
 .quickadd-bar .qa-off:hover { text-decoration: underline; color: var(--magenta-light); }
-/* REVIEW (flag-for-expert) quick button — cyan, distinct from species labels */
+/* REVIEW (flag-for-expert) quick button: cyan, distinct from species labels */
 .quickadd-bar .qa-btn.review-btn { border-color: #2a6f78; }
 .quickadd-bar .qa-btn.review-btn:hover { color: #00e0f0; border-color: #00e0f0; background: var(--surface-light); }
 .quickadd-bar .qa-btn.review-btn.active {
@@ -504,12 +504,12 @@ body::after {
 {% if orchestrated %}
 <div class="screen active" id="orch-loading">
   <div class="orch-veil">
-    <div class="orch-veil-title">TCRMP — Loading frames</div>
+    <div class="orch-veil-title">TCRMP: Loading frames</div>
     <div id="orch-loading-msg" class="orch-veil-msg">
       Reading selected_frames.csv, splitting CPC / OCR, loading existing points...
     </div>
     <div class="orch-veil-hint">
-      (this view is orchestrator-driven — close the tab and use the Step&nbsp;4 panel if you need to reconfigure)
+      (this view is orchestrator-driven. Close the tab and use the Step&nbsp;4 panel if you need to reconfigure)
     </div>
   </div>
 </div>
@@ -542,7 +542,7 @@ body::after {
         <input type="text" id="inp-export" value="{{ default_export }}">
       </div>
       <div class="field">
-        <label>Species Filter (uncheck to exclude — empty = all frames)</label>
+        <label>Species Filter (uncheck to exclude: empty means all frames)</label>
         <div class="year-grid" id="species-grid">
           {% for sp in target_species %}
           <label title="Include frames containing {{ sp }} in this review session (uncheck to skip them)."><input type="checkbox" class="sp-chk" value="{{ sp }}" checked> {{ sp }}</label>
@@ -626,8 +626,8 @@ body::after {
     <span class="spacer"></span>
     <span id="frame-timer"
           style="font-family:'Space Mono',monospace; font-size:12px; color:var(--text-dim); margin-right:8px"
-          title="This frame — target 15.0s. Average is the rolling mean for this session.">
-      —
+          title="This frame: target 15.0s. Average is the rolling mean for this session.">
+      --
     </span>
     <button class="btn" id="frame-timer-pause"
             onclick="_timerTogglePause()" title="Pause / resume the timer (P)"
@@ -636,7 +636,7 @@ body::after {
     <button class="btn primary" onclick="doExport()" title="Export this review batch to sam_click_prompts.json for SAM3 segmentation. On the last frame this runs automatically (Space).">Export Batch</button>
     <button class="btn" id="btn-done-exit" onclick="doneAndExit()"
             title="Close this labeling tool and return to the main menu (orchestrator). If there's no orchestrator, closes the tab.">
-      Done — close &amp; return to main menu
+      Done: close &amp; return to main menu
     </button>
   </div>
   <div class="quickadd-bar" id="quickadd-bar">
@@ -644,7 +644,7 @@ body::after {
     {% for lbl in target_labels %}
     <button class="qa-btn" data-code="{{ lbl.code }}" data-idx="{{ loop.index0 }}"
             onclick="toggleQuickLabel({{ loop.index0 }})"
-            title="Tap {{ loop.index }} (or click this button) to arm label {{ lbl.code }}{% if lbl.name %} — {{ lbl.name }}{% endif %}, then click the image to place. Tap/click again to clear.">
+            title="Tap {{ loop.index }} (or click this button) to arm label {{ lbl.code }}{% if lbl.name %}: {{ lbl.name }}{% endif %}, then click the image to place. Tap/click again to clear.">
       <span class="qa-key">{{ loop.index }}</span>
       <span class="qa-code">{{ lbl.code }}</span>
     </button>
@@ -674,7 +674,7 @@ body::after {
       <ul class="point-list" id="point-list"></ul>
       <div class="panel-actions">
         <button class="btn" style="border-color:var(--error);color:var(--error)"
-                onclick="scrapFrame()" title="Remove this frame from the dataset — it won't be reviewed or exported">
+                onclick="scrapFrame()" title="Remove this frame from the dataset: it won't be reviewed or exported">
           Scrap Frame
         </button>
       </div>
@@ -711,8 +711,8 @@ body::after {
     <div class="kh-cols">
 
       <div class="kh-group primary">
-        <h3>Drop points — the main mode</h3>
-        <div class="kh-row"><span class="kh-keys"><kbd>1</kbd>…<kbd>9</kbd></span><span class="kh-desc">arm that species — click to drop a point (tap again to disarm)</span></div>
+        <h3>Drop points: the main mode</h3>
+        <div class="kh-row"><span class="kh-keys"><kbd>1</kbd>…<kbd>9</kbd></span><span class="kh-desc">arm that species, then click to drop a point (tap again to disarm)</span></div>
         <div class="kh-row"><span class="kh-keys"><kbd>R</kbd></span><span class="kh-desc">{% if review_tagging_enabled %}arm REVIEW, one more quick-add label; click to drop a REVIEW point (tap R again to disarm){% else %}suspended since 2026-09-06: VICARIUS accepts no new REVIEW points, so R no longer arms the REVIEW label{% endif %}</span></div>
         <div class="kh-row"><span class="kh-keys">click</span><span class="kh-desc">place the armed point</span></div>
         <div class="kh-row"><span class="kh-keys"><kbd>A</kbd> + click</span><span class="kh-desc">place a point, then pick species/category in the popup</span></div>
@@ -732,7 +732,7 @@ body::after {
       <div class="kh-group">
         <h3>View</h3>
         <div class="kh-row"><span class="kh-keys">scroll</span><span class="kh-desc">zoom</span></div>
-        <div class="kh-row"><span class="kh-keys">hold-drag / <kbd>Alt</kbd>+drag</span><span class="kh-desc">pan — press-and-hold anywhere (even on a point); a quick tap still places/selects</span></div>
+        <div class="kh-row"><span class="kh-keys">hold-drag / <kbd>Alt</kbd>+drag</span><span class="kh-desc">pan: press-and-hold anywhere (even on a point); a quick tap still places/selects</span></div>
         <div class="kh-row"><span class="kh-keys"><kbd>F</kbd></span><span class="kh-desc">fit frame to view</span></div>
         <div class="kh-row"><span class="kh-keys"><kbd>Z</kbd></span><span class="kh-desc">auto-center on selected point</span></div>
         <div class="kh-row"><span class="kh-keys"><kbd>H</kbd></span><span class="kh-desc">toggle magnifier loupe</span></div>
@@ -753,12 +753,12 @@ body::after {
 
       <div class="kh-group">
         <h3>Other</h3>
-        <div class="kh-row"><span class="kh-keys"><kbd>L</kbd></span><span class="kh-desc">aux mode — log a side observation</span></div>
+        <div class="kh-row"><span class="kh-keys"><kbd>L</kbd></span><span class="kh-desc">aux mode: log a side observation</span></div>
         <div class="kh-row"><span class="kh-keys">Done button</span><span class="kh-desc">close &amp; return to the main menu (top bar)</span></div>
       </div>
 
     </div>
-    <div class="kh-foot">Most of your time is in <b>Drop points</b> — tap a number, click, repeat.</div>
+    <div class="kh-foot">Most of your time is in <b>Drop points</b>: tap a number, click, repeat.</div>
   </div>
 </div>
 
@@ -800,8 +800,8 @@ let img = null;
 
 let scale = 1, offsetX = 0, offsetY = 0;
 let draggingPoint = -1, selectedPoint = -1;
-let paneSelection = new Set();   // Ctrl+click multi-selection in the Labels pane (point indices) — batch delete
-let hoverPoint = -1;   // point under the cursor (within grab range) — highlighted
+let paneSelection = new Set();   // Ctrl+click multi-selection in the Labels pane (point indices), for batch delete
+let hoverPoint = -1;   // point under the cursor (within grab range), highlighted
 let isPanning = false, panStartX = 0, panStartY = 0;
 let autoCenter = false; // toggle with Z key
 const SKIP_SPECIES = new Set(['UNK', 'TWS']); // always hidden
@@ -826,7 +826,7 @@ function isSkippedPoint(pt) {
   return false;
 }
 
-// Used by the Labels panel only — reference-only points render on canvas
+// Used by the Labels panel only: reference-only points render on canvas
 // but should not appear in the list.
 function isHiddenFromPanel(pt) {
   return isSkippedPoint(pt) || isReferenceOnly(pt);
@@ -840,7 +840,7 @@ function imageHasRelevantPoints(data) {
 // Labels panel order: natural label-ORDINAL order (A,B,…,Z,AA,AB,…), hidden
 // points removed. Sort lives in pp_core.js (panelSortIndices). Because new
 // monotonic labels (see nextAddLabel) take the next ordinal past the max, they
-// always append to the BOTTOM of the pane — e.g. 'AA' sorts after 'Z', not
+// always append to the BOTTOM of the pane: e.g. 'AA' sorts after 'Z', not
 // between 'A' and 'B' as a plain string sort would put it.
 function sortedPointIndices() {
   if (!currentData) return [];
@@ -859,7 +859,7 @@ let sortedIndices = [];
 
 function getReviewBatchSize() {
   const v = document.querySelector('input[name=rbatch]:checked').value;
-  // "all" is a sentinel meaning "no batching" — send a huge int so the
+  // "all" is a sentinel meaning "no batching": send a huge int so the
   // backend's files[offset:offset+N] slice just returns everything.
   return v === 'all' ? 999999 : parseInt(v);
 }
@@ -873,7 +873,7 @@ function showScreen(id) {
 }
 
 // ══════════════════════════════════════════════
-// STARTUP — MODE SWITCHING
+// STARTUP: MODE SWITCHING
 // ══════════════════════════════════════════════
 function setMode(mode) {
   currentMode = mode;
@@ -894,7 +894,7 @@ function toggleAllSpecies() {
 }
 
 // ══════════════════════════════════════════════
-// STARTUP — SCAN / CONFIGURE
+// STARTUP: SCAN / CONFIGURE
 // ══════════════════════════════════════════════
 async function configureNew() {
   const framesPath = document.getElementById('inp-frames').value.trim();
@@ -1020,7 +1020,7 @@ async function scanResume() {
   }
 }
 
-// toggleAllYears removed — species filter uses toggleAllSpecies above
+// toggleAllYears removed: species filter uses toggleAllSpecies above
 
 // ══════════════════════════════════════════════
 // START
@@ -1082,7 +1082,7 @@ async function runProcessing(total) {
     text.textContent = `${data.processed} / ${data.total}`;
 
     if (data.filename) {
-      current.textContent = `Year ${data.year} — ${data.filename} (${data.n_points} points)`;
+      current.textContent = `Year ${data.year}: ${data.filename} (${data.n_points} points)`;
     }
 
     // ETA calculation
@@ -1135,7 +1135,7 @@ async function loadReviewBatch() {
 async function selectImage(idx) {
   if (idx < 0 || idx >= images.length) return;
 
-  // Close out the previous frame's timer BEFORE swapping state — this is the
+  // Close out the previous frame's timer BEFORE swapping state: this is the
   // sample the rolling average should see.
   _timerRecordPrev();
 
@@ -1168,7 +1168,7 @@ async function selectImage(idx) {
 // ── Per-frame timer ──────────────────────────────────────────────
 // Logs time-per-frame to a rolling average (per session, not persisted).
 // The top-bar badge goes green at <= target, yellow up to 2x target, red beyond.
-// Pause: `P` or click the ⏸ button — freezes elapsed for the current frame
+// Pause: `P` or click the ⏸ button, which freezes elapsed for the current frame
 // AND keeps paused time out of the final recorded sample for this frame.
 const FRAME_TIMER_TARGET_S = 15.0;
 let _frameStartMs = 0;              // wall-clock when the timer started
@@ -1178,7 +1178,7 @@ let _frameTickInt = null;
 let _frameTimesSec = [];
 
 function _timerFmt(sec) {
-  if (!isFinite(sec)) return '—';
+  if (!isFinite(sec)) return '--';
   if (sec < 60) return sec.toFixed(1) + 's';
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   return `${m}m ${s}s`;
@@ -1203,8 +1203,8 @@ function _timerRender() {
   const avg = _frameTimesSec.length
     ? _frameTimesSec.reduce((a, b) => a + b, 0) / _frameTimesSec.length
     : NaN;
-  const nowStr = _frameStartMs > 0 ? _timerFmt(now) : '—';
-  const avgStr = isFinite(avg) ? _timerFmt(avg) : '—';
+  const nowStr = _frameStartMs > 0 ? _timerFmt(now) : '--';
+  const avgStr = isFinite(avg) ? _timerFmt(avg) : '--';
   const color = _timerColor(now);
   const avgColor = isFinite(avg) ? _timerColor(avg) : '#b0a7ab';
   const paused = _framePausedAtMs > 0;
@@ -1237,7 +1237,7 @@ function _timerTogglePause() {
     if (!_frameTickInt) _frameTickInt = setInterval(_timerRender, 250);
   } else {
     _framePausedAtMs = Date.now();
-    // Stop ticking while paused — saves CPU.
+    // Stop ticking while paused: saves CPU.
     if (_frameTickInt) { clearInterval(_frameTickInt); _frameTickInt = null; }
   }
   _timerRender();
@@ -1282,11 +1282,11 @@ async function scrapFrame() {
   const data = await res.json();
   if (!res.ok) { alert('Scrap failed: ' + (data.error || res.status)); return; }
 
-  setStatus(`Scrapped ${filename} — ${data.remaining} frames remaining`);
+  setStatus(`Scrapped ${filename}: ${data.remaining} frames remaining`);
   // Remove from in-memory list and advance
   images.splice(currentIdx, 1);
   if (images.length === 0) {
-    // No more to review — reload the review batch from server (may have exported ones)
+    // No more to review: reload the review batch from server (may have exported ones)
     await loadReviewBatch();
     if (!images.length) {
       showScreen('review');
@@ -1314,14 +1314,14 @@ function toggleAuxMode() {
   const wrapEl = document.getElementById('canvas-wrap');
   if (wrapEl) wrapEl.classList.toggle('aux-active', auxMode);
   setStatus(auxMode
-    ? 'AUX MODE — click on the image to log a side observation (L to exit)'
+    ? 'AUX MODE: click on the image to log a side observation (L to exit)'
     : 'Aux mode off');
 }
 
 async function promptAndSaveAux(x, y) {
   const code = (prompt('Species code for the side observation (e.g. SPO, FSH):', '') || '').trim();
   if (!code) return;
-  const notes = (prompt('Notes (optional — common name, count, behavior):', '') || '').trim();
+  const notes = (prompt('Notes (optional: common name, count, behavior):', '') || '').trim();
   if (!currentData || currentIdx < 0) return;
   const filename = images[currentIdx].filename;
   try {
@@ -1335,7 +1335,7 @@ async function promptAndSaveAux(x, y) {
       currentData.aux_points = currentData.aux_points || [];
       currentData.aux_points.push(data.point);
       render();
-      setStatus(`Aux logged: ${code}${notes ? ' — ' + notes : ''}`);
+      setStatus(`Aux logged: ${code}${notes ? ' (' + notes + ')' : ''}`);
     } else {
       setStatus('Aux save failed: ' + (data.error || 'unknown'));
     }
@@ -1374,7 +1374,7 @@ function setQuickLabel(idx) {
   highlightQuickBtn(idx);
   canvas.style.cursor = 'cell';
   const keyHint = idx === REVIEW_IDX ? 'R' : (idx + 1);
-  setStatus(`Quick-add: ${lbl.code}${lbl.name ? ' (' + lbl.name + ')' : ''} — click to place; tap ${keyHint} again to clear`);
+  setStatus(`Quick-add: ${lbl.code}${lbl.name ? ' (' + lbl.name + ')' : ''}. Click to place; tap ${keyHint} again to clear`);
   if (loupeEnabled) updateLoupeOverlay();
 }
 
@@ -1390,7 +1390,7 @@ let aKeyDown = false;
 let pendingAddIdx = -1; // index of newly added point awaiting category
 
 // Letter IDs are unbounded spreadsheet-style codes (A..Z, AA, AB..AZ, BA, BB..)
-// generated in pp_core.js — never run out, even past Z. nextAddLabel returns the
+// generated in pp_core.js: never run out, even past Z. nextAddLabel returns the
 // label AFTER the current MAX existing label on this frame (monotonic): freed
 // letters from deleted points are never reused, so new points always append to
 // the bottom of the alphabetical pane.
@@ -1712,7 +1712,7 @@ function render() {
       ctx.beginPath(); ctx.arc(pt.x, pt.y, 17, 0, Math.PI * 2);
       ctx.lineWidth = isSel ? 3.5 : 2.5;
       ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
-      // Letter ID — large + prominent; "REVIEW" trails it small.
+      // Letter ID: large + prominent; "REVIEW" trails it small.
       const lx = pt.x + 22, ly = pt.y + 9;
       ctx.font = 'bold 26px monospace';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.85)';
@@ -1750,7 +1750,7 @@ function render() {
       ctx.fillStyle = isSel ? SEL_COLOR : color;
       ctx.fill();
 
-      // Letter ID — large + prominent (this is the ID the reviewer assigns);
+      // Letter ID: large + prominent (this is the ID the reviewer assigns);
       // the species/non-target tag trails it small so the letter stays readable.
       const lbl = `${pt.label}`;
       const spp = pt.species_code || '';
@@ -1787,7 +1787,7 @@ function render() {
       ctx.lineWidth = isSel ? 3.5 : (refOnly ? 2 : 2.5);
       ctx.stroke();
 
-      // Circle around crosshair (skipped in reference mode — keeps the cue minimal)
+      // Circle around crosshair (skipped in reference mode: keeps the cue minimal)
       if (!refOnly) {
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, 18, 0, Math.PI * 2);
@@ -1834,7 +1834,7 @@ function render() {
     } // end else (OCR/CPC point)
   }
 
-  // ── Aux points (side observations) — not exported via SAM3/YOLO ──
+  // ── Aux points (side observations): not exported via SAM3/YOLO ──
   if (currentData && currentData.aux_points && currentData.aux_points.length) {
     for (const ap of currentData.aux_points) {
       ctx.beginPath();
@@ -1888,14 +1888,14 @@ function findPointAt(sx, sy) {
 // Click vs drag: we defer starting a pan until the cursor moves more than
 // PAN_THRESHOLD pixels. A mouseup before that threshold = plain click (deselect).
 const PAN_THRESHOLD = 4;
-// Press-and-hold (anywhere — over points or empty space) starts a PAN once the
+// Press-and-hold (anywhere, over points or empty space) starts a PAN once the
 // button has been held this long without moving past the threshold. A quicker
 // tap stays the normal place/select/delete action. This makes pan available in
 // every label state, including right on top of a point.
 const HOLD_PAN_MS = 220;
 let holdPanTimer = null;
 let pendingPan = null; // {startClientX, startClientY, startOffsetX, startOffsetY}
-// A press on a point that hasn't moved past PAN_THRESHOLD yet — resolved on
+// A press on a point that hasn't moved past PAN_THRESHOLD yet, resolved on
 // mouseup: a click on an already-selected point deletes it; a click on an
 // unselected point just selects it; moving past the threshold promotes to drag,
 // holding still past HOLD_PAN_MS promotes to a pan.
@@ -1918,8 +1918,8 @@ function _clearHoldPanTimer() {
   if (holdPanTimer) { clearTimeout(holdPanTimer); holdPanTimer = null; }
 }
 
-// Right-click on the canvas places a non-target prompt point (see below) —
-// disable the browser's default context menu so it doesn't steal the click.
+// Right-click on the canvas places a non-target prompt point (see below).
+// Disable the browser's default context menu so it doesn't steal the click.
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 canvas.addEventListener('mousedown', e => {
@@ -1947,14 +1947,14 @@ canvas.addEventListener('mousedown', e => {
   }
 
   // Sticky quick-add label armed + click: place a new point with that label.
-  // REVIEW is one of these labels (numKeyDown === REVIEW_IDX) — no special case.
+  // REVIEW is one of these labels (numKeyDown === REVIEW_IDX), no special case.
   if (e.button === 0 && numKeyDown !== null && currentData) {
     const {x, y} = screenToImage(sx, sy);
     addPointWithLabel(x, y, numKeyDown);
     return;
   }
 
-  // Aux mode + click: prompt + log a side observation. Not an SAM3 target —
+  // Aux mode + click: prompt + log a side observation. Not an SAM3 target,
   // stored in added_points.csv, never exported for training.
   if (e.button === 0 && auxMode && currentData) {
     const {x, y} = screenToImage(sx, sy);
@@ -2090,14 +2090,14 @@ canvas.addEventListener('mouseup', () => {
   if (pendingPoint) {
     // Click on a point without dragging. If it was already selected before this
     // press, delete it (click-the-point-you-just-made-to-remove-it). Otherwise
-    // it's now selected — leave it highlighted.
+    // it's now selected: leave it highlighted.
     const { idx, wasSelected } = pendingPoint;
     pendingPoint = null;
     if (wasSelected && currentData && currentData.points[idx]) {
       const delLabel = currentData.points[idx].label;
       currentData.points.splice(idx, 1);
       // splice() shifts every later index, so any stale pane multi-selection
-      // now points at the WRONG points — clear it (and re-render the pane).
+      // now points at the WRONG points: clear it (and re-render the pane).
       paneSelection.clear();
       selectedPoint = -1;
       hoverPoint = -1;
@@ -2208,7 +2208,7 @@ function updateLoupeOverlay() {
 }
 
 // ── Persisted user preferences (localStorage) ──
-// Stays across frames, sub-app relaunches, and exports — anything tied to
+// Stays across frames, sub-app relaunches, and exports: anything tied to
 // this browser origin. Use PREFS_KEY_v1 so we can version future changes.
 const PREFS_KEY = 'tcrmp_placepoints_prefs_v1';
 
@@ -2228,7 +2228,7 @@ function savePrefs() {
       autoCenter: autoCenter,
       loupeEnabled: loupeEnabled,
     }));
-  } catch (e) { /* ignore — private mode, quota, etc. */ }
+  } catch (e) { /* ignore: private mode, quota, etc. */ }
 }
 
 loadPrefs();
@@ -2293,13 +2293,13 @@ document.addEventListener('keydown', e => {
     }
   } else {
     // Popup NOT open: 1-N TAPS (not holds). When a sticky label is ARMED (quick-
-    // add drop mode) the tap switches/clears that sticky label for the NEXT click
-    // — it does NOT relabel the just-dropped (auto-selected) point. Only when no
+    // add drop mode) the tap switches/clears that sticky label for the NEXT click.
+    // It does NOT relabel the just-dropped (auto-selected) point. Only when no
     // sticky label is armed does a tap with a point SELECTED relabel it; with
     // nothing armed or selected it arms the sticky label. Numbers and R take the
     // same route; R alone is refused at the end of it by the 2026-09-06
     // expert-review lock. See applyQuickKey / PP.quickKeyAction.
-    // Auto-repeat fires keydown many times per second — ignore those so the
+    // Auto-repeat fires keydown many times per second. Ignore those so the
     // label doesn't flicker on/off.
     const num = parseInt(e.key);
     if (num >= 1 && num <= TARGET_LABELS.length) {
@@ -2318,7 +2318,7 @@ document.addEventListener('keydown', e => {
       e.preventDefault();
       if (e.shiftKey) { saveCurrentImage(); prevImage(); }
       else if (currentIdx >= images.length - 1) {
-        // End of batch — save + export. doExport handles the overlay.
+        // End of batch: save + export. doExport handles the overlay.
         saveCurrentImage().then(() => doExport());
       } else {
         saveCurrentImage(); nextImage();
@@ -2424,7 +2424,7 @@ document.addEventListener('keydown', e => {
         const delLabel = currentData.points[selectedPoint].label;
         currentData.points.splice(selectedPoint, 1);
         // splice() shifts every later index, so any stale pane multi-selection
-        // now points at the WRONG points — clear it (and re-render the pane).
+        // now points at the WRONG points: clear it (and re-render the pane).
         paneSelection.clear();
         selectedPoint = -1;
         sortedIndices = sortedPointIndices();
@@ -2436,14 +2436,14 @@ document.addEventListener('keydown', e => {
 });
 
 document.addEventListener('keyup', e => {
-  // A is still momentary (popup-opening shortcut) — release clears it.
+  // A is still momentary (popup-opening shortcut). Release clears it.
   if (e.key === 'a' || e.key === 'A') {
     aKeyDown = false;
     if (pendingAddIdx < 0 && numKeyDown === null) canvas.style.cursor = 'crosshair';
   }
-  // Number keys are STICKY now — do nothing on keyup. The label stays active
+  // Number keys are STICKY now: do nothing on keyup. The label stays active
   // until the user taps the same number again or taps a different one.
-  // K is also STICKY (toggle on keydown) — nothing to do on keyup.
+  // K is also STICKY (toggle on keydown): nothing to do on keyup.
 });
 
 // On window blur clear only the momentary A state; sticky quick-add stays.
@@ -2470,12 +2470,12 @@ const ORCHESTRATOR_URL = {{ (orchestrator_url or '')|tojson }};
 console.log('[orch] auto-boot script parsed, ORCHESTRATED=', ORCHESTRATED,
             'readyState=', document.readyState);
 
-// "Done — close & return to main menu": go back to the orchestrator if we know
+// "Done: close & return to main menu": go back to the orchestrator if we know
 // its URL; otherwise try to close the tab (works when the orchestrator opened
 // it). Falls back to a hint if the browser blocks window.close().
 async function doneAndExit() {
   // Await the save so the last frame's edits are flushed BEFORE we navigate /
-  // close the tab — otherwise the in-flight PUT is cancelled and the edits lost.
+  // close the tab: otherwise the in-flight PUT is cancelled and the edits lost.
   if (currentData && currentIdx >= 0) { try { await saveCurrentImage(); } catch (e) {} }
   if (ORCHESTRATOR_URL) { window.location.href = ORCHESTRATOR_URL; return; }
   window.close();
@@ -2496,14 +2496,14 @@ async function _orchAutoBoot() {
   } catch (e) {
     console.error('[orch] auto-boot error:', e);
     if (msg) msg.textContent = 'Auto-boot failed: ' + (e && e.message || e) +
-        ' — open the browser console for details.';
+        '. Open the browser console for details.';
   }
 }
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', _orchAutoBoot, {once: true});
 } else {
-  // DOM is already parsed — run immediately on next tick so the browser has
+  // DOM is already parsed. Run immediately on next tick so the browser has
   // a chance to paint the veil first.
   setTimeout(_orchAutoBoot, 0);
 }
@@ -2554,7 +2554,7 @@ function selectPointFromList(i, ev) {
     selectedPoint = i;          // keep the single-select cursor on the last touched
     renderPointList();
     render();
-    setStatus(`${paneSelection.size} point${paneSelection.size === 1 ? '' : 's'} selected — Del to delete the set`);
+    setStatus(`${paneSelection.size} point${paneSelection.size === 1 ? '' : 's'} selected (Del deletes the set)`);
     return;
   }
   paneSelection.clear();

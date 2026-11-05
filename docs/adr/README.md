@@ -1,6 +1,6 @@
-# Decision records: Reef Point Seg
+# Decision records: VEGA (module `reef_point_seg`)
 
-Last updated: 2026-09-21 (LO)
+Last updated: 2026-10-29 (LO)
 
 This folder holds the decision records (ADRs) for the `reef_point_seg` module. A record is written when a change establishes or reverses a design rule that had real alternatives, is hard to reverse, and would surprise a future reader. Platform-wide decisions go to `/mnt/rip/vicarius_drive/docs/adr/`, not here.
 

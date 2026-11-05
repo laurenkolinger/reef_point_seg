@@ -8,7 +8,7 @@ The rules for every agent live in `/mnt/rip/vicarius_drive/CLAUDE.md`. Read it w
 
 ## Git
 
-- Every git command: `git -C /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo ...`. Stage by explicit path; the working tree carries about 120 in-flight migration paths, and `git add -A` would sweep them in.
+- Every git command: `git -C /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo ...`. Stage by explicit path; the working tree stays large and dirty with in-flight work, and `git add -A` would sweep it in.
 - Every gh command: `gh -R laurenkolinger/reef_point_seg ...`.
 - Subagents do not commit in this clone. Write the files, verify, and report; Lauren commits from the working tree herself.
 

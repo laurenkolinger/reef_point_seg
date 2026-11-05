@@ -171,6 +171,10 @@ class _RecordingVic:
         self.ends.append({"id": parent_event_id, "step_name": step_name,
                           "status": status, "notes": notes})
 
+    def sidecars_for(self, *_a, **_k):
+        """No-op: this suite never reaches a real project directory to sidecar."""
+        return None
+
     def note(self, message, study=None):
         """Record a note."""
         self.notes.append(message)

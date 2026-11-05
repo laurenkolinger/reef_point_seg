@@ -1,0 +1,112 @@
+# Black-box profile for VEGA (reef_point_seg). Read by the vicarius-blackbox-api
+# launcher (/mnt/rip/vicarius_drive/vicarius/skills/vicarius-blackbox-api/reference.md).
+#
+# Isolation: config/pipeline.yaml hardcodes several production paths (the TCRMP
+# hopper supporting_data tree, the platform _METADATA tree, /mnt/tear, a second
+# conda env). The launcher's own config_copy mechanism overwrites the snapshot's
+# copy of pipeline.yaml in place, so orchestrator_config.py's default path
+# resolution (repo_root/config/pipeline.yaml, no env var needed) already reads the
+# redirected file.
+#   paths.supporting_data_dir, all_points_csv, master_codes_csv,
+#   duplicate_master_codes, cpc_all_dir, tcrmp_cvr_dir, model_weights_dir,
+#   sam3_conda_env                    -> {run}/data/... (unused by every route this
+#                                          kit covers; redirected only so the
+#                                          isolation pre-check never has to look at
+#                                          a real production path)
+#   paths.projects_dir                -> {run}/inprocess  (production is
+#                                          modules/reef_point_seg/inprocess; this is
+#                                          also the parent _standalone_root() derives
+#                                          from REPO_DIR, so the two stay in step the
+#                                          same way they do in production)
+#   paths.vicarius_root                -> {run}/root  (vicarius_bridge.py degrades to
+#                                          a no-op when this has no _logging/src
+#                                          under it, which it does not; confirmed by
+#                                          reading vicarius_bridge.py: a missing lib
+#                                          path only logs to stderr and disables
+#                                          event logging, it never raises)
+#   paths.vicarius_logging_lib          -> {run}/root/_logging/src  (see above)
+#   paths.review_dir                   -> {run}/data/review  (production is
+#                                          /mnt/tear/REVIEW_reefpointseg)
+#   VICARIUS_LOCKS_PATH                -> {run}/root/_METADATA/module_locks.json
+#                                          (a committed fixture with reef_point_seg
+#                                          explicitly unlocked, read fresh by
+#                                          lock_status.is_locked() on every request)
+#   VEGA_BACKEND_TOKEN_PATH             -> {run}/root/backend_token  (never read: the
+#                                          lock gate short circuits before this, since
+#                                          the fixture registry is always unlocked;
+#                                          redirected anyway so nothing in this
+#                                          instance can touch the real
+#                                          ~/.config/vicarius/vega_backend_token)
+# No `live` section: port 5050 is not running in production today and the kit never
+# starts it, so no test here is marked `live` and no --live run is ever made.
+module: reef_point_seg
+spec: blackbox/openapi.yaml
+tests: blackbox/tests
+fixtures: blackbox/fixtures
+
+start:
+  python: /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo/env/bin/python
+  command: ["{python}", "run_pipeline.py", "--port", "{port}"]
+  cwd: "{src}/scripts"
+  env:
+    TCRMP_CONFIG_PATH: "{run}/src/config/pipeline.yaml"
+    VICARIUS_LOCKS_PATH: "{run}/root/_METADATA/module_locks.json"
+    VEGA_BACKEND_TOKEN_PATH: "{run}/root/backend_token"
+    OMP_NUM_THREADS: "1"
+  ready: {path: /api/project/state, timeout_s: 60}
+
+config_copy:
+  from: config/pipeline.yaml
+  to: "{run}/src/config/pipeline.yaml"
+  set:
+    paths.supporting_data_dir: "{run}/data/supporting_data"
+    paths.projects_dir: "{run}/inprocess"
+    paths.all_points_csv: "{run}/data/supporting_data/all_points.csv"
+    paths.master_codes_csv: "{run}/data/supporting_data/tcrmp_species_codes.csv"
+    paths.duplicate_master_codes: ""
+    paths.cpc_all_dir: "{run}/data/supporting_data/cpc_all"
+    paths.tcrmp_cvr_dir: "{run}/data/supporting_data/TCRMP_CVR"
+    paths.model_weights_dir: "{run}/data/model_weights"
+    paths.sam3_conda_env: "{run}/data/unused_sam3_env"
+    paths.vicarius_root: "{run}/root"
+    paths.vicarius_logging_lib: "{run}/root/_logging/src"
+    paths.review_dir: "{run}/data/review"
+
+root_skeleton:
+  - {from: "{src}/blackbox/fixtures/platform/module_locks.json", to: _METADATA/module_locks.json}
+  - {from: "{src}/blackbox/fixtures/presets/bb_happy.yaml", to: "{run}/src/config/presets/__bb_happy.yaml"}
+  - {from: "{src}/blackbox/fixtures/presets/bb_malformed.yaml", to: "{run}/src/config/presets/__bb_malformed.yaml"}
+  - {from: "{src}/blackbox/fixtures/presets/bb_happy.yaml", to: "{run}/src/config/eval_presets/__bb_happy.yaml"}
+  - {from: "{src}/blackbox/fixtures/presets/bb_malformed.yaml", to: "{run}/src/config/eval_presets/__bb_malformed.yaml"}
+  - {from: "{src}/blackbox/fixtures/standalone/bb_source/data.yaml", to: "{run}/inprocess/_standalone/bb_source/data.yaml"}
+  - {from: "{src}/blackbox/fixtures/standalone/bb_source/all_images", to: "{run}/inprocess/_standalone/bb_source/all_images"}
+  - {from: "{src}/blackbox/fixtures/standalone/bb_source/all_labels", to: "{run}/inprocess/_standalone/bb_source/all_labels"}
+
+setup:
+  - "{run}/inprocess"
+  - "{run}/data/review"
+  - "{run}/root/_METADATA/logs"
+
+expose:
+  BLACKBOX_PROJECTS_DIR: "{run}/inprocess"
+  BLACKBOX_STANDALONE_SOURCE_DIR: "{run}/inprocess/_standalone/bb_source"
+  BLACKBOX_ROOT: "{run}/root"
+
+production:
+  guard:
+    - {path: /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/inprocess, depth: 2}
+    - {path: /mnt/rip/vicarius_drive/vicarius/_METADATA/module_locks.json, depth: 0}
+  forbidden_roots:
+    - /mnt/rip/vicarius_drive
+    - /mnt/tear
+    - /mnt/rip/driver_staging
+    - /mnt/rip/chain_build
+  readonly_allow:
+    - /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo/env
+    - /proc
+    - /sys
+    - /dev
+    - /run
+  report_dir: /mnt/rip/vicarius_drive/.superpowers/sdd/blackbox/reef_point_seg
+
+limits: {max_concurrent: 2, slot_wait_s: 300, test_timeout_s: 900}

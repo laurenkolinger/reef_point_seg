@@ -120,8 +120,10 @@ for pat in "${STALE_PATTERNS[@]}"; do
     done
 done
 
-# Free default ports too (catches anything else bound to them)
-for p in "$PORT" 5055 5065 5066 5070 5075 5080; do
+# Free default ports too (catches anything else bound to them). Never 5080:
+# VICAR Lab's server.py listens there, and this clone's annotator on it is
+# already stopped by its entry-script pattern above.
+for p in "$PORT" 5055 5065 5066 5070 5075; do
     pids=$(lsof -ti:"$p" 2>/dev/null || true)
     for pid in $pids; do
         kill "$pid" 2>/dev/null && echo "    killed pid $pid (port $p)" && KILLED=$((KILLED+1))
