@@ -503,6 +503,8 @@
 <script src="{{ base }}/static/matrix_cell.js?v={{ v }}"></script>
 <script src="{{ base }}/static/matrix_stats.js?v={{ v }}"></script>
 <script src="{{ base }}/static/matrix.js?v={{ v }}"></script>
+<!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
+<script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
 <script src="{{ shared }}/vega_tour_content.js?v={{ v }}"></script>
 <script src="{{ shared }}/vega_tour.js?v={{ v }}"></script>
 </body>

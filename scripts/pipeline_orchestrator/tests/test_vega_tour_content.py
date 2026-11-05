@@ -748,9 +748,38 @@ def test_engine_prose_and_prefix():
 def test_wiring_note():
     md = read(WIRING_MD)
     for needle in ("index.html", "module_launcher.html", "TCRMPclip_combinedAnnotate", "_matrix", "_labels", "_boxes",
-                   "vega_tour.css", "vega_tour.js", "vega_tour_content.js", "<link", "<script"):
+                   "vega_tour.css", "vega_tour.js", "vega_tour_content.js", "<link", "<script",
+                   "VEGA_TOUR_ADMIN", "admin", "tour=1"):
         check(needle in md, f"the wiring note names {needle}")
     check(EM_DASH not in md and EN_DASH not in md and not BANNED_WORD_RE.search(md), "the note keeps to the prose rules")
+
+
+def test_every_wired_template_exposes_the_admin_flag():
+    """T20261103-195450: the tour is unverified, so every page that loads
+    the engine must also set window.VEGA_TOUR_ADMIN before it, or the
+    engine's first read of the flag (at mount) sees nothing and the page
+    falls back to the Boxes page, module_launcher.html (the desktop
+    launcher, a harness file outside this module's own templates and not
+    checked here) carries the same line in a separate harness-side change;
+    not checked here since it is not a reef_point_seg template."""
+    checked = 0
+    for surface in ("orchestrator", "annotator", "matrix", "labels"):
+        wired_here = False
+        for path in SURFACE_TEMPLATES[surface]:
+            if not os.path.isfile(path):
+                continue
+            text = read(path)
+            if "vega_tour.js" not in text:
+                continue
+            wired_here = True
+            checked += 1
+            check("window.VEGA_TOUR_ADMIN" in text,
+                  f"{surface} template {path} loads the tour engine but never sets window.VEGA_TOUR_ADMIN")
+            if "window.VEGA_TOUR_ADMIN" in text and "vega_tour.js" in text:
+                check(text.index("window.VEGA_TOUR_ADMIN") < text.index("vega_tour.js"),
+                      f"{surface}: the admin flag must be set before the engine script tag that reads it")
+        check(wired_here, f"surface {surface!r} has no template in SURFACE_TEMPLATES that actually loads the tour")
+    check(checked >= 4, f"every one of the four in-module surfaces was checked, got {checked}")
 
 
 
@@ -790,6 +819,7 @@ def main():
         ("test_engine_has_no_forward_control", test_engine_has_no_forward_control),
         ("test_engine_prose_and_prefix", test_engine_prose_and_prefix),
         ("test_wiring_note", test_wiring_note),
+        ("test_every_wired_template_exposes_the_admin_flag", test_every_wired_template_exposes_the_admin_flag),
         ("test_the_callout_states_its_own_text_transform", test_the_callout_states_its_own_text_transform),
     ]:
         run_test(name, fn)

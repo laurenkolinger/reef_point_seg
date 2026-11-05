@@ -1008,6 +1008,37 @@ def test_render_via_blueprint():
         check(not os.path.exists(root), "temp inprocess root removed")
 
 
+def test_admin_gate_for_the_tour():
+    """T20261103-195450: the unverified guided tour mounts only in admin
+    mode. The matrix page reads the same ?admin=1 flag the orchestrator's
+    own index() does and exposes it to vega_tour.js as window.VEGA_TOUR_ADMIN,
+    fail-closed: a direct visit with no parameter, or an unrecognised value,
+    is not admin."""
+    from flask import Flask
+    from _matrix import make_blueprint
+
+    root = tempfile.mkdtemp(prefix="mx_ui_admin_")
+    try:
+        app = Flask(__name__)
+        app.register_blueprint(
+            make_blueprint(lambda: {"inprocess_root": root}, log_fn=lambda m: None,
+                           open_folder_fn=lambda p: (False, "stubbed")),
+            url_prefix="/matrix",
+        )
+        c = app.test_client()
+        off = c.get("/matrix/").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = false;" in off, "no ?admin= param renders the flag false")
+        wrong = c.get("/matrix/?admin=yes").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = false;" in wrong, "an unrecognised admin value still fails closed")
+        on = c.get("/matrix/?admin=1").data.decode("utf-8")
+        check("window.VEGA_TOUR_ADMIN = true;" in on, "?admin=1 renders the flag true")
+        flag_at = on.index("window.VEGA_TOUR_ADMIN")
+        engine_at = on.index("vega_tour.js")
+        check(flag_at < engine_at, "the flag is written before the tour engine script tag")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # ── 8. Task 7: Matrix tab (legend, filters, grid heads, name helpers) ──
 def test_task7_matrix_tab():
     main = _read(JS_FILES["matrix.js"])
@@ -1145,6 +1176,7 @@ def main():
     test_task6_training_rail()
     test_categories_node()
     test_render_via_blueprint()
+    test_admin_gate_for_the_tour()
     test_task7_matrix_tab()
     test_task7b_attention()
     test_task8_drawer()

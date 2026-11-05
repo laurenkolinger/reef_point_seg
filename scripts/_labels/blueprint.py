@@ -68,7 +68,11 @@ def make_blueprint(paths_provider, *, name='labels', log_fn=None):
         from flask import url_for
         static_base = url_for(f'{name}.static', filename='_')
         base = static_base.rsplit('/static/', 1)[0]
-        return render_template('labels/index.html', base=base, v=LABELS_ASSET_VERSION)
+        # Same admin flag the orchestrator's own index() reads: a direct
+        # visit with no parameter, or an unrecognised value, is not admin
+        # (T20261103-195450: the guided tour mounts only in admin mode).
+        admin = request.args.get('admin') == '1'
+        return render_template('labels/index.html', base=base, v=LABELS_ASSET_VERSION, admin=admin)
 
     # ── Section 1: Vocabulary ─────────────────────────────────────────
     @bp.route('/api/vocabulary')

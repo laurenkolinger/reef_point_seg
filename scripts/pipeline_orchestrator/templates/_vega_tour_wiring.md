@@ -30,6 +30,21 @@ both scripts at the end of the body so the page's own ids exist when the engine 
 puts a "Tutorial" button at the bottom right of every wired page and offers to resume when the
 tour was open the last time that window closed. Nothing else on the page changes.
 
+**The tour is unverified, so it mounts only in admin mode (2026-11-03, T20261103-195450, LO).**
+Immediately before the content script on every wired page, one more inline line:
+
+    <script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
+
+`admin` is the same boolean each page's own route already computes from `?admin=1`
+(`app.py`'s `index()` at the pipeline window, and the matching read added to `annotate_page()`,
+the matrix and labels blueprints' `index()`, and the annotator's `index()`), fail-closed the same
+way: a direct visit with no parameter, or an unrecognised value, is not admin. `vega_tour.js`'s
+`mount()` returns immediately when `window.VEGA_TOUR_ADMIN` is not `true`, before the chip, the
+resume offer or a handoff pickup; a page that never adds this line (the desktop launcher, until a
+harness-side change adds it) gets `undefined`, which fails closed the same way. A direct link can
+also open the tour at once with `?admin=1&tour=1`; `tour=1` is read strictly (nothing but the
+literal value `1` matches) and taken out of the address bar once read.
+
 Cache-bust pins follow each page's own convention (the orchestrator's `asset_version`, the matrix's
 `v`, and the hand-written `20260917-tour` on the labels page, the annotator and the launcher). The
 Bounding Boxes page takes the same hand-written pin when its lines are added.

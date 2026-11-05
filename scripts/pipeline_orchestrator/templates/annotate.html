@@ -56,6 +56,8 @@ function fail(m) { $('err').textContent = m; $('err').style.display = 'block'; $
 $('retry').onclick = start;
 start();
 </script>
+<!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
+<script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
 <script src="/static/vega_tour_content.js?v={{ asset_version }}"></script>
 <script src="/static/vega_tour.js?v={{ asset_version }}"></script>
 </body></html>

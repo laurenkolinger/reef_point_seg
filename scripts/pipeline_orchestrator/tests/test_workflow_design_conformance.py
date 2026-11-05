@@ -773,6 +773,40 @@ def test_other_tools_cluster_links_are_unaffected_by_admin():
         check(href in off and href in on, f"{name} ({href}) is present regardless of admin mode")
 
 
+def test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag():
+    """T20261103-195450: the unverified guided tour mounts only in admin
+    mode. window.VEGA_TOUR_ADMIN, read by static/vega_tour.js at mount, must
+    carry the exact same admin value index() computed from ?admin=1, fail
+    closed (an unrecognised value is not admin, exercised by every other
+    admin-gate test in this section already rendering admin=False as the
+    "off" case)."""
+    off = _render({}, admin=False)
+    on = _render({}, admin=True)
+    check("window.VEGA_TOUR_ADMIN = false;" in off, "admin=False renders the flag as false")
+    check("window.VEGA_TOUR_ADMIN = true;" in on, "admin=True renders the flag as true")
+    flag_at = on.index("window.VEGA_TOUR_ADMIN")
+    engine_at = on.index("vega_tour.js")
+    check(flag_at < engine_at, "the flag is written before the tour engine script tag reads it")
+
+
+def test_the_wordy_disclosure_summaries_were_trimmed():
+    """T20261103-195450: a menu, rail, step title or button label reads
+    about five words or fewer; the words it dropped still live in the
+    control's own tooltip, never silently lost."""
+    tpl = _read(_TPL)
+    check("Make points from scratch (run occasionally)" not in tpl,
+          "the from-scratch summary dropped its parenthetical")
+    check(">Make points from scratch</summary>" in tpl, "and reads short on its own")
+    check("occasional" in tpl, "the cadence moved into the tooltip instead of vanishing")
+    check("Why a label sometimes does not reach its target" not in tpl,
+          "the Step 3 disclosure summary was trimmed")
+    check(">Why a label misses its target</summary>" in tpl, "to its short form")
+    check("Advanced hyperparameters (augmentation, LR, loss weights)" not in tpl,
+          "the Step 6 advanced disclosure dropped its parenthetical")
+    check(re.search(r'<summary[^>]*>\s*Advanced hyperparameters\s*</summary>', tpl) is not None,
+          "the Step 6 advanced disclosure reads \"Advanced hyperparameters\" alone")
+
+
 # ── RELICS ──────────────────────────────────────────────────────────
 def test_the_expert_review_surface_left_nothing_behind():
     """The Expert Review I/O tile was permanently inert while its panel, its
@@ -848,6 +882,9 @@ if __name__ == "__main__":
     print("ADMIN GATE:")
     run(test_bounding_boxes_tool_is_hidden_outside_admin_mode)
     run(test_other_tools_cluster_links_are_unaffected_by_admin)
+    run(test_the_guided_tour_admin_flag_mirrors_the_page_admin_flag)
+    print("LABEL LENGTH AND COUNT WORDING (T20261103-195450, T20261103-195358):")
+    run(test_the_wordy_disclosure_summaries_were_trimmed)
     print("RELICS:")
     run(test_the_expert_review_surface_left_nothing_behind)
     run(test_dead_page_css_is_gone)

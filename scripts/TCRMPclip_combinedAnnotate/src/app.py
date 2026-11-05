@@ -1479,6 +1479,11 @@ def index():
                            orchestrator_url=_orchestrator_url(),
                            orchestrated=(bool(os.environ.get('TCRMP_INPUT_DIR'))
                                          or request.args.get('orchestrated') == '1'),
+                           # Same admin flag the orchestrator's own index() reads
+                           # (T20261103-195450: the guided tour mounts only in
+                           # admin mode). A direct visit with no parameter, or an
+                           # unrecognised value, is not admin.
+                           admin=(request.args.get('admin') == '1'),
                            session_mode=getattr(cfg, 'SESSION_MODE', 'configure'),
                            # Expert-review lock (2026-09-06): the page renders
                            # its tooltip from this one string, so the wording an

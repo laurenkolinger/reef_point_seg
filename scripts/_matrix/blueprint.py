@@ -136,7 +136,11 @@ def make_blueprint(paths_provider, *, name='matrix', log_fn=None, open_folder_fn
         # The app-level static endpoint (not this blueprint's own), where the
         # host serves the shared vicarius_workflow.css / vicarius_tooltips.js.
         shared = url_for('static', filename='_').rsplit('/_', 1)[0]
-        return render_template('matrix/index.html', base=base, shared=shared, v=MATRIX_ASSET_VERSION)
+        # Same admin flag the orchestrator's own index() reads: a direct
+        # visit with no parameter, or an unrecognised value, is not admin
+        # (T20261103-195450: the guided tour mounts only in admin mode).
+        admin = request.args.get('admin') == '1'
+        return render_template('matrix/index.html', base=base, shared=shared, v=MATRIX_ASSET_VERSION, admin=admin)
 
     # The whole matrix as JSON (the contract in builder.build_matrix).
     @bp.route('/api/data')

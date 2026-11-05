@@ -169,14 +169,17 @@ def test_task_select_is_inside_advanced():
 
     panel = tpl[tpl.index('id="panel-6"'):tpl.index('id="panel-7"')]
     # The panel's advanced disclosure: the <details> whose summary opens the
-    # augmentation / LR / loss-weight settings. Anchor on the SUMMARY text, not
-    # on the "Advanced hyperparameters" HTML comment that precedes it: the
-    # comment sits outside the tag, so anchoring there walks back to the
-    # previous details (the DDP explainer) and computes the wrong window.
-    # The bounds are then computed by matching nested details tags from the
-    # opening tag, so the window does not depend on where the control happens
-    # to sit: a control moved OUT lands outside [open_at, close_at) and fails.
-    adv_at = panel.index("Advanced hyperparameters (augmentation")
+    # augmentation / LR / loss-weight settings. Anchor on the SUMMARY's own
+    # tooltip text (T20261103-195450 trimmed the visible label to "Advanced
+    # hyperparameters" alone, which the "Advanced hyperparameters, collapsed
+    # by default" HTML comment just above the tag now matches too), not on
+    # the comment: the comment sits outside the tag, so anchoring there walks
+    # back to the previous details (the DDP explainer) and computes the wrong
+    # window. The bounds are then computed by matching nested details tags
+    # from the opening tag, so the window does not depend on where the
+    # control happens to sit: a control moved OUT lands outside
+    # [open_at, close_at) and fails.
+    adv_at = panel.index("Open the training task and subject, the augmentation")
     open_at = panel.rindex("<details", 0, adv_at)
     depth, cursor, close_at = 0, open_at, -1
     while cursor < len(panel):

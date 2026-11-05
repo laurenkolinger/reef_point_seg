@@ -9634,7 +9634,10 @@ def create_app():
 
     @app.route("/annotate")
     def annotate_page():
-        return render_template("annotate.html", asset_version=ASSET_VERSION)
+        # Same admin flag the main page reads at ~line 5053: a direct visit
+        # with no parameter, or an unrecognised value, is not admin.
+        admin = request.args.get("admin") == "1"
+        return render_template("annotate.html", asset_version=ASSET_VERSION, admin=admin)
 
     @app.route("/api/annotate/run", methods=["POST"])
     def annotate_run():

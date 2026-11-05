@@ -520,7 +520,7 @@
                 </div>
 
                 <details class="advanced">
-                    <summary title="Open the from-scratch path, which parses about 839 raw survey workbooks spanning 2001 to 2025 instead of reusing a point table. VEGA takes 2 to 5 minutes over them and writes about 2.3 million point rows and about 130 label codes.">Make points from scratch (run occasionally)</summary>
+                    <summary title="Open the occasional full-rebuild path, which parses about 839 raw survey workbooks spanning 2001 to 2025 instead of reusing a point table. VEGA takes 2 to 5 minutes over them and writes about 2.3 million point rows and about 130 label codes.">Make points from scratch</summary>
                     <div class="form-group">
                         {%- set t = "Type the folder holding the raw survey workbooks. VEGA reads every .xlsx below it, across all three historical layouts, into one point table and one label-code table." -%}
                         <div class="field-head">
@@ -690,7 +690,7 @@
                 </div>
 
                 <details class="advanced">
-                    <summary title="Open the three data reasons a label can finish under its instance target, and what the selection log says when one does.">Why a label sometimes does not reach its target</summary>
+                    <summary title="Open the three data reasons a label can finish under its instance target, and what the selection log says when one does.">Why a label misses its target</summary>
                     <ul>
                         <li><strong>Not enough frames exist.</strong> A rare label may appear in fewer frames than the target, so every available frame is taken and the count still falls short.</li>
                         <li><strong>Year range.</strong> Earliest year and Latest year shrink the pool. A label common only outside that window will be scarce inside it.</li>
@@ -1464,7 +1464,7 @@
                 <details style="margin-top:8px">
                     <summary style="cursor:pointer;color:var(--pink);font-weight:600;padding:6px 0"
                         title="Open the training task and subject, the augmentation, the learning-rate and the loss-weight settings. The defaults suit most runs.">
-                        Advanced hyperparameters (augmentation, LR, loss weights)
+                        Advanced hyperparameters
                     </summary>
 
                     <!-- Training task and subject. The two together are what choose a
@@ -2281,6 +2281,8 @@
 <script src="/static/orchestrator_runs.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_report.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_gallery.js?v={{ asset_version }}"></script>
+    <!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
+    <script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
     <script src="/static/vega_tour_content.js?v={{ asset_version }}"></script>
     <script src="/static/vega_tour.js?v={{ asset_version }}"></script>
 </body>
