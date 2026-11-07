@@ -109,6 +109,7 @@ step_defaults:
     valid_ratio: 0.2
     test_ratio: 0.1
     min_samples: 10
+    outlines_only: '1'
     model: yolo11m-seg.pt
     epochs: 500
     imgsz: 512

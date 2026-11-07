@@ -22,10 +22,29 @@ seed and fractions are what the run was given: on a transect holdout they
 reach no image, and on a rebuild they reach only images the manifest did not
 already pin. The fingerprint, not those numbers, says what is on disk.
 
-See scripts/TCRMPtrain_oceankindCV/tests/test_pinned_split.py and the task
-brief for the full rule set (manifest replay, legacy adoption, graceful
-degrade + auto-upgrade, pinned-random, min_samples, per-class train
-coverage, empty-train guard).
+Schema version 3 (2026-11-06) adds --outlines-only: "Train only on images
+with outlines" in the Train panel. When set, an image is written to its
+split only when at least one of its label lines names a class id that is
+kept (named in --include-classes, or else any class data.yaml names; see
+outline_class_ids) and not dropped by --min_samples or the per-class
+train-coverage rule (see images_with_outlines). When the flag would leave
+any split that had pins empty, the run stops before writing and names the
+cause (outlines_only_refusal). pinned still records the full frozen
+assignment of every source image exactly as without the flag, so a pin
+never moves between runs and the Refine loop's held-out guard still sees
+every held-out frame; the new left_out table ({basename: split}) names the
+pinned images that were judged out instead of written, and counts and
+split_fingerprint are computed over the images actually written (pinned
+minus left_out), so two runs that differ only in this flag never read as
+the same split. outlines_only (bool) records whether the flag was set. The
+flag never changes which images are assigned a split in the first place:
+only which of the assigned images are written to disk.
+
+See scripts/TCRMPtrain_oceankindCV/tests/test_pinned_split.py and
+tests/test_pinned_split_outlines_only.py, and the task brief, for the full
+rule set (manifest replay, legacy adoption, graceful degrade +
+auto-upgrade, pinned-random, min_samples, per-class train coverage,
+empty-train guard, outlines-only filtering).
 
 Run: env/bin/python scripts/TCRMPtrain_oceankindCV/src/pinned_split.py --src <export> --out <step6_dir>/dataset
 """
@@ -82,10 +101,13 @@ def parse_transect(basename):
 
 # Version of the split_manifest.json this tool writes. Version 2 (2026-09-04)
 # added seed, valid_frac, test_frac, split_fingerprint,
-# split_fingerprint_scheme and counts. A version 1 manifest is still read and
-# its pins still replayed; detect_dataset.read_split_record reports it as not
-# recorded.
-SCHEMA_VERSION = 2
+# split_fingerprint_scheme and counts. Version 3 (2026-11-06) added
+# outlines_only and left_out: when --outlines-only leaves pinned images
+# unwritten, counts and split_fingerprint cover the images actually
+# written, not the full pinned assignment. A version 1 or 2 manifest is
+# still read and its pins still replayed; detect_dataset.read_split_record
+# reports a version 1 manifest as not recorded.
+SCHEMA_VERSION = 3
 
 # The three split names, in the order the dataset folders are written.
 SPLIT_NAMES = ('train', 'valid', 'test')
@@ -98,6 +120,11 @@ MANIFEST_NAME = 'split_manifest.json'
 # replayed (detect_dataset.py writes "lab-random" for its own datasets, which
 # this tool never reads). A manifest with no holdout_mode replays as transect.
 HOLDOUT_MODES = ('transect', 'transect-degraded', 'pinned-random', 'adopted-random')
+
+# The placeholder name the annotator writes into data.yaml for a label nobody
+# named, compared lower-case. A class carrying it is not a named class, so its
+# lines never count as outlines under --outlines-only.
+UNNAMED_CLASS_NAME = '(unnamed)'
 
 
 def arg_parse(argv: list[str] | None = None) -> argparse.Namespace:
@@ -116,6 +143,8 @@ def arg_parse(argv: list[str] | None = None) -> argparse.Namespace:
                          help='Minimum number of TRAIN-split labeled images per class')
     parser.add_argument('--include-classes', dest='include_classes', default=None, type=str,
                          help='Comma-separated list of class IDs to keep (default: all)')
+    parser.add_argument('--outlines-only', dest='outlines_only', action='store_true',
+                         help='Keep only images with at least one outline of a kept class, in every split.')
     parser.add_argument('--holdout-mode', dest='holdout_mode', default='transect',
                          choices=['transect', 'pinned-random'],
                          help='Fresh-split policy (ignored once a manifest exists)')
@@ -397,31 +426,39 @@ def assign_degrade_random(images, valid_frac, test_frac, seed):
 
 def build_manifest(holdout_mode: str, val_transects: set[int], test_transects: set[int],
                    pins: dict[str, str], *, seed: str, valid_frac: float, test_frac: float,
-                   degrade_warning: str | None = None, created_at: str | None = None) -> dict:
+                   degrade_warning: str | None = None, created_at: str | None = None,
+                   outlines_only: bool = False, left_out: dict[str, str] | None = None) -> dict:
     """The split_manifest.json document for a finished assignment.
 
     Parameters: holdout_mode, the policy that produced the assignment
     (transect, transect-degraded, pinned-random or adopted-random);
     val_transects and test_transects, the transect numbers the run treats as
-    validation and test; pins, {basename: split} exactly as written to disk;
-    seed, the --rand value as a non-empty string; valid_frac and test_frac,
-    the --valid and --test values, recorded as given (they reach only images
-    assigned by a random draw in this run); degrade_warning, the text of a
-    degraded holdout, or None; created_at, the timestamp of the first
-    manifest, kept across rebuilds, or None for a fresh one.
+    validation and test; pins, {basename: split}, the FULL frozen assignment
+    of every source image, unaffected by --outlines-only: pins never move
+    because of the flag; seed, the --rand value as a non-empty string;
+    valid_frac and test_frac, the --valid and --test values, recorded as
+    given (they reach only images assigned by a random draw in this run);
+    degrade_warning, the text of a degraded holdout, or None; created_at, the
+    timestamp of the first manifest, kept across rebuilds, or None for a
+    fresh one; outlines_only, whether --outlines-only was set on this run;
+    left_out, {basename: split} naming the pinned images --outlines-only left
+    unwritten, or None/{} when the flag is off or nothing was left out.
 
-    Returns the document: every version 1 key unchanged, plus the version 2
-    record (seed, valid_frac, test_frac, split_fingerprint,
-    split_fingerprint_scheme, counts). Raises TypeError for a seed that is
-    not a string, ValueError for an empty seed, a bad fraction or a pin
-    outside SPLIT_NAMES.
+    Returns the document: every version 1 and 2 key, where ``pinned`` always
+    carries every source image and ``counts`` and ``split_fingerprint`` are
+    computed over the images actually written (``pinned`` minus
+    ``left_out``), plus the version 3 record (outlines_only, left_out).
+    Raises TypeError for a seed that is not a string, ValueError for an empty
+    seed, a bad fraction or a pin outside SPLIT_NAMES.
     """
     if not isinstance(seed, str):
         raise TypeError(f"seed must be recorded as a string, got {type(seed).__name__}")
     if not seed.strip():
         raise ValueError("seed must be a non-empty string")
     validate_fractions(valid_frac, test_frac)
-    fingerprint = split_fingerprint(pins)
+    left_out_sorted = dict(sorted((left_out or {}).items()))
+    written_pins = {name: split for name, split in pins.items() if name not in left_out_sorted}
+    fingerprint = split_fingerprint(written_pins)
     now = ast_now()
     m = {
         'schema_version': SCHEMA_VERSION,
@@ -433,9 +470,11 @@ def build_manifest(holdout_mode: str, val_transects: set[int], test_transects: s
         'seed': seed,
         'valid_frac': float(valid_frac),
         'test_frac': float(test_frac),
+        'outlines_only': bool(outlines_only),
+        'left_out': left_out_sorted,
         'split_fingerprint': fingerprint,
         'split_fingerprint_scheme': SPLIT_FINGERPRINT_SCHEME,
-        'counts': {s: sum(1 for v in pins.values() if v == s) for s in SPLIT_NAMES},
+        'counts': {s: sum(1 for v in written_pins.values() if v == s) for s in SPLIT_NAMES},
         'pinned': dict(sorted(pins.items())),
     }
     if degrade_warning:
@@ -581,6 +620,134 @@ def apply_min_samples_and_coverage(pins: dict[str, str], label_dir: str, min_sam
     return dropped, warnings
 
 
+def _is_named_class(name) -> bool:
+    """True when a data.yaml class name is a real name: not None, not blank,
+    and not the "(unnamed)" placeholder the annotator writes for a label
+    nobody named (the same rule the orchestrator's _step6_is_unnamed_class
+    applies before it forwards --include-classes)."""
+    if name is None:
+        return False
+    text = str(name).strip()
+    return bool(text) and text.lower() != UNNAMED_CLASS_NAME
+
+
+def outline_class_ids(include_set: set[int] | None, original_names: dict | None) -> set[int] | None:
+    """The class ids whose lines count as outlines for --outlines-only.
+
+    Parameters: include_set, the --include-classes ids, or None; original_names,
+    data.yaml's {class_id: name}, or None when the export has no readable
+    data.yaml.
+
+    Returns include_set when one was given; otherwise every named class id in
+    original_names, so a line naming a class data.yaml does not declare (a
+    stray -1, say) or one it leaves unnamed never keeps an image; None (any
+    class id counts) only when there is no data.yaml to read names from.
+    """
+    if include_set is not None:
+        return set(include_set)
+    if not original_names or not isinstance(original_names, dict):
+        return None
+    named = set()
+    for cid, name in original_names.items():
+        try:
+            key = int(cid)
+        except (TypeError, ValueError):
+            continue
+        if _is_named_class(name):
+            named.add(key)
+    return named
+
+
+def outlines_only_refusal(pins: dict[str, str], left_out: dict[str, str],
+                          kept_without_drop: set[str], dropped_ids: set[int],
+                          original_names: dict | None, min_samples: int, holdout_mode: str,
+                          val_transects: set[int], test_transects: set[int]) -> str:
+    """The reason --outlines-only cannot build this split, or '' when it can.
+
+    The filter must leave at least one image in every split that had pins:
+    an empty train split has nothing to learn from, and an empty validation
+    or test split stops Ultralytics with "No images found" when training or
+    Evaluate starts. The message names the real cause. When the split would
+    keep images but for the classes apply_min_samples_and_coverage dropped
+    (too few train images under Min samples per class, or none at all), it
+    names those classes and Min samples per class, since unticking the box
+    would then train on images whose labels were all stripped. Otherwise no
+    image of that split carries an outline of a ticked class.
+
+    Parameters: pins, the full assignment; left_out, the pinned images the
+    filter leaves out; kept_without_drop, the images that would keep an
+    outline if no class were dropped (images_with_outlines with an empty
+    dropped set); dropped_ids and original_names, as for
+    apply_min_samples_and_coverage; min_samples, the --min_samples value;
+    holdout_mode, the policy that produced pins; val_transects and
+    test_transects, the holdout transects (named only in transect mode).
+
+    Returns the refusal message, or '' when every split that had pins keeps
+    at least one image.
+    """
+    box = '"Train only on images with outlines"'
+    for split, label in (('train', 'train'), ('valid', 'validation'), ('test', 'test')):
+        n_pinned = sum(1 for s in pins.values() if s == split)
+        n_left = sum(1 for s in left_out.values() if s == split)
+        if n_pinned == 0 or n_pinned > n_left:
+            continue
+        where = ''
+        if holdout_mode == 'transect' and split != 'train':
+            transects = sorted(val_transects if split == 'valid' else test_transects)
+            where = ' on transect ' + ', '.join(str(t) for t in transects)
+        emptied_by_drop = any(s == split and img in kept_without_drop for img, s in pins.items())
+        if emptied_by_drop:
+            names = ', '.join(str((original_names or {}).get(cid, cid)) for cid in sorted(dropped_ids))
+            return (f"{box} leaves the {label} split{where} empty, because the run drops {names}, "
+                    f"which have too few train images (Min samples per class is {min_samples}); "
+                    "lower Min samples per class, or outline more train images of those classes.")
+        if split == 'train':
+            return (f"{box} leaves no train image: no train image has an outline of a ticked "
+                    "class. Untick that box or tick more classes in the class picker.")
+        return (f"{box} leaves the {label} split empty: none of its {n_pinned} image(s){where} "
+                "has an outline of a ticked class. Outline at least one of those images, or "
+                "untick the box.")
+    return ''
+
+
+def images_with_outlines(pins: dict[str, str], label_dir: str, include_set: set[int] | None,
+                         dropped_ids: set[int]) -> set[str]:
+    """Basenames among ``pins`` that carry at least one outline of a class
+    this run keeps, for --outlines-only ("Train only on images with
+    outlines").
+
+    An image is kept when at least one line of its label file names a class
+    id that is in ``include_set`` (or any class id when ``include_set`` is
+    None) and not in ``dropped_ids``. A missing label file, an empty one, and
+    one whose every line names an excluded or dropped class all leave the
+    image out. A line whose first field is not a class id is skipped (see
+    label_line_classes, which reports it) and the image is judged on its
+    remaining lines. Each label file is read once.
+
+    Parameters: pins, {basename: split} for every pinned image, any split;
+    label_dir, the folder holding each image's <stem>.txt; include_set, the
+    class ids that count as outlines (main passes outline_class_ids: the
+    --include-classes ids, else every named class in data.yaml), or None to
+    count any class id; dropped_ids, the class ids
+    apply_min_samples_and_coverage dropped from training (--min_samples or
+    zero train coverage).
+
+    Returns the subset of pins.keys() that keep at least one qualifying
+    outline; the rest are left out of every split by write_dataset.
+    """
+    kept = set()
+    for img in pins:
+        classes = label_line_classes(label_path_for(img, label_dir))
+        for cid in classes:
+            if include_set is not None and cid not in include_set:
+                continue
+            if cid in dropped_ids:
+                continue
+            kept.add(img)
+            break
+    return kept
+
+
 def create_data_yaml(write_dir, path_for_yaml, original_names, dropped_ids, include_set):
     """Write data.yaml/test.yaml into `write_dir` (the tmp build dir), but
     stamp `path:` as `path_for_yaml` (the FINAL out_dir the files get
@@ -645,14 +812,22 @@ def copy_label_filtered(src_path: str, dst_path: str, include_set: set[int] | No
 
 
 def write_dataset(tmp_dir: str, pins: dict[str, str], image_dir: str, label_dir: str,
-                  include_set: set[int] | None, dropped_ids: set[int]) -> None:
+                  include_set: set[int] | None, dropped_ids: set[int],
+                  left_out: dict[str, str] | None = None) -> None:
     """Place every pinned image and its filtered label file under
     <tmp_dir>/<split>/images and labels; an image missing from ``image_dir``
-    is skipped."""
+    is skipped, and a basename in ``left_out`` (--outlines-only's verdict:
+    the pinned images that carry no outline of a kept class) is skipped too,
+    in whichever split it is pinned to. ``left_out`` is {} when the flag is
+    off, so every pinned image is written exactly as before the flag
+    existed."""
+    left_out = left_out or {}
     for split in SPLIT_NAMES:
         os.makedirs(os.path.join(tmp_dir, split, 'images'), exist_ok=True)
         os.makedirs(os.path.join(tmp_dir, split, 'labels'), exist_ok=True)
     for img, split in sorted(pins.items()):
+        if img in left_out:
+            continue
         src_img = os.path.join(image_dir, img)
         if not os.path.exists(src_img):
             continue
@@ -782,6 +957,25 @@ def main(argv: list[str] | None = None) -> int:
     for w in cov_warnings:
         print(f"WARNING: {w}")
 
+    # --outlines-only ("Train only on images with outlines"): decide which
+    # pinned images carry no outline of a kept class and so are left out of
+    # every split. Pins themselves never move; only what gets written
+    # changes. Rule 6b: hard-fail, before anything is written, when the
+    # filter leaves any split that had pins empty.
+    left_out: dict[str, str] = {}
+    if args.outlines_only:
+        allowed_ids = outline_class_ids(include_set, original_names)
+        kept_images = images_with_outlines(pins, label_dir, allowed_ids, dropped_ids)
+        left_out = {img: split for img, split in pins.items() if img not in kept_images}
+        kept_without_drop = (images_with_outlines(pins, label_dir, allowed_ids, set())
+                             if dropped_ids else kept_images)
+        refusal = outlines_only_refusal(pins, left_out, kept_without_drop, dropped_ids,
+                                        original_names, args.min_samples, holdout_mode,
+                                        val_transects, test_transects)
+        if refusal:
+            print(f"ERROR: {refusal}")
+            sys.exit(2)
+
     # Never write a partial dataset: build in a tmp dir, then rename into place.
     try:
         os.makedirs(out_dir, exist_ok=True)
@@ -790,12 +984,13 @@ def main(argv: list[str] | None = None) -> int:
         raise OSError(f"cannot create the dataset folder {out_dir} or a build folder inside it "
                       f"({e}); check that the folder exists and is writable") from e
     try:
-        write_dataset(tmp_dir, pins, image_dir, label_dir, include_set, dropped_ids)
+        write_dataset(tmp_dir, pins, image_dir, label_dir, include_set, dropped_ids, left_out)
         data_yaml = create_data_yaml(tmp_dir, out_dir, original_names, dropped_ids, include_set)
 
         manifest_out = build_manifest(holdout_mode, val_transects, test_transects, pins,
                                        seed=seed, valid_frac=args.valid, test_frac=args.test,
-                                       degrade_warning=degrade_warning, created_at=created_at)
+                                       degrade_warning=degrade_warning, created_at=created_at,
+                                       outlines_only=args.outlines_only, left_out=left_out)
         with open(os.path.join(tmp_dir, MANIFEST_NAME), 'w', encoding='utf-8') as f:
             json.dump(manifest_out, f, indent=2, sort_keys=False)
             f.write('\n')
@@ -813,10 +1008,19 @@ def main(argv: list[str] | None = None) -> int:
         if os.path.isdir(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    print(f"[pinned_split] holdout_mode={holdout_mode} train={n_train} valid={n_valid} test={n_test} "
+    # The counts written to disk, which equal the pinned counts unless
+    # --outlines-only left images out (the line below then says how many).
+    written = manifest_out['counts']
+    print(f"[pinned_split] holdout_mode={holdout_mode} train={written['train']} "
+          f"valid={written['valid']} test={written['test']} "
           f"seed={seed} split_fingerprint={manifest_out['split_fingerprint']}")
     if dropped_ids:
         print(f"[pinned_split] classes dropped from training: {sorted(dropped_ids)}")
+    if args.outlines_only:
+        left_out_counts = {s: sum(1 for v in left_out.values() if v == s) for s in SPLIT_NAMES}
+        print(f"[pinned_split] outlines-only: left out {left_out_counts['train']} train, "
+              f"{left_out_counts['valid']} valid, {left_out_counts['test']} test image(s) "
+              f"with no outline of a kept class")
     print(f"[pinned_split] wrote {out_dir}/data.yaml, test.yaml, split_manifest.json")
     return 0
 

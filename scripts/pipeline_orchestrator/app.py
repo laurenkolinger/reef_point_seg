@@ -6,6 +6,8 @@ import os
 import re
 import sys
 import csv
+import io
+import contextlib
 import json
 import glob
 import time
@@ -91,7 +93,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261017-cardrows"
+ASSET_VERSION = "20261106-outlinesonly"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -3899,6 +3901,39 @@ def _step6_fraction(cfg, key, label):
         return None, f"{label} must be a number between 0 and 1 (got {raw!r})"
 
 
+def _step6_outlines_only_flag(value, field_label="Train only on images with outlines"):
+    """True/False for the "Train only on images with outlines" box, or an
+    error naming the field (D1, D12 of the 2026-11-06 outlines-only plan).
+
+    Accepts "1", "0", 1, 0, True or False; None or "" (an absent or blank
+    field, the shape of an older saved config) reads as the panel's
+    default, ticked. Any other value is refused rather than silently
+    treated as ticked or unticked, since a typo here would train on the
+    wrong set of images. Checked by isinstance rather than set membership,
+    so an unhashable value (a list, a dict) is refused instead of raising.
+
+    Parameters:
+        value: the raw value from a saved config or a query string.
+        field_label: the control name an error message carries.
+    Returns:
+        (flag, error): flag is True or False when value parses; error is ''
+        on success, else a message naming field_label and the bad value.
+    """
+    if value is None or value == "":
+        return True, ""
+    if isinstance(value, bool):
+        return value, ""
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value), ""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped == "1":
+            return True, ""
+        if stripped == "0":
+            return False, ""
+    return None, f'{field_label} must be "1" or "0" (got {value!r})'
+
+
 # ---------------------------------------------------------------------------
 # Step 6 training-data summary (spec 2026-09-21-vega-starting-model-and-
 # training-data-design.md section 7). GET /api/step/6/source_summary reads
@@ -4036,6 +4071,26 @@ def _step6_summary_include_ids(request_args):
     return (include_ids or None), ""
 
 
+def _step6_summary_min_samples(request_args):
+    """The Min samples per class value the summary route previews with.
+
+    Parameters:
+        request_args: the request's query string (any mapping with .get).
+    Returns:
+        (min_samples, error): None when the query names none (the drop is
+        then not modelled, the route's behaviour before the panel began
+        sending the field; the panel always sends it); error is '' unless a
+        present value is not a whole number of 0 or more.
+    """
+    raw = request_args.get("min_samples")
+    if raw is None or str(raw).strip() == "":
+        return None, ""
+    text = str(raw).strip()
+    if not re.fullmatch(r"\d+", text):
+        return None, f"Min samples per class must be a whole number of 0 or more (got {raw!r})"
+    return int(text), ""
+
+
 def _step6_summary_fraction(request_args, key, label, default):
     """A held-out fraction from the summary route's query string.
 
@@ -4115,39 +4170,108 @@ def _step6_outline_label_lines(labels_dir, basename, wanted_ids):
     return n
 
 
-def _step6_outline_counts(src_dir, include_ids):
-    """Per-image included-label counts for an outline source (a segmentation
-    export, composite export or Annotate Images session).
+def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=frozenset()):
+    """Per-image outline counts for an outline source (a segmentation
+    export, composite export or Annotate Images session), counted the way
+    the pinned splitter decides what to write.
 
-    An image counts only when it carries at least one label line of an
-    included class (design section 7's counting rule), so a frame with no
-    matching label is left out of both the image count and the split preview
-    below, the same way a fully unlabeled frame never enters a training run
-    that only reads all_labels/.
+    A line counts as an outline when its class is a named class in the
+    source's data.yaml, is ticked (include_ids, every named class when
+    None), and is not among dropped_ids (the classes Min samples per class
+    drops at Start Training). With outlines_only=True (the panel's default,
+    "Train only on images with outlines" ticked) an image counts only when
+    it carries at least one such line, matching the splitter, which leaves
+    every other image out of train, validation and test alike. With
+    outlines_only=False every image under all_images/ counts, one with no
+    outline entering counted with 0, because the splitter then keeps it as a
+    background example. A source whose data.yaml names no class counts any
+    integer class id, as the splitter does when it has no names to read.
 
     Parameters:
         src_dir: a validated outline source directory.
-        include_ids: a set of class ids to count, or None for every named
-            class.
+        include_ids: a set of ticked class ids, or None for every named class.
+        outlines_only: see above; default True.
+        dropped_ids: class ids Min samples per class drops; default none.
     Returns:
-        (counted, n_labels, n_classes): counted is {basename: n_lines} for
-        every qualifying image; n_labels is the sum of those lines; n_classes
-        is how many named classes the count covers.
+        (counted, n_labels, n_classes, n_no_outline, all_basenames): counted
+        is {basename: n_lines} for every counted image; n_labels is the sum
+        of outline lines across all_images/; n_classes is how many named,
+        ticked classes survive dropped_ids; n_no_outline is how many images
+        under all_images/ carry no outline, counted the same way whichever
+        way outlines_only is set; all_basenames is every image under
+        all_images/, sorted, which the split preview needs because the
+        splitter decides its holdout over every image.
     """
-    n_classes = len(_step6_summary_class_names(src_dir, include_ids))
+    named = _step6_summary_class_names(src_dir, include_ids)
+    kept_names = {cid: nm for cid, nm in named.items() if cid not in dropped_ids}
+    if kept_names or named:
+        wanted_ids = set(kept_names)
+    elif include_ids is not None:
+        wanted_ids = set(include_ids) - set(dropped_ids)
+    else:
+        wanted_ids = None
     images_dir = os.path.join(src_dir, "all_images")
     labels_dir = os.path.join(src_dir, "all_labels")
     try:
-        basenames = sorted(os.listdir(images_dir))
+        all_basenames = sorted(os.listdir(images_dir))
     except OSError:
-        basenames = []
-    counted, n_labels = {}, 0
-    for bn in basenames:
-        n = _step6_outline_label_lines(labels_dir, bn, include_ids)
-        if n:
+        all_basenames = []
+    counted, n_labels, n_no_outline = {}, 0, 0
+    for bn in all_basenames:
+        n = _step6_outline_label_lines(labels_dir, bn, wanted_ids)
+        n_labels += n
+        if not n:
+            n_no_outline += 1
+        if n or not outlines_only:
             counted[bn] = n
-            n_labels += n
-    return counted, n_labels, n_classes
+    return counted, n_labels, len(kept_names), n_no_outline, all_basenames
+
+
+def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
+    """The classes Min samples per class would drop at Start Training, and a
+    warning naming them, for the Train panel's preview.
+
+    Replays pinned_split.apply_min_samples_and_coverage (the splitter's own
+    rule: a class whose images in the train split number fewer than
+    min_samples, or that has no train image at all, is dropped) over the
+    split the real run would draw: the transect pins when the holdout is
+    frozen and the source has images on both holdout transects, otherwise
+    every image counted as train, which is how the random splitter counts
+    and an upper bound for a degraded holdout. Read only; the splitter's
+    console lines are swallowed.
+
+    Parameters:
+        src_dir: a validated outline source directory.
+        include_ids: a set of ticked class ids, or None for every named class.
+        pin_split: True when Holdout split is ticked.
+        min_samples: the Min samples per class value, or None when the
+            caller sent none (nothing is modelled).
+    Returns:
+        (dropped_ids, warning): the class ids dropped, and '' or one sentence
+        naming them by full name.
+    """
+    named = _step6_summary_class_names(src_dir, include_ids)
+    if not named or not min_samples:
+        return frozenset(), ""
+    try:
+        all_basenames = sorted(os.listdir(os.path.join(src_dir, "all_images")))
+    except OSError:
+        return frozenset(), ""
+    pins = {bn: "train" for bn in all_basenames}
+    if pin_split:
+        transect_pins = _step6_transect_pins(all_basenames)
+        held = set(transect_pins.values())
+        if "valid" in held and "test" in held:
+            pins = transect_pins
+    ps = _load_pinned_split()
+    with contextlib.redirect_stdout(io.StringIO()):
+        dropped, _ = ps.apply_min_samples_and_coverage(
+            pins, os.path.join(src_dir, "all_labels"), min_samples, set(named), named)
+    if not dropped:
+        return frozenset(), ""
+    dropped_names = ", ".join(str(named.get(cid, cid)) for cid in sorted(dropped))
+    return frozenset(dropped), (f"Min samples per class ({min_samples}) drops {dropped_names}: "
+                                "too few training images, so the run leaves those outlines out.")
 
 
 def _step6_random_counts(n_images, valid_ratio, test_ratio):
@@ -4185,10 +4309,17 @@ def _step6_transect_pins(basenames):
     return pins
 
 
-def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio, step6_dir=""):
+def _step6_outline_split(all_basenames, counted_basenames, pin_split, valid_ratio, test_ratio,
+                         step6_dir="", outlines_only=True, counted_without_drop=None):
     """The split preview for an outline source.
 
+    The holdout is decided over every image under all_images/, as
+    pinned_split.py decides it before "Train only on images with outlines"
+    filters anything, and the counts are then taken over the counted images
+    only, so the preview and the real run agree on both.
+
     Parameters:
+        all_basenames: every image in the source.
         counted_basenames: the images the Pictures line counts.
         pin_split: True for the panel's default (Holdout split ticked,
             TCRMP_STEP6_PIN_SPLIT=1: transect holdout), False for the legacy
@@ -4201,39 +4332,63 @@ def _step6_outline_split(counted_basenames, pin_split, valid_ratio, test_ratio, 
             transects, the real run would auto-upgrade it
             (pinned_split.can_auto_upgrade) and re-draw every photo into the
             clean transect split; the warning says so before that happens.
+        outlines_only: True when "Train only on images with outlines" is
+            ticked; a transect split whose validation or test images all
+            lack an outline then makes Start Training stop, and the warning
+            says so.
+        counted_without_drop: the images that would count if Min samples
+            per class dropped no class, or None when it drops none. A
+            holdout split that is empty only because of the drop gets a
+            warning naming Min samples per class instead of asking for
+            outlines that already exist.
     Returns:
         (rule, n_train, n_valid, n_test, warning): rule is "transect" or
-        "random"; warning is '' unless a transect split degrades because the
-        source carries no transect-5 or no transect-6 image, in which case it
-        names the fallback, replaying main()'s own degrade check in
-        pinned_split.py without writing anything; or unless step6_dir's own
-        manifest is still transect-degraded and would auto-upgrade, in which
-        case it names that instead.
+        "random"; warning is '' or one or more sentences: the degrade to a
+        random holdout when the source has no transect-5 or transect-6
+        image, the auto-upgrade of a degraded manifest, or the stop when the
+        outline filter would empty a holdout split.
     """
     n_images = len(counted_basenames)
     if not pin_split:
         n_train, n_valid, n_test = _step6_random_counts(n_images, valid_ratio, test_ratio)
         return "random", n_train, n_valid, n_test, ""
-    pins = _step6_transect_pins(counted_basenames)
-    counts = {"train": 0, "valid": 0, "test": 0}
-    for split in pins.values():
-        counts[split] += 1
-    if counts["valid"] and counts["test"]:
-        warning = ""
+    all_pins = _step6_transect_pins(all_basenames)
+    held = set(all_pins.values())
+    if "valid" in held and "test" in held:
+        counts = {"train": 0, "valid": 0, "test": 0}
+        for bn in counted_basenames:
+            counts[all_pins.get(bn, "train")] += 1
+        warnings = []
         if step6_dir:
             manifest = _record_json(os.path.join(step6_dir, "dataset", "split_manifest.json"))
             val_t, test_t = {_STEP6_SUMMARY_VALID_TRANSECT}, {_STEP6_SUMMARY_TEST_TRANSECT}
             if (manifest.get("holdout_mode") == "transect-degraded"
-                    and _load_pinned_split().can_auto_upgrade(manifest, counted_basenames, val_t, test_t)):
-                warning = ("This project's holdout is still the random one it degraded to "
-                          "when transect 5 or 6 had no labeled image; this run will upgrade it "
-                          "and re-draw every photo into the transect split, which changes "
-                          "which photos are valid and test.")
-        return "transect", counts["train"], counts["valid"], counts["test"], warning
+                    and _load_pinned_split().can_auto_upgrade(manifest, all_basenames, val_t, test_t)):
+                warnings.append("This project's holdout is still the random one it degraded to "
+                                "when transect 5 or 6 had no labeled image; this run will upgrade it "
+                                "and re-draw every photo into the transect split, which changes "
+                                "which photos are valid and test.")
+        without_drop = {"train": 0, "valid": 0, "test": 0}
+        for bn in (counted_basenames if counted_without_drop is None else counted_without_drop):
+            without_drop[all_pins.get(bn, "train")] += 1
+        holdouts = (("valid", "transect 5 (validation)"), ("test", "transect 6 (test)"))
+        emptied = [label for split, label in holdouts
+                   if outlines_only and not counts[split] and not without_drop[split]]
+        dropped_out = [label for split, label in holdouts
+                       if outlines_only and not counts[split] and without_drop[split]]
+        if emptied:
+            warnings.append(f"No image on {' or '.join(emptied)} has an outline of a ticked class, "
+                            "so Start Training will stop: outline at least one there, or untick "
+                            "Train only on images with outlines.")
+        if dropped_out:
+            warnings.append(f"The classes Min samples per class drops leave {' and '.join(dropped_out)} "
+                            "with no outlined image, so Start Training will stop: lower Min samples "
+                            "per class, or outline more train images of those classes.")
+        return "transect", counts["train"], counts["valid"], counts["test"], " ".join(warnings)
     missing = []
-    if not counts["valid"]:
+    if "valid" not in held:
         missing.append("transect 5 (validation)")
-    if not counts["test"]:
+    if "test" not in held:
         missing.append("transect 6 (test)")
     warning = (f"No images in this source parse to {' or '.join(missing)}, so the pinned split "
               "would fall back to a random holdout on the real run too; showing that random "
@@ -4333,20 +4488,34 @@ def _step6_count_word(n, singular, plural):
     return f"{n:,} {singular if n == 1 else plural}"
 
 
-def _step6_pictures_sentence(kind, n_images, n_labels, label_noun, n_classes, n_background):
+def _step6_pictures_sentence(kind, n_images, n_labels, label_noun, n_classes, n_background,
+                              outlines_only=True, n_no_outline=0):
     """The Pictures line's sentence, numbers formatted with thousands
     separators and each count singular or plural on its own (design section
     3.1): "1,036 images, 3,412 outlines, 2 classes", or "1 image, 1 outline,
     1 class". The "<n> with no box" clause (a box source only) appears only
     when n_background is at least 1, and reads "1 with no box" for one; the
     word "box" there never pluralizes, because the clause counts IMAGES with
-    no box, not boxes."""
+    no box, not boxes.
+
+    An outline source carries a second, mutually exclusive clause instead
+    (D9 of the 2026-11-06 outlines-only plan), driven by n_no_outline (how
+    many images under all_images/ carry no included outline) and
+    outlines_only (whether the Train panel's "Train only on images with
+    outlines" box is ticked): ", N with no outline left out" when ticked,
+    since those N images were filtered out of n_images; ", N with no
+    outline" when unticked, since those N images are counted in n_images as
+    background. Neither appears when n_no_outline is 0. "outline" never
+    pluralizes there either, matching "no box"."""
     label_singular = _STEP6_LABEL_SINGULAR.get(label_noun, label_noun)
     base = (f"{_step6_count_word(n_images, 'image', 'images')}, "
             f"{_step6_count_word(n_labels, label_singular, label_noun)}, "
             f"{_step6_count_word(n_classes, 'class', 'classes')}")
     if kind == "bbox" and n_background:
         base += f", {n_background:,} with no box"
+    elif kind != "bbox" and n_no_outline:
+        base += (f", {n_no_outline:,} with no outline left out" if outlines_only
+                  else f", {n_no_outline:,} with no outline")
     return base
 
 
@@ -6527,6 +6696,13 @@ def create_app():
         Task: segmentation unless the panel asked for a detector. Every other
         knob is task-agnostic and is forwarded identically for both.
 
+        Outline filter ("Train only on images with outlines", D1 of the
+        2026-11-06 outlines-only plan): cfg["outlines_only"] is validated
+        right after the busy and task checks, before any file is written (an
+        unparseable value refuses with 400), then forwarded as TCRMP_STEP6_OUTLINES_ONLY for an outline
+        source only; a box dataset has no outline label to filter on and
+        never sees the var.
+
         Refuses with 409 before anything is written when this step's process
         is still alive: the dataset build below removes and replaces
         <step_dir>/dataset, which a live trainer is reading.
@@ -6557,6 +6733,16 @@ def create_app():
                 return {"error": (f"Unknown training task {raw_task!r}. Use segment "
                                   "(the default) or detect."),
                         "http_status": 400}
+
+        # Outline filter (D1, D12 of the 2026-11-06 outlines-only plan),
+        # validated here, before anything is written: "Train only on images
+        # with outlines" ticked (the default) leaves out every image with no
+        # outline of a ticked class; unticked keeps them as background
+        # examples. Forwarded to the pinned/legacy splitter below as
+        # TCRMP_STEP6_OUTLINES_ONLY, for outline sources only.
+        outlines_only, outlines_only_err = _step6_outlines_only_flag(cfg.get("outlines_only", "1"))
+        if outlines_only_err:
+            return {"error": outlines_only_err, "http_status": 400}
 
         # A bbox training project reads its dataset where it is staged; nothing
         # is copied or symlinked into the run dir. An ordinary project may also
@@ -6803,6 +6989,13 @@ def create_app():
         ])
         env_extra = {k: v for k, v in env_extra_raw.items() if k and v not in ("", "None")}
         env_extra.update(env_pin_split)
+        # Outline filter (D7 of the 2026-11-06 outlines-only plan): forwarded
+        # only when an outline splitter will actually run. A box dataset
+        # carries no outline label to filter on, the checkbox is hidden for
+        # it in the panel, and _build_detect_dataset above never reads this
+        # var, so the flag is simply omitted rather than forwarded unused.
+        if bbox_source is None:
+            env_extra["TCRMP_STEP6_OUTLINES_ONLY"] = "1" if outlines_only else "0"
         # What to train. Always forwarded so a run's env says what it was,
         # rather than leaning on the engine's own default. Every knob above and
         # below is task-agnostic and reaches the engine identically for both.
@@ -6913,6 +7106,8 @@ def create_app():
             "freeze": freeze if freeze not in (None, "") else None,
             "epochs": int(epochs),
             "imgsz": int(imgsz),
+            # A box dataset never reads the outline filter, so its run records none.
+            "outlines_only": (("1" if outlines_only else "0") if bbox_source is None else None),
             "include_classes": include_classes if isinstance(include_classes, list) else None,
             # The ids above are now in the training source's id space.
             "include_classes_source": source_dir or None,
@@ -8338,6 +8533,18 @@ def create_app():
           pin_split         "1" (default) or "0": outline sources only,
                             mirrors the Holdout split checkbox and
                             TCRMP_STEP6_PIN_SPLIT.
+          outlines_only     "1" (default) or "0": outline sources only,
+                            mirrors the "Train only on images with outlines"
+                            checkbox and TCRMP_STEP6_OUTLINES_ONLY (D9 of the
+                            2026-11-06 outlines-only plan). Ticked (the
+                            default) counts only images with at least one
+                            outline of a named, ticked, kept class; unticked
+                            counts every image under all_images/.
+          min_samples       Min samples per class, a whole number; outline
+                            sources only. The classes it would drop at Start
+                            Training are left out of the counts and named in
+                            a warning. Omitted, nothing is modelled; the
+                            panel always sends it.
           valid_ratio, test_ratio: the held-out fractions, defaulting to the
                             panel's own pipeline.yaml step 6 defaults.
           task              "segment" or "detect"; refused when it names a
@@ -8347,12 +8554,18 @@ def create_app():
                             blank means every named class.
 
         Returns 200 {ok, name, kind, path, n_images, n_labels, label_noun,
-        n_classes, n_background, pictures_sentence, split: {rule, sentence,
-        n_train, n_valid, n_test, approximate}, warnings}, kind one of
-        "export", "composite", "standalone", "bbox". n_background is always 0
-        for an outline source: the spec defines it only for a box source
-        ("the number with no box"), where an image with no label file still
-        counts toward n_images.
+        n_classes, n_background, n_no_outline, outlines_only,
+        pictures_sentence, split: {rule, sentence, n_train, n_valid, n_test,
+        approximate}, warnings}, kind one of "export", "composite",
+        "standalone", "bbox". n_background is always 0 for an outline
+        source: the spec defines it only for a box source ("the number with
+        no box"), where an image with no label file still counts toward
+        n_images. n_no_outline is how many images under all_images/ carry
+        no outline of a kept class, counted the same way whether
+        outlines_only is ticked or not; it is always 0 for a box source,
+        which validates the outlines_only and min_samples queries the same
+        as any other kind but never uses them,
+        since a box source counts every image under images/ regardless.
 
         Returns 400 {error} for no project, a missing folder, a source
         outside the allowed roots, a malformed query value, or a task the
@@ -8379,20 +8592,36 @@ def create_app():
         if err:
             return jsonify({"error": err}), HTTP_BAD_REQUEST
         pin_split = (request.args.get("pin_split") or "1").strip() != "0"
+        outlines_only, err = _step6_outlines_only_flag(request.args.get("outlines_only"))
+        if err:
+            return jsonify({"error": err}), HTTP_BAD_REQUEST
+        min_samples, err = _step6_summary_min_samples(request.args)
+        if err:
+            return jsonify({"error": err}), HTTP_BAD_REQUEST
 
         warnings = []
         if kind == "bbox":
             basenames, n_labels, n_background, n_classes = _step6_bbox_counts(path)
             n_images = len(basenames)
             label_noun = "boxes"
+            n_no_outline = 0
             rule, n_train, n_valid, n_test, approximate, warn = _step6_bbox_split(
                 path, basenames, valid_ratio, test_ratio)
         else:
-            counted, n_labels, n_classes = _step6_outline_counts(path, include_ids)
+            dropped_ids, drop_warning = _step6_min_samples_dropped(
+                path, include_ids, pin_split, min_samples)
+            if drop_warning:
+                warnings.append(drop_warning)
+            counted, n_labels, n_classes, n_no_outline, all_basenames = _step6_outline_counts(
+                path, include_ids, outlines_only, dropped_ids)
+            counted_without_drop = None
+            if dropped_ids:
+                counted_without_drop = list(_step6_outline_counts(path, include_ids, outlines_only)[0])
             n_images, n_background, label_noun = len(counted), 0, "outlines"
             step6_dir = current_project["steps"].get("6", {}).get("dir", "")
             rule, n_train, n_valid, n_test, warn = _step6_outline_split(
-                list(counted.keys()), pin_split, valid_ratio, test_ratio, step6_dir)
+                all_basenames, list(counted.keys()), pin_split, valid_ratio, test_ratio,
+                step6_dir, outlines_only, counted_without_drop)
             approximate = True
         if warn:
             warnings.append(warn)
@@ -8401,8 +8630,10 @@ def create_app():
             "ok": True, "name": name, "kind": kind, "path": path,
             "n_images": n_images, "n_labels": n_labels, "label_noun": label_noun,
             "n_classes": n_classes, "n_background": n_background,
+            "n_no_outline": n_no_outline, "outlines_only": outlines_only,
             "pictures_sentence": _step6_pictures_sentence(
-                kind, n_images, n_labels, label_noun, n_classes, n_background),
+                kind, n_images, n_labels, label_noun, n_classes, n_background,
+                outlines_only=outlines_only, n_no_outline=n_no_outline),
             "split": {
                 "rule": rule,
                 "sentence": _step6_split_sentence(rule, n_train, n_valid, n_test, approximate,

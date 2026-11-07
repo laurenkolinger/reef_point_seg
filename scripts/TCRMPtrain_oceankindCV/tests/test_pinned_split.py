@@ -716,8 +716,8 @@ def test_manifest_records_seed_fractions_mode_and_fingerprint(root):
     m = read_manifest(out)
     check(all(k in m for k in LEGACY_KEYS), f"every earlier key is still written (got {sorted(m)})")
     check(all(k in m for k in RECORD_KEYS), f"the split record keys are written (got {sorted(m)})")
-    check(m.get("schema_version") == 2 and PS.SCHEMA_VERSION == 2,
-          f"the manifest schema version is 2 (got {m.get('schema_version')})")
+    check(m.get("schema_version") == 3 and PS.SCHEMA_VERSION == 3,
+          f"the manifest schema version is 3 (got {m.get('schema_version')})")
     check(m.get("seed") == "7", f"the seed is recorded as the string given (got {m.get('seed')!r})")
     check(m.get("valid_frac") == 0.25 and m.get("test_frac") == 0.15,
           f"the fractions the call carried are recorded (got {m.get('valid_frac')}, {m.get('test_frac')})")
@@ -820,7 +820,7 @@ def test_read_split_record_reads_a_pinned_split_manifest(root):
     check(rec.recorded and rec.missing == (), f"the shared reader reports the split as recorded (missing={rec.missing})")
     check(rec.seed == "1" and rec.valid_frac == 0.2 and rec.test_frac == 0.1,
           f"the defaults read back as seed '1', valid 0.2, test 0.1 (got {rec.seed!r}, {rec.valid_frac}, {rec.test_frac})")
-    check(rec.holdout_mode == "transect" and rec.schema_version == 2,
+    check(rec.holdout_mode == "transect" and rec.schema_version == 3,
           f"holdout mode and schema version read back (got {rec.holdout_mode}, {rec.schema_version})")
     check(rec.split_fingerprint == m.get("split_fingerprint")
           and rec.split_fingerprint_scheme == DD.SPLIT_FINGERPRINT_SCHEME,
@@ -868,8 +868,8 @@ def test_adversarial_manifest_with_pins_and_no_fingerprint_is_replayed(root):
     m2 = read_manifest(out)
     check(all(m2["pinned"].get(n) == s for n, s in m1["pinned"].items()), "every version 1 pin is kept")
     check(m2["pinned"].get("TCRMP20140101_clip_BBB_T691.jpeg") == "test", "the new frame is assigned by transect")
-    check(m2.get("schema_version") == 2 and m2.get("created_at") == LEGACY_CREATED_AT,
-          f"the manifest moves to version 2 and keeps its created_at (got {m2.get('schema_version')}, {m2.get('created_at')})")
+    check(m2.get("schema_version") == 3 and m2.get("created_at") == LEGACY_CREATED_AT,
+          f"the manifest moves to version 3 and keeps its created_at (got {m2.get('schema_version')}, {m2.get('created_at')})")
     rec = DD.read_split_record(os.path.join(out, "split_manifest.json"))
     check(rec.recorded and rec.split_fingerprint == DD.split_fingerprint(m2["pinned"]),
           "the rebuilt manifest is recorded with a fingerprint over the kept pins")

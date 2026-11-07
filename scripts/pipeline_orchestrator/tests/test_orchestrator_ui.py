@@ -988,7 +988,7 @@ def test_cache_bust_is_single_bump_point():
     check("orchestrator.js?v={{ asset_version }}" in tpl, "JS tag must read asset_version")
     check("style.css?v={{ asset_version }}" in tpl, "CSS tag must read asset_version")
     import app as appmod
-    check(appmod.ASSET_VERSION == "20261017-cardrows",
+    check(appmod.ASSET_VERSION == "20261106-outlinesonly",
           f"ASSET_VERSION is {appmod.ASSET_VERSION}")
 
 
@@ -1136,11 +1136,11 @@ def test_matrix_registration_passes_open_folder_fn():
 
 def test_restart_script_markers():
     sh = open(os.path.join(os.path.dirname(_ORCH), "restart_reef_point_seg.sh")).read()
-    check("orchestrator.js?v=20261017-cardrows" in sh, "restart script must fetch the fresh JS")
+    check("orchestrator.js?v=20261106-outlinesonly" in sh, "restart script must fetch the fresh JS")
     check("20260826-auto-project-name" not in sh and "20260826-annotator-notes" not in sh
           and "20260902-uniform-training" not in sh and "20260902-final-polish" not in sh,
           "stale cache-bust markers left in the restart script")
-    check("assert_html_present '20261017-cardrows'" in sh, "restart self-test must pin the new cache-bust")
+    check("assert_html_present '20261106-outlinesonly'" in sh, "restart self-test must pin the new cache-bust")
     check("assert_html_present 'Refine (model loop)'" in sh, "restart self-test must pin the renamed Refine tile label")
     check("id=\"s6-source\"" in sh, "restart self-test must check the Step 6 source select")
     check("function refreshStep6Sources" in sh, "restart self-test must check the JS refresher")
@@ -1278,7 +1278,7 @@ def test_step6_panel_carries_no_prose():
           "the training-source tooltip must say what the trainer reads")
     # 2026-09-21: "selected above" (a tooltip screen reference, design section
     # 7 rule 6) was replaced with a plain name for the row it reads from.
-    check("it reads the ids and counts from the training source chosen in the Training source row" in panel,
+    check("reads the class ids and counts from the chosen training source" in panel,
           "the class-list tooltip must name the training source")
 
 

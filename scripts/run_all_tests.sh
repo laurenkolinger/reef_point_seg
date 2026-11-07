@@ -330,6 +330,11 @@ SUITES=(
   # run_step6.sh task plumbing, segment | detect (2026-09-02, quality-sweep
   # Task N1): driven for real against a stub python, no model loaded.
   "py TCRMPtrain_oceankindCV/tests/test_run_step6_task.py"
+  # Train only on images with outlines (2026-11-06): the pinned splitter's
+  # --outlines-only filter and split record, the legacy splitter's flag and
+  # run_step6.sh forwarding, driven against stub python; no model loaded.
+  "py TCRMPtrain_oceankindCV/tests/test_pinned_split_outlines_only.py"
+  "py TCRMPtrain_oceankindCV/tests/test_outlines_only_driver.py"
   # Model-assist loop wave 3: orchestrator step4loop routes, step6 fine-tune, step7 rounds/promote.
   "py pipeline_orchestrator/tests/test_step4loop_routes.py"
   "py pipeline_orchestrator/tests/test_step6_finetune.py"
@@ -460,6 +465,7 @@ SUITES=(
   # three-section template with the starting model select and the Continue
   # from a VEGA model disclosure, and the script's continue-from routing.
   "py pipeline_orchestrator/tests/test_step6_source_summary.py"
+  "py pipeline_orchestrator/tests/test_step6_outlines_only.py"
   "py pipeline_orchestrator/tests/test_step6_starting_model.py"
   "py pipeline_orchestrator/tests/test_step6_continue_from_js.py"
   # 2026-09-27 annotation safety-net plan, Task T2: every stop path flushes

@@ -24,6 +24,12 @@
 #   TCRMP_STEP6_INCLUDE_CLASSES  (CSV of class IDs to keep; unset = all)
 #   TCRMP_STEP6_PIN_SPLIT   ("1" = pinned_split.py (default), frozen by-transect
 #                            holdout; "0" = legacy bal_train_test_split.py random split)
+#   TCRMP_STEP6_OUTLINES_ONLY ("1" = drop every image with no outline of a kept
+#                            class before splitting, on whichever splitter
+#                            TCRMP_STEP6_PIN_SPLIT selects; "0" or unset = keep
+#                            them, the default, so every other caller of
+#                            run_step6.sh is unchanged. The orchestrator
+#                            always forwards the Train panel's value.)
 #   TCRMP_STEP6_VAL_TRANSECTS TCRMP_STEP6_TEST_TRANSECTS  (CSV transect numbers;
 #                            pinned_split.py defaults: val=5, test=6)
 #   TCRMP_STEP6_HOLDOUT_MODE  (pinned_split.py fresh-split policy: "transect"
@@ -112,9 +118,22 @@ run_split() {
         echo "usage: run_step6.sh split <step5_dir> <step6_dir> [valid] [test] [min_samples]" >&2
         exit 2
     fi
+    # Normalized once, like TASK_KIND above: "1" appends --outlines-only to
+    # whichever splitter runs below; "0" or unset (the shell default) appends
+    # nothing, so every other caller of run_step6.sh keeps today's behavior.
+    local OUTLINES_ONLY="${TCRMP_STEP6_OUTLINES_ONLY:-0}"
+    local -a OUTLINES_ONLY_ARGS=()
+    case "$OUTLINES_ONLY" in
+        1) OUTLINES_ONLY_ARGS=(--outlines-only) ;;
+        0) ;;
+        *)
+            echo "ERROR: unknown TCRMP_STEP6_OUTLINES_ONLY '$OUTLINES_ONLY'. Use '1' or '0'." >&2
+            exit 2
+            ;;
+    esac
     mkdir -p "$STEP6/dataset"
     if [ "${TCRMP_STEP6_PIN_SPLIT:-1}" = "1" ]; then
-        echo "[step6] pinned split $STEP5 -> $STEP6/dataset (valid=$VALID test=$TEST min_samples=$MIN_SAMPLES)"
+        echo "[step6] pinned split $STEP5 -> $STEP6/dataset (valid=$VALID test=$TEST min_samples=$MIN_SAMPLES outlines_only=$OUTLINES_ONLY)"
         local -a PIN_ARGS=(
             --src "$STEP5"
             --out "$STEP6/dataset"
@@ -126,9 +145,10 @@ run_split() {
         add_arg PIN_ARGS --val-transects   TCRMP_STEP6_VAL_TRANSECTS
         add_arg PIN_ARGS --test-transects  TCRMP_STEP6_TEST_TRANSECTS
         add_arg PIN_ARGS --holdout-mode    TCRMP_STEP6_HOLDOUT_MODE
+        PIN_ARGS+=("${OUTLINES_ONLY_ARGS[@]}")
         "$PY" "$WRAPPER_DIR/src/pinned_split.py" "${PIN_ARGS[@]}"
     else
-        echo "[step6] legacy random split $STEP5 -> $STEP6/dataset (valid=$VALID test=$TEST min_samples=$MIN_SAMPLES)"
+        echo "[step6] legacy random split $STEP5 -> $STEP6/dataset (valid=$VALID test=$TEST min_samples=$MIN_SAMPLES outlines_only=$OUTLINES_ONLY)"
         local -a SPLIT_ARGS=(
             --src "$STEP5"
             --out "$STEP6/dataset"
@@ -138,6 +158,7 @@ run_split() {
             --yes
         )
         add_arg SPLIT_ARGS --include-classes TCRMP_STEP6_INCLUDE_CLASSES
+        SPLIT_ARGS+=("${OUTLINES_ONLY_ARGS[@]}")
         "$PY" "$OCEAN_DIR/tools/bal_train_test_split.py" "${SPLIT_ARGS[@]}"
     fi
 }

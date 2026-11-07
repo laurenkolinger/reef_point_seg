@@ -1151,7 +1151,7 @@
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
                         <div class="field-head" style="margin-bottom:0">
                             <span class="field-label section-label" id="s6-classes-label">Classes to include in training</span>
-                            {{ sec("Tick the classes this run should learn. VEGA strips the labels of every unticked class out of the split and drops an image that would be left with no target at all, and it reads the ids and counts from the training source chosen in the Training source row so they match what the trainer keeps.", "the class list") }}
+                            {{ sec("Tick the classes this run should learn. VEGA removes the labels of unticked classes from the split and reads the class ids and counts from the chosen training source.", "the class list") }}
                             <span class="cost cost-free" tabindex="0" title="Time impact: free. This setting changes bounds or naming only, with no compute cost.">&#9733; free</span>
                             <span id="s6-classes-count" class="hint">0 of 0 ticked</span>
                         </div>
@@ -1186,6 +1186,14 @@
                             {{ q(t, "the frozen split") }}
                         </div>
                         <label class="opt" for="s6-pin-split"><input type="checkbox" id="s6-pin-split" checked title="{{ t }}"> Freeze the validation and test split (pinned by transect)</label>
+                    </div>
+                    <div class="checkbox-group" id="s6-outlines-only-group">
+                        {%- set t = "Tick this to include only images with an outline of a ticked class in training, validation and test. Untick to include images with no outline as background examples." -%}
+                        <div class="field-head">
+                            <span class="field-label">Outline filter</span>
+                            {{ q(t, "the outline filter") }}
+                        </div>
+                        <label class="opt" for="s6-outlines-only"><input type="checkbox" id="s6-outlines-only" checked title="{{ t }}"> Train only on images with outlines</label>
                     </div>
                     <div class="form-group" id="s6-valid-group">
                         {%- set t = "Set the share of labelled frames held back to score the model at the end of every epoch, 0.2 by default and typically 0.15 to 0.25. VEGA ignores this on a segmentation project while Freeze the validation and test split is ticked, because the holdout is then chosen by transect." -%}

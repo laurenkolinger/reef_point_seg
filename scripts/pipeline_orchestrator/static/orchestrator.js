@@ -450,7 +450,7 @@ function pinStep6Task(pinned) {
 function applyStep6BoxDatasetMode() {
     const projectIsBox = isBoxDatasetProject();
     const boxes = projectIsBox || step6SelectedSourceIsBoxDataset();
-    const BOX_ONLY_HIDDEN_IDS = ['s6-classes-card', 's6-min-samples-group', 's6-pin-split-group'];
+    const BOX_ONLY_HIDDEN_IDS = ['s6-classes-card', 's6-min-samples-group', 's6-pin-split-group', 's6-outlines-only-group'];
     setElementDisplay('s6-source-card', projectIsBox ? 'none' : '');
     BOX_ONLY_HIDDEN_IDS.forEach(id => setElementDisplay(id, boxes ? 'none' : ''));
     pinStep6Task(boxes);
@@ -1260,6 +1260,8 @@ function populateConfigs() {
     s6set('s6-freeze', s6.freeze, '');
     const pinSplitEl = document.getElementById('s6-pin-split');
     if (pinSplitEl) pinSplitEl.checked = s6.pin_split !== '0' && s6.pin_split !== 0 && s6.pin_split !== false;
+    const outlinesOnlyEl = document.getElementById('s6-outlines-only');
+    if (outlinesOnlyEl) outlinesOnlyEl.checked = s6.outlines_only !== '0' && s6.outlines_only !== 0 && s6.outlines_only !== false;
     if (s6.optimizer) { const sel = document.getElementById('s6-optimizer'); if (sel) sel.value = s6.optimizer; }
     if (s6.copy_paste_mode) {
         const sel = document.getElementById('s6-copy-paste-mode');
@@ -1505,6 +1507,7 @@ function collectConfig(step) {
         const freezeVal = $('s6-freeze').value;
         cfg.freeze = (freezeVal === '' || freezeVal === null) ? null : (isNaN(i('s6-freeze')) ? null : i('s6-freeze'));
         cfg.pin_split = $('s6-pin-split').checked ? '1' : '0';
+        cfg.outlines_only = $('s6-outlines-only').checked ? '1' : '0';
         cfg.epochs = i('s6-epochs') || 500;
         cfg.imgsz = i('s6-imgsz') || 512;
         cfg.batch = isNaN(i('s6-batch')) ? -1 : i('s6-batch');
@@ -3807,6 +3810,7 @@ const STEP6_PRESET_APPLIERS = {
     model_path:     v => applyStep6ModelPath(v),
     freeze:         v => setVal('s6-freeze', v),
     pin_split:      v => { const el = document.getElementById('s6-pin-split'); if (el) el.checked = !!(v && v !== '0'); },
+    outlines_only:  v => { const el = document.getElementById('s6-outlines-only'); if (el) el.checked = !!(v && v !== '0'); },
     epochs:         v => setVal('s6-epochs', v),
     imgsz:          v => setVal('s6-imgsz', v),
     batch:          v => setVal('s6-batch', v),
@@ -5347,7 +5351,7 @@ function updateStep6ClassesCount() {
 const STEP6_DATA_SUMMARY_DEBOUNCE_MS = 300;
 // The other controls the summary depends on, which re-read it on 'change'
 // with no debounce: a select or a checkbox fires 'change' once per pick.
-const STEP6_DATA_SUMMARY_TRIGGER_IDS = ['s6-source', 's6-pin-split', 's6-valid', 's6-test', 's6-task'];
+const STEP6_DATA_SUMMARY_TRIGGER_IDS = ['s6-source', 's6-pin-split', 's6-outlines-only', 's6-valid', 's6-test', 's6-min-samples', 's6-task'];
 let _s6DataSummaryTimer = null;
 // Request token: a slow answer for an earlier query must never overwrite the
 // Pictures and Split lines a newer query already wrote.
@@ -5356,9 +5360,10 @@ let _s6DataSummaryReq = 0;
 /**
  * The query string refreshStep6DataSummary sends, built from the controls
  * /api/step/6/source_summary reads: the training source, the holdout-split
- * checkbox and its two fractions, the training task, and the ticked class ids
- * (omitted entirely when every class is ticked, which the route reads the
- * same way collectConfig(6) does: every class included).
+ * checkbox and its two fractions, the outline-filter checkbox, Min samples
+ * per class, the training task, and the ticked class ids (omitted entirely when every class is
+ * ticked, which the route reads the same way collectConfig(6) does: every
+ * class included).
  * @returns {string} a URLSearchParams string, no leading "?"
  */
 function step6DataSummaryQuery() {
@@ -5368,12 +5373,18 @@ function step6DataSummaryQuery() {
     params.set('source_dir', sourceEl ? (sourceEl.value || '') : '');
     const pinEl = $('s6-pin-split');
     params.set('pin_split', (pinEl && pinEl.checked) ? '1' : '0');
+    const outlinesOnlyEl = $('s6-outlines-only');
+    params.set('outlines_only', (outlinesOnlyEl && outlinesOnlyEl.checked) ? '1' : '0');
     const validEl = $('s6-valid');
     const validVal = validEl ? parseFloat(validEl.value) : NaN;
     params.set('valid_ratio', String(Number.isFinite(validVal) ? validVal : 0.2));
     const testEl = $('s6-test');
     const testVal = testEl ? parseFloat(testEl.value) : NaN;
     params.set('test_ratio', String(Number.isFinite(testVal) ? testVal : 0.1));
+    const minSamplesEl = $('s6-min-samples');
+    const minSamplesVal = minSamplesEl ? parseInt(minSamplesEl.value, 10) : NaN;
+    // Same fallback collectConfig(6) applies at Start Training (a blank or 0 reads as 10).
+    params.set('min_samples', String(Number.isFinite(minSamplesVal) && minSamplesVal > 0 ? minSamplesVal : 10));
     params.set('task', step6TaskValue());
     const classes = collectStep6IncludedClasses();
     if (Array.isArray(classes)) params.set('include_classes', classes.join(','));

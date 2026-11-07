@@ -453,12 +453,12 @@ def test_ui_disabled_tiles_and_banner():
 
 
 def test_asset_version_bumped():
-    check(appmod.ASSET_VERSION == "20261017-cardrows",
+    check(appmod.ASSET_VERSION == "20261106-outlinesonly",
           f"ASSET_VERSION is {appmod.ASSET_VERSION}")
     sh = open(os.path.join(_SCRIPTS, "restart_reef_point_seg.sh")).read()
-    check("orchestrator.js?v=20261017-cardrows" in sh,
+    check("orchestrator.js?v=20261106-outlinesonly" in sh,
           "the restart script must fetch the fresh JS")
-    check("assert_html_present '20261017-cardrows'" in sh,
+    check("assert_html_present '20261106-outlinesonly'" in sh,
           "the restart self-test must pin the new cache-bust")
     check("20260901-quality-sweep" not in sh and "20260902-uniform-training" not in sh
           and "20260902-final-polish" not in sh,

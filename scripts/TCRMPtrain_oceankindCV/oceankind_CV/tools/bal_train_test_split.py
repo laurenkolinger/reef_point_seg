@@ -56,6 +56,12 @@ def arg_parse():
             help = "Skip the interactive overwrite prompt (for non-TTY callers "
                    "like the orchestrator). Existing train/valid/test dirs will "
                    "be moved to _superseded/ without asking.")
+    parser.add_argument("--outlines-only", dest = "outlines_only", action = "store_true",
+            help = "Drop every image whose label file names no kept class: a "
+                   "class in --include-classes, or any class when that filter "
+                   "is not given. An empty label file counts as no outline "
+                   "too. Runs after --include-classes. Mirrors the Train "
+                   "panel's checkbox 'Train only on images with outlines'.")
 
     return parser.parse_args()
 
@@ -108,6 +114,38 @@ def copy_labels_filtered(label_files, src_dir, dst_dir, include_set, total_files
         files_copied += 1
         print_progress(files_copied, total_files, f'Copying {desc}')
     return files_copied
+
+def _label_has_outline(label_path, include_set):
+    """True when the label file at ``label_path`` names at least one kept class.
+
+    A kept class is any class id in ``include_set``, or any parseable class id
+    when ``include_set`` is None (no --include-classes filter in effect). A
+    missing, empty, or all-malformed label file has no outline and returns
+    False.
+
+    Args:
+        label_path: path to a YOLO-format label file (one object per line,
+            class id first).
+        include_set: set of kept class ids, or None to accept any class.
+
+    Returns:
+        bool: True if at least one line names a kept class.
+    """
+    try:
+        with open(label_path, 'r') as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    cid = int(stripped.split()[0])
+                except ValueError:
+                    continue
+                if include_set is None or cid in include_set:
+                    return True
+    except OSError:
+        return False
+    return False
 
 def get_class_names(label_dir):
     """Extract unique class names from label files"""
@@ -325,6 +363,25 @@ def main():
         if not labels:
             print("❌ ERROR: No labels remain after class filter. Pick more classes.")
             sys.exit()
+
+    # Train only on images with outlines: drop every image with no outline of
+    # a kept class, including an empty label file. Runs after the
+    # --include-classes filter above: that filter already drops an image left
+    # with only excluded classes, but it deliberately keeps an empty label
+    # file (there is nothing in it to filter against); this box treats an
+    # empty label as no outline too.
+    if args.outlines_only:
+        print("\nChecking for images with no outline (outlines-only)...")
+        kept_idx = [i for i, lbl_name in enumerate(labels)
+                    if _label_has_outline(os.path.join(label_source_dir, lbl_name), include_set)]
+        dropped_no_outline = len(labels) - len(kept_idx)
+        images = [images[i] for i in kept_idx]
+        labels = [labels[i] for i in kept_idx]
+        print(f"Kept {len(labels)} images with an outline ({dropped_no_outline} dropped, no outline of a kept class)")
+        if not labels:
+            print('ERROR: No images remain with an outline. Untick "Train only on '
+                  'images with outlines" or widen the class selection.')
+            sys.exit(2)
 
     # If dumping empty images
     if args.n_dump is not None:

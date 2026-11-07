@@ -143,6 +143,8 @@ paths:
       parameters:
       - {name: source_dir, in: query, required: false, schema: {type: string}}
       - {name: pin_split, in: query, required: false, schema: {type: string}}
+      - {name: outlines_only, in: query, required: false, schema: {type: string}}
+      - {name: min_samples, in: query, required: false, schema: {type: string}}
       - {name: valid_ratio, in: query, required: false, schema: {type: string}}
       - {name: test_ratio, in: query, required: false, schema: {type: string}}
       responses:
@@ -281,6 +283,8 @@ components:
         label_noun: {type: string}
         n_classes: {type: integer}
         n_background: {type: integer}
+        n_no_outline: {type: integer}
+        outlines_only: {type: boolean}
         pictures_sentence: {type: string}
         split:
           type: object
