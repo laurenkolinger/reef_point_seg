@@ -21,12 +21,14 @@ import csv
 import json
 import glob
 import re
+import math
 import argparse
 from datetime import datetime
 
 from flask import Flask, render_template, request, jsonify, send_file
 from flask_cors import CORS
 import pandas as pd
+from PIL import Image as PILImage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from detect import detect_annotations, get_ocr_reader
@@ -522,7 +524,8 @@ def _pull_reserve_frame(species_present):
         preferred = [r for r in pool if r.get('route') == 'ocr_needed']
         return preferred if preferred else pool
 
-    unused = [r for r in reserve if _reserve_key(r) not in used]
+    unused = [r for r in reserve if _reserve_key(r) not in used
+              and r.get('route') != TABLE_ROUTE]
     # Species-matched candidates first (rank order), then any unused row.
     matched = [r for r in unused if r['_species_set'] & want]
     if want and matched:
@@ -865,6 +868,167 @@ def load_cpc_points(basename, year, cpc_dir, species_lookup):
         })
 
     return points
+
+
+# ── Tested position table route ──────────────────────────────
+
+TABLE_ROUTE = 'table'
+TABLE_DET_SUFFIX = '_table.json'
+TABLE_REQUIRED_COLUMNS = (
+    'basename', 'letter', 'x', 'y', 'photo_w', 'photo_h',
+    'species_code', 'species_name', 'category',
+)
+TABLE_LETTER_OFFSET_PX = 50   # same letter-above-point offset the cpc route uses
+TABLE_SOURCE = 'table'
+
+# path -> (file signature, result of _read_table_points). The signature is
+# (mtime_ns, size) so a file rewritten between two configure calls is re-read.
+_TABLE_CACHE = {}
+
+
+def _read_table_points(path):
+    """Read one selected_points.csv into per-frame point rows.
+
+    Parameters:
+        path: absolute path of the step 3 selected_points.csv.
+
+    Returns:
+        (by_basename, skipped, error). by_basename maps a frame basename to a
+        list of dicts with label, x, y, photo_w, photo_h, species_code,
+        species_name, category. skipped maps a basename to the number of its
+        rows left out because x, y or the photo size was not a finite number.
+        error is '' when the file was read, else one sentence naming the fault;
+        by_basename and skipped are then empty.
+    """
+    try:
+        with open(path, newline='', encoding='utf-8') as fh:
+            reader = csv.DictReader(fh)
+            header = reader.fieldnames or []
+            missing = [c for c in TABLE_REQUIRED_COLUMNS if c not in header]
+            if missing:
+                return {}, {}, (f"selected points file {path} lacks column(s) "
+                                f"{', '.join(missing)}")
+            raw_rows = list(reader)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        return {}, {}, f"selected points file {path} could not be read: {exc}"
+
+    by_basename = {}
+    skipped = {}
+    for rec in raw_rows:
+        base = (rec.get('basename') or '').strip()
+        if not base:
+            continue
+        try:
+            x = float(rec['x'])
+            y = float(rec['y'])
+            w = int(float(rec['photo_w']))
+            h = int(float(rec['photo_h']))
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: a size of 'inf' or '1e400' cannot become an int.
+            skipped[base] = skipped.get(base, 0) + 1
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            skipped[base] = skipped.get(base, 0) + 1
+            continue
+        by_basename.setdefault(base, []).append({
+            'label': rec['letter'],
+            'x': x,
+            'y': y,
+            'photo_w': w,
+            'photo_h': h,
+            'species_code': rec.get('species_code') or '',
+            'species_name': rec.get('species_name') or '',
+            'category': rec.get('category') or '',
+        })
+    return by_basename, skipped, ''
+
+
+def load_table_points(path, basename):
+    """Points of one frame from a step 3 selected_points.csv.
+
+    The file is read once per path (re-read when its size or time changes).
+    Species codes are used as written: step 3 already applied the remap.
+
+    Parameters:
+        path: absolute path of selected_points.csv (a row's point_source_path).
+        basename: the frame's basename.
+
+    Returns:
+        (points, photo_sizes, note). points is a list of point dicts in the
+        shape the cpc route builds (source 'table'); photo_sizes is the set of
+        (width, height) the rows carry; note is '' on success, else a sentence
+        saying why there are no points (file fault, no rows, rows skipped).
+        When some rows were skipped but others remain, note says how many.
+    """
+    if not path:
+        return [], set(), 'row has no point_source_path'
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        return [], set(), f"selected points file {path} not found: {exc}"
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _TABLE_CACHE.get(path)
+    if cached is None or cached[0] != sig:
+        cached = (sig, _read_table_points(path))
+        _TABLE_CACHE[path] = cached
+    by_basename, skipped, error = cached[1]
+    if error:
+        return [], set(), error
+    rows = by_basename.get(basename, [])
+    n_skipped = skipped.get(basename, 0)
+    if not rows:
+        extra = (f" ({n_skipped} row(s) skipped for a non-numeric x, y or photo size)"
+                 if n_skipped else '')
+        return [], set(), f"no usable point rows for {basename} in {path}{extra}"
+    points = []
+    for r in rows:
+        points.append({
+            'label': r['label'],
+            'x': r['x'],
+            'y': r['y'],
+            'letter_cx': r['x'],
+            'letter_cy': r['y'] - TABLE_LETTER_OFFSET_PX,
+            'species_code': r['species_code'],
+            'species_name': r['species_name'],
+            'category': r['category'],
+            'ocr_confidence': 100,
+            'has_crosshair': True,
+            'source': TABLE_SOURCE,
+        })
+    sizes = {(r['photo_w'], r['photo_h']) for r in rows}
+    note = (f"{n_skipped} row(s) skipped for a non-numeric x, y or photo size"
+            if n_skipped else '')
+    return points, sizes, note
+
+
+def check_table_photo(photo_path, sizes):
+    """Check a table frame's photo against the size its points were scored on.
+
+    Only the image header is read (no full decode).
+
+    Parameters:
+        photo_path: the row's source_image ('' when absent).
+        sizes: set of (width, height) from the frame's point rows.
+
+    Returns:
+        (outcome, note). outcome is 'ok', 'image_missing' or 'size_mismatch';
+        note says which file or which sizes.
+    """
+    if not photo_path or not os.path.isfile(photo_path):
+        return 'image_missing', (
+            f"source_image is not a file: {photo_path!r}" if photo_path
+            else 'row has no source_image')
+    try:
+        with PILImage.open(photo_path) as im:
+            actual = im.size
+    except (OSError, ValueError) as exc:
+        return 'image_missing', f"source_image {photo_path} cannot be opened: {exc}"
+    if len(sizes) != 1 or actual not in sizes:
+        want = ', '.join(f"{w}x{h}" for w, h in sorted(sizes))
+        return 'size_mismatch', (
+            f"photo is {actual[0]}x{actual[1]} but its points were scored on "
+            f"{want}: {photo_path}")
+    return 'ok', ''
 
 
 # ── OCR detection ────────────────────────────────────────────
@@ -1230,6 +1394,9 @@ def configure():
     cpc_loaded = 0
     ocr_queue = []
     cpc_missing = 0
+    table_loaded = 0
+    table_missing = 0
+    size_mismatch = 0
     image_missing = 0
     ocr_failed = 0
     already_processed_hits = 0
@@ -1248,7 +1415,12 @@ def configure():
         # Build a _pts filename for OCR frames
         pts_filename = f"{basename}_pts.jpg"
         # For CPC frames, use the raw filename as the key
-        det_key = pts_filename if route == 'ocr_needed' else f"{basename}_cpc.json"
+        if route == 'ocr_needed':
+            det_key = pts_filename
+        elif route == TABLE_ROUTE:
+            det_key = f"{basename}{TABLE_DET_SUFFIX}"
+        else:
+            det_key = f"{basename}_cpc.json"
 
         if det_key in already_processed:
             already_processed_hits += 1
@@ -1291,6 +1463,45 @@ def configure():
             _record(frame_id, basename, year, route, 'routed',
                     resolved_path=raw_path or '',
                     note='' if raw_path else 'CPC points routed but raw image not found')
+
+        elif route == TABLE_ROUTE:
+            # Points from step 3's selected_points.csv; photo from source_image
+            # only. No name lookup: a name can resolve to a different photo.
+            src = _csv_image_path(row, 'source_image')
+            points, sizes, note = load_table_points(
+                _csv_image_path(row, 'point_source_path'), basename)
+            if not points:
+                table_missing += 1
+                _record(frame_id, basename, year, route, 'table_missing',
+                        note=note)
+                continue
+            verdict, photo_note = check_table_photo(src, sizes)
+            if verdict != 'ok':
+                if verdict == 'image_missing':
+                    image_missing += 1
+                else:
+                    size_mismatch += 1
+                _record(frame_id, basename, year, route, verdict,
+                        resolved_path=src, note=photo_note)
+                continue
+
+            session['annotations_by_year'].setdefault(year, {})[det_key] = {
+                'pts_path': src,
+                'raw_path': src,
+                'points': points,
+                'date_str': date_str,
+                'site': site,
+                't_id': t_id,
+                'year': year,
+                'processed_at': datetime.now().isoformat(),
+                'reviewed': False,
+                'exported': False,
+                'source_type': TABLE_ROUTE,
+            }
+            table_loaded += 1
+            _bump_site_count(site)
+            _record(frame_id, basename, year, route, 'routed',
+                    resolved_path=src, note=note)
 
         elif route == 'ocr_needed':
             # Resolve _pts + raw: trust Step 3's resolved paths, else clip index.
@@ -1360,7 +1571,7 @@ def configure():
     #   exists in the export dir (counted per selected row, NOT the loaded set).
     # len(dropped): every recorded non-routing outcome.
     # These three must partition len(df) exactly: no frame is unaccounted for.
-    routed_count = cpc_loaded + len(ocr_queue)
+    routed_count = cpc_loaded + table_loaded + len(ocr_queue)
     recon = routed_count + already_processed_hits + len(dropped)
     if recon != len(df):
         log("ROUTING RECONCILIATION MISMATCH: "
@@ -1376,7 +1587,9 @@ def configure():
 
     log(f"CPC loaded: {cpc_loaded}, already processed: {already_processed_hits}, "
         f"OCR queue: {len(ocr_queue)}, CPC missing: {cpc_missing}, "
-        f"image missing: {image_missing}, dropped total: {len(dropped)}")
+        f"image missing: {image_missing}, table loaded: {table_loaded}, "
+        f"table missing: {table_missing}, size mismatch: {size_mismatch}, "
+        f"dropped total: {len(dropped)}")
 
     return jsonify({
         'total_frames': len(df),
@@ -1384,6 +1597,9 @@ def configure():
         'already_processed': already_processed_hits,
         'ocr_remaining': len(ocr_queue),
         'cpc_missing': cpc_missing,
+        'table_loaded': table_loaded,
+        'table_missing': table_missing,
+        'size_mismatch': size_mismatch,
         'image_missing': image_missing,
         'ocr_failed': ocr_failed,
         'dropped': dropped,

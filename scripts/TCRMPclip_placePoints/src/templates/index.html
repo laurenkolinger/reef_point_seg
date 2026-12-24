@@ -1159,7 +1159,7 @@ async function selectImage(idx) {
   paneSelection.clear();
   renderPointList();
   updateCounter();
-  document.getElementById('image-filename').textContent = filename.replace('_cpc.json', '').replace('_pts.jpg', '');
+  document.getElementById('image-filename').textContent = filename.replace('_cpc.json', '').replace('_table.json', '').replace('_pts.jpg', '');
 
   // Kick the per-frame timer for the new frame.
   _timerStart();

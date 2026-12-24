@@ -11,6 +11,10 @@ paths:
   # frames of every transect of 2001 to 2016. Fetch Points links this file into
   # a project under its own name, so it stays named all_points.csv.
   all_points_csv: ${repo_root}/supporting_data/all_points_rebuild_20261216/all_points.csv
+  # Tested position of every scored point on the photo it was scored on
+  # (2009 to 2025, written 2026-12-16; README.md beside it). Choose Images
+  # takes photo, position and code from this table for every year.
+  point_positions_csv: ${repo_root}/supporting_data/point_positions_v1/positions_v1.csv
   master_codes_csv: /mnt/rip/vicarius_drive/vicarius/_METADATA/library/definitions/tcrmp_species_codes.csv
   # Hopper duplicate mirror of master_codes.csv kept in sync by the Label
   # Manager; empty disables the mirror (standalone installs have no hopper).

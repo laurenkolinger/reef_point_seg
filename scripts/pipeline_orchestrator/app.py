@@ -93,7 +93,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261106-outlinesonly"
+ASSET_VERSION = "20261217-testedpositions"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -1763,7 +1763,8 @@ def _sam3_set(**kw):
 
 
 # Routing driver state (step4test) - a background thread drives placePoints
-# headlessly (CPC/OCR detection -> sam_click_prompts.json) before the combined
+# headlessly (tested-table points, or CPC/letter reading for older selections,
+# -> sam_click_prompts.json) before the combined
 # annotator window opens. The frontend polls /api/step/step4test/route_status.
 route_status = {
     "phase": "idle",       # idle | launching | routing_configure | routing_ocr |
@@ -1808,6 +1809,49 @@ def _route_set(**kw):
                 route_status["error"] = None
         route_status.update(kw)
         route_status["updated_at"] = datetime.now().isoformat()
+
+
+# Place Points' /api/configure counts per reason a chosen frame did not route,
+# in the order the warning names them, with the words each count reads as.
+ROUTING_SKIP_REASONS = (
+    ("table_missing", "without tested positions"),
+    ("size_mismatch", "with a photo size other than the tested table's"),
+    ("cpc_missing", "missing CPC points"),
+    ("image_missing", "missing images"),
+)
+
+
+def routing_skip_warnings(cfg_data):
+    """Warnings and dropped frames from Place Points' /api/configure answer.
+
+    Place Points routes every chosen frame or names it in `dropped`, with a
+    count per reason. The main window shows one warning that says how many
+    frames were skipped and why, so a frame is never lost without a word.
+
+    Parameters:
+        cfg_data: the configure response (a dict); missing or non-numeric
+            counts read as 0 and a `dropped` that is not a list as empty.
+    Returns:
+        (warnings, dropped): a list holding at most one warning string, and
+        the dropped list as given (or [] when it is not a list).
+    """
+    dropped = cfg_data.get("dropped")
+    dropped = dropped if isinstance(dropped, list) else []
+    bits = []
+    total = 0
+    for key, words in ROUTING_SKIP_REASONS:
+        try:
+            n = int(cfg_data.get(key) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            bits.append(f"{n} {words}")
+            total += n
+    if not dropped and not total:
+        return [], dropped
+    detail = f" ({', '.join(bits)})" if bits else ""
+    return ([f"{len(dropped) or total} frame(s) skipped during routing{detail}; "
+             f"see routing_report.json."], dropped)
 
 
 def _reconcile_liveness(lock, status, alive_phases, runner_key, label):
@@ -5707,9 +5751,17 @@ def create_app():
             py, ENTRY_POINTS[3],
             "--species", *species,
             "--target", str(cfg.get("target_instances", 1000)),
-            "--all-points", cfg.get("all_points", ""),
             "--master-codes", cfg.get("master_codes", ""),
         ]
+        # Every point (photo, position, code) comes from the tested position
+        # table (paths.point_positions_csv in config/pipeline.yaml). Without the
+        # key, select_images.py reads the same table at its own default path.
+        positions_csv = PATHS.get("point_positions_csv", "")
+        if positions_csv:
+            cmd += ["--positions", positions_csv]
+        # The clip tree the table's photo paths are relative to: the same tree
+        # the routing pass reads (paths.tcrmp_clip_local_dir).
+        cmd += ["--clip-dir", PATHS.get("tcrmp_clip_local_dir") or LOCAL_CLIP_DIR]
         # Year bounds now flow from the UI form through to the CLI.
         if cfg.get("min_year") is not None:
             cmd += ["--min-year", str(cfg.get("min_year"))]
@@ -5738,7 +5790,7 @@ def create_app():
             cmd += ["--prior-screening", prior_screening_path]
 
         # The project's own species recode (step 2 remap_log.json), so the
-        # pre-2020 points are remapped the way the rest of the project is. When
+        # table's codes are remapped the way the rest of the project is. When
         # the project has none, no flag is passed and Step 3 logs that no
         # remap was applied.
         remap_log = _get_remap_log_path()
@@ -5936,7 +5988,8 @@ def create_app():
         """Background driver: drive placePoints headlessly to produce
         sam_click_prompts.json, then launch the combined annotator.
 
-        Clone of _sam3_drive but for the routing (CPC/OCR detection) pass:
+        Clone of _sam3_drive but for the routing pass (tested-table points, or
+        CPC/letter reading for selections written before 2026-12-17):
         wait for health, configure, loop process until done, export_all, kill
         the placePoints stage (frees the GPU), then open the combined UI. Pushes
         progress into `route_status` which the frontend polls via
@@ -5978,7 +6031,7 @@ def create_app():
                 return
 
             _route_set(phase="routing_configure",
-                       message="Loading selected frames and splitting CPC/OCR...")
+                       message="Loading the chosen frames and their points...")
             body = json.dumps({
                 "selected_frames": selected_frames,
                 "export_dir": routed_dir,
@@ -5995,30 +6048,12 @@ def create_app():
                 _route_set(phase="error", error=f"configure failed: {cfg_data['error']}")
                 return
 
-            # Routing accountability (Task 2): placePoints' configure response
-            # reports per-frame drops (dropped[]) plus cpc_missing/image_missing
-            # counts. Surface them as human warnings + the raw dropped list so
-            # the 4.test overlay/panel can show "N of M frames skipped" without
-            # auto-recovery (descoped). Absent fields default to empty/0 so this
-            # stays resilient if the placePoints side hasn't landed the report yet.
-            dropped = cfg_data.get("dropped") or []
-            cpc_missing = int(cfg_data.get("cpc_missing") or 0)
-            image_missing = int(cfg_data.get("image_missing") or 0)
-            warnings = []
-            n_dropped = len(dropped) if isinstance(dropped, list) else 0
-            if n_dropped or cpc_missing or image_missing:
-                bits = []
-                if cpc_missing:
-                    bits.append(f"{cpc_missing} missing CPC points")
-                if image_missing:
-                    bits.append(f"{image_missing} missing images")
-                detail = f" ({', '.join(bits)})" if bits else ""
-                warnings.append(
-                    f"{n_dropped or (cpc_missing + image_missing)} frame(s) "
-                    f"skipped during routing{detail}; see routing_report.json."
-                )
-            _route_set(warnings=warnings,
-                       dropped=dropped if isinstance(dropped, list) else [])
+            # Routing accountability: placePoints' configure response reports
+            # per-frame drops (dropped[]) plus a count per reason. Surface them
+            # as one warning + the raw dropped list so the 4.test overlay/panel
+            # can show "N of M frames skipped" (routing_skip_warnings).
+            warnings, dropped = routing_skip_warnings(cfg_data)
+            _route_set(warnings=warnings, dropped=dropped)
 
             total = int(cfg_data.get("ocr_remaining") or 0)
             _route_set(phase="routing_ocr", processed=0, total=total,

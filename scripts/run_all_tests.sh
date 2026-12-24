@@ -79,6 +79,7 @@ LEAKED_FIXTURE_PREFIXES=(
   label_guard_ lock_gate_ loop_resume_test_ lores_ man_ open_test_
   pp_refill_ proj_naming_ recon_ routed_ stale_ unlabeled_
   pullback_test_guard_ server_api_test_guard_ tcrmp_registry_test_guard_
+  choose_positions_ pp_table_ step3_positions_
 )
 
 _sweep_leaked_fixture_dirs() {
@@ -161,7 +162,7 @@ SUITES=(
   "py TCRMPcvr_makeAllPoints/tests/test_older_workbooks.py"
   "py TCRMPcvr_chooseImages/tests/test_selection_topup.py"
   # Season-agnostic image resolver + informative outputs (Step 3).
-  "py TCRMPcvr_chooseImages/tests/test_image_resolver.py"
+  "py TCRMPclip_placePoints/tests/test_image_resolver.py"
   "py TCRMPcvr_chooseImages/tests/test_outputs_informative.py"
   # Step-3 eligibility, random selection, reserve, and AT_test integration.
   "py TCRMPcvr_chooseImages/tests/test_eligibility_gate.py"
@@ -180,6 +181,11 @@ SUITES=(
   "py TCRMPcvr_chooseImages/tests/test_prior_screening_exclusion.py"
   # Step 3 reads the project's own recode log and logs honestly when none applies.
   "py TCRMPcvr_chooseImages/tests/test_species_remap_path.py"
+  # Every point comes from the tested position table: step 3 reads it, step 4 copies it,
+  # the main window passes it (decision record 0010).
+  "py TCRMPcvr_chooseImages/tests/test_positions_table.py"
+  "py TCRMPclip_placePoints/tests/test_table_route.py"
+  "py pipeline_orchestrator/tests/test_step3_positions.py"
   "js TCRMPclip_placePoints/tests/test_pp_core.js"
   "py TCRMPclip_placePoints/tests/verify_apps.py"
   "py TCRMPclip_placePoints/tests/test_review_lock_points.py"

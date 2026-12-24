@@ -1,10 +1,11 @@
 """Persisted clip-tree file index (Task 1.4, 2026-08-26).
 
-The TCRMP clip tree holds ~167k files in ~800 directories, and three code
-paths used to re-walk all of it on every use: Step-3 image selection
-(chooseImages build_clip_index), the Step-4 routing configure (placePoints
-build_clip_index + build_cpc_index, two walks), and the lores generator
-(make_lores_variants). This module gives them one shared, persisted index:
+The TCRMP clip tree holds ~167k files in ~800 directories, and the code
+paths that read it used to re-walk all of it on every use: the Step-4 routing
+configure (placePoints build_clip_index + build_cpc_index, two walks) and the
+lores generator (make_lores_variants). Step-3 image selection walked it too
+until 2026-12-17, when it began taking photo paths from the tested position
+table. This module gives them one shared, persisted index:
 
   - One full walk builds a JSON index under supporting_data/clip_index/
     (gitignored), one file per indexed tree, keyed by a hash of its abspath.

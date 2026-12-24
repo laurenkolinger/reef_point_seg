@@ -28,19 +28,23 @@ def run(fn):
 
 def _pool():
     rows = [{"frame_id": f"f{i}", "year_int": 2022, "date": "2022-06-01",
-             "site": "FLC", "transect": 1, "frame": i, "PA": 1} for i in range(10)]
+             "site": "FLC", "transect": 1, "frame": i, "PA": 1,
+             "source_image": f"/c/{i}.jpg"} for i in range(10)]
     return pd.DataFrame(rows).set_index("frame_id")
 
 def test_reserve_is_eligible_minus_selected():
     b = _pool()
-    clip_index = {si.build_image_filename("2022-06-01","FLC",1,i): f"/c/{i}.jpg" for i in range(10)}
     selected = ["f0", "f1", "f2"]
-    rows = si.build_reserve_rows(b, selected, ["PA"], si.build_image_filename, clip_index)
+    rows = si.build_reserve_rows(b, selected, ["PA"], si.build_image_filename)
     fids = {r["frame_id"] for r in rows}
     check(fids == {f"f{i}" for i in range(3, 10)}, f"reserve wrong: {fids}")
     ranks = sorted(r["reserve_rank"] for r in rows)
     check(ranks == list(range(len(rows))), f"ranks not 0..N-1: {ranks}")
     check(all("PA" in r["species"] for r in rows), "species tag present")
+    check(all(r["route"] == "table" and r["pts_image"] == "" for r in rows),
+          "table route, no marked copy")
+    check(all(r["source_image"] == f"/c/{r['frame']}.jpg" for r in rows),
+          "source_image comes from the frame's own photo")
 
 if __name__ == "__main__":
     run(test_reserve_is_eligible_minus_selected)

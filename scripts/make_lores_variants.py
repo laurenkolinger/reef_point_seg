@@ -28,7 +28,7 @@ MANIFEST_FIELDS = ["basename", "source_path", "lores_path", "orig_width",
 def _canon_rank(path):
     """Lower = more canonical. Prefer shallower paths and penalize known
     non-canonical variants (re-export subdirs / edited copies), mirroring the
-    intent of chooseImages' build_clip_index tie-breaker."""
+    intent of placePoints' build_clip_index tie-breaker."""
     p = path.lower()
     penalty = 0
     if os.sep + "jpeg" + os.sep in p:

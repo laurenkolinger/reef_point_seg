@@ -5,6 +5,9 @@ Unified QAQC review app for CPC + OCR coral reef images selected by `TCRMPcvr_ch
 Takes the selected frames list and routes each image through the appropriate pipeline:
 - **CPC frames (pre-2020):** loads existing (x,y) point coordinates from `cpc_all`, remaps species codes to the recoded taxonomy (e.g., MFRA → OFRA)
 - **OCR frames (2020+):** runs GPU-accelerated EasyOCR detection to extract point coordinates
+- **Table frames (route `table`):** the points come from the step 3 file `selected_points.csv` (named in the row's `point_source_path`) and the photo from the row's `source_image`. No lookup by name and no letter reader, so routing needs no graphics card. A frame is dropped as `table_missing` (points file absent or malformed, or no usable rows; the note says which), `image_missing` (`source_image` is not a file) or `size_mismatch` (the photo's size differs from the size its points were scored on). Species codes are used as written, because step 3 already applied the remap.
+
+The `cpc` and `ocr_needed` routes stay for projects chosen before step 3 read the tested table.
 
 All frames are presented in the same QAQC review UI (copied from `TCRMPclip_ocrID_batch`) where you can flip through images 10 at a time, verify/edit point positions, add segmentation points, and export a unified dataset for SAM3 segmentation.
 
@@ -25,6 +28,7 @@ All frames are presented in the same QAQC review UI (copied from `TCRMPclip_ocrI
 | `../TCRMPcvr_recodeSpecies/output/all_points_*.csv` | `TCRMPcvr_recodeSpecies` | Recoded species data (latest auto-detected) |
 | `../input/TCRMP_clip/` | Raw imagery | Source images (READ-ONLY) |
 | `../output/cpc_all/` | `TCRMPclip_cpcID` | Pre-2020 CPC point coordinates |
+| `selected_points.csv` (beside `selected_frames.csv`) | `TCRMPcvr_chooseImages` | Points of every `table` frame |
 
 ## Output
 

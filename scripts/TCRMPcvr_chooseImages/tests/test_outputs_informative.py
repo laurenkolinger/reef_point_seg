@@ -25,14 +25,6 @@ def check(c, m):
         raise AssertionError(m)
 
 
-def test_missing_reason_helper():
-    check(si.missing_reason(found=True, basename='X', clip_dir='/c') == '',
-          'found frame should have empty reason')
-    r = si.missing_reason(found=False, basename='TCRMP20251023_clip_FLC_T307', clip_dir='/c')
-    check('TCRMP20251023_clip_FLC_T307' in r and '/c' in r,
-          f'reason should name basename + clip dir: {r}')
-
-
 def test_ast_timestamp_format():
     ts = si.ast_timestamp()
     check(re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} AST$', ts),
@@ -44,20 +36,25 @@ def test_summary_has_eligibility_funnel():
     lines = si.build_summary_lines(
         candidates=100, eligible=70, selected=55, reserve=15,
         species_list=["PA"], achieved={"PA": 55}, target=55,
-        exclusions={"image_missing": 2, "cpc_missing": 25, "pts_missing": 3})
+        exclusions={"image_missing": 2, "name_collision": 64, "bad_row": 25,
+                    "bad_photo_path": 3})
     txt = "\n".join(lines)
     check("candidates" in txt and "eligible" in txt, "funnel labels present")
     check("PA" in txt and "55/55" in txt, "per-species achieved/target present")
-    check("cpc_missing" in txt and "25" in txt, "exclusion reasons present")
+    check("2 frames with no photo on disk" in txt, f"image_missing in words: {txt}")
+    check("64 photos sharing a name" in txt, f"name_collision in words: {txt}")
+    check("25 points with an unusable value" in txt, f"bad_row in words: {txt}")
+    check("3 points with a refused photo path" in txt, f"bad_photo_path in words: {txt}")
+    check("cpc_missing" not in txt and "pts_missing" not in txt, "retired reasons gone")
 
 
 if __name__ == '__main__':
     fails = []
-    for fn in (test_missing_reason_helper, test_ast_timestamp_format,
+    for fn in (test_ast_timestamp_format,
                test_summary_has_eligibility_funnel):
         try:
             fn(); print(f'  PASS {fn.__name__}')
         except Exception as e:
             fails.append((fn.__name__, e)); print(f'  FAIL {fn.__name__}: {e}')
-    print(f'\ntest_outputs_informative: {3 - len(fails)} passed, {len(fails)} failed')
+    print(f'\ntest_outputs_informative: {2 - len(fails)} passed, {len(fails)} failed')
     sys.exit(1 if fails else 0)

@@ -2,7 +2,7 @@
 
 Until 2026-10-15 _load_species_remap looked in
 <github_repo>/TCRMPcvr_recodeSpecies/output, a folder that does not exist, so
-the pre-2020 points read from cpc_all were never remapped while the log still
+the points read from the table were never remapped while the log still
 said "remapped". The lookup now reads the remap log the orchestrator passes
 (--remap-log, the project's step 2 remap_log.json).
 
@@ -66,18 +66,22 @@ def test_project_log_is_found_and_applied():
     check(got == {"MACX": "OX", "MFAV": "OFAV", "MA": "OA"}, f"mapping: {got}")
 
 
-def test_remap_reaches_the_pre2020_points():
+def test_remap_reaches_the_table_points():
     d = _tmp()
-    ids = os.path.join(d, "2016", "ids")
-    os.makedirs(ids)
-    pd.DataFrame([{"raw_image": "TCRMP20160815_clip_BWR_T101.jpg", "species_code": "MACX",
-                   "category": "Coral", "label": "1", "x": 1, "y": 2},
-                  {"raw_image": "TCRMP20160815_clip_BWR_T101.jpg", "species_code": "PA",
-                   "category": "Coral", "label": "2", "x": 3, "y": 4}]
-                 ).to_csv(os.path.join(ids, "point_coords.csv"), index=False)
+    csv_path = os.path.join(d, "positions.csv")
+    cols = ["survey", "year", "survey_date", "site", "transect", "frame", "clip_frame",
+            "letter", "x_px", "y_px", "photo_w", "photo_h", "code", "category",
+            "source", "numbering", "photo"]
+    base = ["TCRMP20160815_clip_BWR", 2016, "20160815", "BWR", 1, 1, 1]
+    rows = [base + ["A", 1, 2, 655, 366, "MACX", "Coral", "cpc", "transect", "p.jpg"],
+            base + ["B", 3, 4, 655, 366, "PA", "Coral", "cpc", "transect", "p.jpg"]]
+    pd.DataFrame(rows, columns=cols).to_csv(csv_path, index=False)
+    mc = pd.DataFrame({"code": ["PA", "OX"], "category": ["Coral", "Coral"],
+                       "name": ["Porites astreoides", "Orbicella x"]})
     remap = si._load_species_remap(_log(_tmp(), [{"old_code": "MACX", "new_code": "OX"}]))
-    out = si.load_cpc_species(d, [2016], remap)
-    check(sorted(out["species_code"]) == ["OX", "PA"], f"pre-2020 codes remapped: {list(out['species_code'])}")
+    out, _ = si.positions_table.load_positions(csv_path, d, remap, mc)
+    check(sorted(out["species_code"]) == ["OX", "PA"], f"table codes remapped: {list(out['species_code'])}")
+    check(sorted(out["code_as_typed"]) == ["MACX", "PA"], "the typed code is kept")
 
 
 def test_no_path_applies_nothing_and_says_so():
@@ -129,24 +133,19 @@ def test_empty_remap_list_is_a_noop_with_honest_line():
     check("No species remap applied" in buf.getvalue(), buf.getvalue())
 
 
-def test_describe_never_says_remapped_without_a_remap():
-    check("remapped" not in si.describe_cpc_load(10, {}), si.describe_cpc_load(10, {}))
-    check("remapped" in si.describe_cpc_load(10, {"A": "B"}), "says remapped when it was")
-
-
 def test_flag_is_wired_into_the_cli():
     src = open(os.path.join(os.path.dirname(_HERE), "src", "select_images.py"), encoding="utf-8").read()
     check('"--remap-log"' in src, "--remap-log flag exists")
-    check('"TCRMPcvr_recodeSpecies", "output"' not in src.split("def _load_species_remap")[1].split("def load_cpc_species")[0],
+    check('"TCRMPcvr_recodeSpecies", "output"' not in src.split("def _load_species_remap")[1].split("def _pick_best")[0],
           "the dead folder is no longer searched")
 
 
 if __name__ == "__main__":
-    for f in (test_project_log_is_found_and_applied, test_remap_reaches_the_pre2020_points,
+    for f in (test_project_log_is_found_and_applied, test_remap_reaches_the_table_points,
               test_no_path_applies_nothing_and_says_so, test_missing_file_applies_nothing_and_says_so,
               test_malformed_log_is_an_error_not_a_silent_skip, test_wrong_shape_log_is_an_error,
               test_empty_remap_list_is_a_noop_with_honest_line,
-              test_describe_never_says_remapped_without_a_remap, test_flag_is_wired_into_the_cli):
+              test_flag_is_wired_into_the_cli):
         run(f)
     for d in _TMP:
         shutil.rmtree(d, ignore_errors=True)

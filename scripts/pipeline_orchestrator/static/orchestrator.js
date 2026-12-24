@@ -2420,8 +2420,8 @@ function openStep4testPlaceholder() {
         // while the real progress bar ticked away in the main tab behind it.
         win.document.body.innerHTML = bootSkeletonHtml({
             title: 'Starting the Combined Annotator',
-            msg: 'Routing the chosen images. This runs about one image per second, so a large '
-               + 'selection can take several minutes. The tool loads here automatically when it is ready.',
+            msg: 'Routing the chosen images. A selection from the tested position table takes seconds; an older '
+               + 'selection whose drawn letters must be read runs about one image per second. The tool loads here automatically when it is ready.',
             hint: 'Closing this window cancels the start. Reopening resumes where it stopped.',
         });
         // The document accepted our writes, so this popup is ours to paint.
@@ -3500,7 +3500,7 @@ async function markDone(step) {
 const RESET_DESCRIPTIONS = {
     1: "This removes the linked or parsed all_points.csv and master_codes.csv and re-locks Steps 2 through 7.",
     2: "This removes the recoded outputs (all_points_recoded.csv, master_codes_recoded.csv, remap_log.json) and re-locks Steps 3 through 7.",
-    3: "This removes selected_frames.csv and the route files, and re-locks Steps 4 through 7.",
+    3: "This removes selected_frames.csv, selected_points.csv and the selection summary, and re-locks Steps 4 through 7.",
     6: "This removes the dataset split and training runs produced by this step and re-locks Steps 6 and 7.",
     7: "This removes the evaluation report and metrics produced by this step.",
     8: "This removes the inference run outputs and gallery produced by this step.",

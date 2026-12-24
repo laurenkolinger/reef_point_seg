@@ -659,7 +659,7 @@
                             title="{{ t }}">
                     </div>
                     <div class="form-group">
-                        {%- set t = "Set the earliest survey year frames may be drawn from, 2014 by default. VEGA never samples a frame recorded before it, and a label common only in earlier years will finish short." -%}
+                        {%- set t = "Set the earliest campaign year to draw frames from, 2014 by default; the tested position table starts in 2009. VEGA samples no frame from an earlier campaign (a survey that ran into January counts in its campaign year), so a label common only in earlier years will finish short." -%}
                         <div class="field-head">
                             <label for="s3-min-year">Earliest year</label>
                             {{ q(t, "the earliest year") }}
@@ -668,7 +668,7 @@
                             title="{{ t }}">
                     </div>
                     <div class="form-group">
-                        {%- set t = "Set the latest survey year frames may be drawn from, 2025 by default. VEGA never samples a frame recorded after it." -%}
+                        {%- set t = "Set the latest campaign year to draw frames from, 2025 by default. VEGA samples no frame from a later campaign." -%}
                         <div class="field-head">
                             <label for="s3-max-year">Latest year</label>
                             {{ q(t, "the latest year") }}
@@ -702,14 +702,14 @@
                     <ul>
                         <li><strong>Not enough frames exist.</strong> A rare label may appear in fewer frames than the target, so every available frame is taken and the count still falls short.</li>
                         <li><strong>Year range.</strong> Earliest year and Latest year shrink the pool. A label common only outside that window will be scarce inside it.</li>
-                        <li><strong>Pre-2020 frames without point coordinates.</strong> Older frames are kept only when their point coordinates are on file; frames missing them are dropped before selection, which lowers the count for labels concentrated in early years.</li>
+                        <li><strong>Frames without tested positions.</strong> Every point comes from the tested position table, which has no positions for some transects (many of 2014) and whose photos of March and April 2018 are missing from VEGA's copy. Those frames are left out before selection.</li>
                     </ul>
                 </details>
 
                 <div class="btn-group panel-actions">
                     <button class="btn btn-magenta" id="s3-run-btn" onclick="runStep(3)"
                         title="Choose frames with the target labels, instance count and year range set here. VEGA verifies that every chosen frame's image is really on disk before it writes the selection.">Run Image Selection</button>
-                    <button class="btn btn-outline btn-sm" onclick="openStepFolder(3)" title="Open the Step 3 output folder, where the chosen-frame list, the route files and the diagnostic plots sit, in the system file manager.">Open Folder</button>
+                    <button class="btn btn-outline btn-sm" onclick="openStepFolder(3)" title="Open the Step 3 output folder, where the chosen-frame list, the chosen points and the diagnostic plots sit, in the system file manager.">Open Folder</button>
                 </div>
                 <div id="s3-progress" class="progress-bar-container" style="display:none">
                     <div class="progress-bar"><div class="progress-fill" id="s3-progress-fill"></div></div>
@@ -910,7 +910,7 @@
                         <div id="s4test-route-bar" style="height:100%;width:0%;background:var(--magenta);transition:width .3s"></div>
                     </div>
                     <div id="s4test-route-hint" class="hint" style="margin:8px 0 4px">
-                        A routing pass is running in the background and is holding the GPU. It runs about one image per second.
+                        A routing pass is running in the background. A selection from the tested position table takes seconds; an older selection whose drawn letters must be read holds the GPU, about one image per second.
                     </div>
                     <div class="btn-group" id="s4test-route-actions">
                         <button class="btn btn-danger btn-sm" onclick="stopStep4testRoute()"

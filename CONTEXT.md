@@ -1,8 +1,8 @@
 # VEGA (`reef_point_seg`)
 
-Last updated: 2026-10-29 (LO)
+Last updated: 2026-12-17 (LO)
 
-VEGA (module `reef_point_seg`, formerly named Reef Point Seg) turns TCRMP point-count records into SAM3-assisted coral masks and trains YOLO11 segmentation models from them, and trains YOLO11 detectors from staged bounding-box datasets. This glossary fixes the words the orchestrator, its sub-apps, the coverage matrix, the Bounding Boxes page and the training steps share; it is vocabulary only, and procedures live in `README.md`. Decision records live in `docs/adr/` (index at `docs/adr/README.md`): 0001 the non-TCRMP scope rule, 0002 one training surface (the VEGA main window), 0003 runs compare only on the same split and the same metric family, 0004 staged datasets carry their split pins, 0005 training recipes are chosen by a declared task and subject, 0006 Annotate Images exports are a training source, 0007 a project declares its family and the rail shows only its stages, 0008 the runs table names training data and drops comparability from the screen, 0009 a run starts from a base model and continuing from a VEGA model is the advanced choice.
+VEGA (module `reef_point_seg`, formerly named Reef Point Seg) turns TCRMP point-count records into SAM3-assisted coral masks and trains YOLO11 segmentation models from them, and trains YOLO11 detectors from staged bounding-box datasets. This glossary fixes the words the orchestrator, its sub-apps, the coverage matrix, the Bounding Boxes page and the training steps share; it is vocabulary only, and procedures live in `README.md`. Decision records live in `docs/adr/` (index at `docs/adr/README.md`): 0001 the non-TCRMP scope rule, 0002 one training surface (the VEGA main window), 0003 runs compare only on the same split and the same metric family, 0004 staged datasets carry their split pins, 0005 training recipes are chosen by a declared task and subject, 0006 Annotate Images exports are a training source, 0007 a project declares its family and the rail shows only its stages, 0008 the runs table names training data and drops comparability from the screen, 0009 a run starts from a base model and continuing from a VEGA model is the advanced choice, 0010 every point comes from the tested position table.
 
 ## Language
 
@@ -29,6 +29,10 @@ _Avoid_: photo, still, clip (the clip is the video the frame came from).
 **Point**:
 One CPC point-count record: a pixel position on a frame with the species code recorded there, which the pipeline uses as a SAM3 click prompt.
 _Avoid_: annotation (a mask is the annotation), click, marker.
+
+**Tested position table**:
+`supporting_data/point_positions_v1/positions_v1.csv`: every recoverable scored point of 2009 to 2025 with the photo it was scored on, its pixel position on that photo and the analyst's code, built and tested on 2026-12-16. Step 3 takes every point from it, and step 4 copies those points as they are (decision record 0010).
+_Avoid_: CPC coordinates or OCR points (the two older point sources it replaced), all_points (the workbook table without positions).
 
 **Label**:
 A species or category code (for example PA) with its full name (Porites astreoides), drawn from the master codes table; the target of a mask and of Step 3 selection. A label can be a coarse category such as Sponge, so "label" is the neutral word.

@@ -1,7 +1,8 @@
 """Persisted clip index (Task 1.4, 2026-08-26): hit path, staleness detection
 via the directory-mtime sentinel, and listing parity between the cached path
-and a fresh walk for all three consumers (chooseImages build_clip_index,
-placePoints _walk_index jpg+cpc, make_lores_variants _iter_images).
+and a fresh walk for both consumers (placePoints _walk_index jpg+cpc,
+make_lores_variants _iter_images). Step 3 stopped finding photos by name on
+2026-12-17 and no longer reads the index.
 
 Run: env/bin/python scripts/tests/test_clip_index.py
 """
@@ -114,26 +115,7 @@ check(CI.LAST_INDEX_SOURCE == "walk" and l6 == l5, "corrupt index rebuilt via wa
 check(CI.list_files(os.path.join(FIX, "nope")) == [], "missing clip_dir lists []")
 check(CI.list_files("") == [], "empty clip_dir lists []")
 
-# ── Consumer parity: chooseImages ───────────────────────────────────
-sys.path.insert(0, os.path.join(SCRIPTS, "TCRMPcvr_chooseImages", "src"))
-import select_images as SI
-
-cached = SI.build_clip_index(FIX)
-check(SI._persisted_file_list(FIX) is not None, "chooseImages sees the index")
-real_pfl = SI._persisted_file_list
-SI._persisted_file_list = lambda d: None   # force the fallback walk
-walked = SI.build_clip_index(FIX)
-SI._persisted_file_list = real_pfl
-check(cached == walked and len(cached) > 0,
-      f"chooseImages stem index parity cache vs walk ({len(cached)} stems)")
-check(cached["frame_a"].endswith(os.path.join("SiteA", "frame_a.jpg")),
-      "canonical ranking preserved (flat original beats JPEG/ and _edit dups)")
-
 # ── Consumer parity: placePoints (jpg + cpc) ────────────────────────
-# Both apps ship a src/config.py; drop chooseImages' copy from the module
-# cache and path so placePoints' app.py binds to its own config.
-sys.modules.pop("config", None)
-sys.path.remove(os.path.join(SCRIPTS, "TCRMPcvr_chooseImages", "src"))
 sys.path.insert(0, os.path.join(SCRIPTS, "TCRMPclip_placePoints", "src"))
 import app as PP
 

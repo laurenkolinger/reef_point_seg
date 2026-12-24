@@ -157,10 +157,9 @@ with tempfile.TemporaryDirectory(prefix="ci_") as d:
     check([os.path.basename(p) for p in CI.list_files(d, rebuild=True)] == ["x.jpg"],
           "list_files omits the held copy")
 
-print("select_images and placePoints walk fallbacks skip _superseded")
+print("the placePoints walk fallback skips _superseded")
 for modname, subdir, fn, args in (
-        ("select_images", "TCRMPcvr_chooseImages", "build_clip_index", ()),
-        ("app", "TCRMPclip_placePoints", "_walk_index", ((".jpg", ".jpeg"),))):
+        ("app", "TCRMPclip_placePoints", "_walk_index", ((".jpg", ".jpeg"),)),):
     srcdir = os.path.join(SCRIPTS, subdir, "src")
     sys.path.insert(0, srcdir)
     try:

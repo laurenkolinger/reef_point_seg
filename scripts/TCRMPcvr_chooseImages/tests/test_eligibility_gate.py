@@ -1,4 +1,4 @@
-"""Eligibility gate: a frame survives only if its image AND point source resolve.
+"""Eligibility gate: a frame survives only if its photo file exists.
 Run: env/bin/python scripts/TCRMPcvr_chooseImages/tests/test_eligibility_gate.py
 """
 # Keep this suite off the live mask registry, expert library and clip index
@@ -13,7 +13,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
-import os, sys, traceback
+import os, sys, shutil, tempfile, traceback
 import pandas as pd
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
@@ -26,43 +26,42 @@ def run(fn):
     try: fn(); _R.append((fn.__name__, True, "")); print(f"  PASS {fn.__name__}")
     except Exception as e: _R.append((fn.__name__, False, f"{e}\n{traceback.format_exc()}")); print(f"  FAIL {fn.__name__}: {e}")
 
-def _binary():
-    # 4 frames: pre-2020 with/without cpc; 2020+ with/without pts. All have images.
-    rows = [
-        {"frame_id": "f_pre_ok",  "year_int": 2016, "date": "2016-08-15", "site": "BWR", "transect": 1, "frame": 1, "PA": 1},
-        {"frame_id": "f_pre_no",  "year_int": 2016, "date": "2016-08-15", "site": "BWR", "transect": 1, "frame": 2, "PA": 1},
-        {"frame_id": "f_post_ok", "year_int": 2022, "date": "2022-06-01", "site": "FLC", "transect": 3, "frame": 7, "PA": 1},
-        {"frame_id": "f_post_no", "year_int": 2022, "date": "2022-06-01", "site": "FLC", "transect": 3, "frame": 8, "PA": 1},
-    ]
+def _binary(paths):
+    """Four frames of one site; `paths` is the list of their photo paths."""
+    rows = [{"frame_id": f"f{i}", "year_int": 2016 + i, "PA": 1, "source_image": p}
+            for i, p in enumerate(paths)]
     return pd.DataFrame(rows).set_index("frame_id")
 
-def _names(b):
-    return {fid: si.build_image_filename(str(b.loc[fid,"date"]), b.loc[fid,"site"], int(b.loc[fid,"transect"]), int(b.loc[fid,"frame"])) for fid in b.index}
+def test_keeps_only_frames_whose_photo_exists():
+    d = tempfile.mkdtemp(prefix="eligibility_gate_")
+    try:
+        paths = [os.path.join(d, f"p{i}.jpg") for i in range(4)]
+        for p in paths[:2] + paths[3:]:
+            open(p, "w").close()
+        keep, excl = si.photo_eligibility(_binary(paths))
+        check(keep == ["f0", "f1", "f3"], f"kept wrong set: {keep}")
+        check(excl == {"image_missing": 1}, f"image_missing count: {excl}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
-def test_keeps_only_resolvable_frames():
-    b = _binary(); nm = _names(b)
-    # Every frame HAS an image; pre_no lacks CPC; post_no lacks _pts.
-    clip_index = {}
-    for fid, base in nm.items():
-        clip_index[base] = f"/clip/{base}.jpg"
-    clip_index[nm["f_post_ok"] + "_pts"] = f"/clip/{nm['f_post_ok']}_pts.jpg"
-    cpc_basenames = {nm["f_pre_ok"]}
-    keep, excl = si.frame_eligibility(b, clip_index, cpc_basenames, si.build_image_filename)
-    check(set(keep) == {"f_pre_ok", "f_post_ok"}, f"kept wrong set: {keep}")
-    check(excl["cpc_missing"] == 1, f"cpc_missing={excl['cpc_missing']}")
-    check(excl["pts_missing"] == 1, f"pts_missing={excl['pts_missing']}")
+def test_no_photos_at_all_excludes_every_frame_once():
+    paths = ["/nonexistent/a.jpg", "/nonexistent/b.jpg"]
+    keep, excl = si.photo_eligibility(_binary(paths))
+    check(keep == [], f"no photo -> nothing eligible, got {keep}")
+    check(excl["image_missing"] == 2, f"image_missing={excl['image_missing']}")
 
-def test_image_missing_excluded_even_with_points():
-    b = _binary(); nm = _names(b)
-    clip_index = {}  # NO images at all
-    clip_index[nm["f_pre_ok"] + "_pts"] = "x"  # irrelevant
-    cpc_basenames = {nm["f_pre_ok"], nm["f_pre_no"]}
-    keep, excl = si.frame_eligibility(b, clip_index, cpc_basenames, si.build_image_filename)
-    check(keep == [], f"no image -> nothing eligible, got {keep}")
-    check(excl["image_missing"] == 4, f"image_missing={excl['image_missing']}")
+def test_a_directory_is_not_a_photo():
+    d = tempfile.mkdtemp(prefix="eligibility_gate_")
+    try:
+        keep, excl = si.photo_eligibility(_binary([d]))
+        check(keep == [] and excl["image_missing"] == 1, f"{keep} {excl}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 if __name__ == "__main__":
-    for fn in (test_keeps_only_resolvable_frames, test_image_missing_excluded_even_with_points):
+    for fn in (test_keeps_only_frames_whose_photo_exists,
+               test_no_photos_at_all_excludes_every_frame_once,
+               test_a_directory_is_not_a_photo):
         run(fn)
     ok = sum(1 for _, p, _ in _R if p)
     print(f"\n{ok}/{len(_R)} passed")

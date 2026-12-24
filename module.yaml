@@ -62,6 +62,10 @@ outputs:
     path_template: "${projects_dir}/{project_id}/step3_chooseImages/reserve_frames.csv"
     eml: true
 
+  - dataset: "reef_point_seg_selected_points"          # step3 tested points of every chosen frame (step 4 copies them as they are)
+    path_template: "${projects_dir}/{project_id}/step3_chooseImages/selected_points.csv"
+    eml: true
+
   - dataset: "reef_point_seg_sam_click_prompts"        # step4 per-year click prompts JSON
     path_template: "${projects_dir}/{project_id}/step4_routeChosenImages/{year}/ids/sam_click_prompts.json"
     eml: true

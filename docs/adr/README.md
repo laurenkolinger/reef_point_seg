@@ -1,6 +1,6 @@
 # Decision records: VEGA (module `reef_point_seg`)
 
-Last updated: 2026-10-29 (LO)
+Last updated: 2026-12-17 (LO)
 
 This folder holds the decision records (ADRs) for the `reef_point_seg` module. A record is written when a change establishes or reverses a design rule that had real alternatives, is hard to reverse, and would surprise a future reader. Platform-wide decisions go to `/mnt/rip/vicarius_drive/docs/adr/`, not here.
 
@@ -17,6 +17,7 @@ This folder holds the decision records (ADRs) for the `reef_point_seg` module. A
 | [0007](0007-a-project-declares-its-family-and-the-rail-shows-only-its-stages.md) | A project declares its family, and the rail shows only its stages | accepted |
 | [0008](0008-the-runs-table-names-training-data-and-drops-comparability-from-the-screen.md) | The runs table names training data and drops comparability from the screen | accepted |
 | [0009](0009-a-run-starts-from-a-base-model-and-continuing-from-a-vega-model-is-the-advanced-choice.md) | A run starts from a base model, and continuing from a VEGA model is the advanced choice | accepted |
+| [0010](0010-every-point-comes-from-the-tested-position-table.md) | Every point comes from the tested position table | accepted |
 
 ## Conventions
 

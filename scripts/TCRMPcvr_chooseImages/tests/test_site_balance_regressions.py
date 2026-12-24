@@ -286,7 +286,8 @@ def test_summary_lines_render_the_reason():
         candidates=100, eligible=70, selected=20, reserve=50,
         species_list=["SPA", "SPB"],
         achieved={"SPA": 40, "SPB": 20}, target=40,
-        exclusions={"image_missing": 0, "cpc_missing": 0, "pts_missing": 0},
+        exclusions={"image_missing": 0, "name_collision": 0, "bad_row": 0,
+                    "bad_photo_path": 0},
         reasons={"SPA": "ok", "SPB": "cap-limited"})
     txt = "\n".join(lines)
     check("cap-limited" in txt,
@@ -369,10 +370,9 @@ def test_reserve_rows_lead_with_under_represented_sites():
     # A deliberately skewed selection: CRB takes 20, BPT 4, CBS 0.
     selected = ([f"CRB{i:02d}" for i in range(20)]
                 + [f"BPT{i:02d}" for i in range(4)])
-    clip_index = {}
 
     rows = si.build_reserve_rows(binary, selected, ["PA"],
-                                 si.build_image_filename, clip_index)
+                                 si.build_image_filename)
 
     check(len(rows) == len(binary) - len(selected),
           f"reserve is the eligible pool minus the selection: {len(rows)}")
@@ -404,7 +404,7 @@ def test_reserve_rows_keep_random_order_within_a_site():
     within = []
     for _ in range(8):
         rows = sorted(si.build_reserve_rows(binary, selected, ["PA"],
-                                            si.build_image_filename, {}),
+                                            si.build_image_filename),
                       key=lambda r: r["reserve_rank"])
         site_orders.append([r["site"] for r in rows])
         within.append([r["frame_id"] for r in rows if r["site"] == "CBS"])
@@ -418,7 +418,7 @@ def test_reserve_rows_keep_random_order_within_a_site():
 # ── end to end: main() actually writes selection_summary.json ───────────────
 
 def test_main_writes_selection_summary_json():
-    """Drive main() over a synthetic pool and read the JSON back.
+    """Drive main() over a synthetic positions table and read the JSON back.
 
     Everything lives in a temp tree that is removed in the finally block; no
     project data is touched and no service is started.
@@ -435,14 +435,12 @@ def test_main_writes_selection_summary_json():
                             dir=scratch if os.path.isdir(scratch) else None)
     cfg = si.config
     saved = {k: getattr(cfg, k) for k in
-             ("CLIP_DIR", "CPC_ALL_DIR", "OUTPUT_DIR", "_RECODE_DIR",
-              "_REPO_DIR")}
+             ("CLIP_DIR", "OUTPUT_DIR")}
     saved_argv = sys.argv[:]
     try:
         clip_dir = os.path.join(root, "clip")
         out_dir = os.path.join(root, "output")
-        empty = os.path.join(root, "empty")
-        for d in (clip_dir, out_dir, empty):
+        for d in (clip_dir, out_dir):
             os.makedirs(d, exist_ok=True)
 
         sites = [f"S{i:02d}" for i in range(8)]
@@ -454,36 +452,37 @@ def test_main_writes_selection_summary_json():
                 transect = (f_idx % 3) + 1
                 base = si.build_image_filename(date, site, transect, f_idx)
                 open(os.path.join(clip_dir, base + ".jpg"), "w").close()
-                open(os.path.join(clip_dir, base + "_pts.jpg"), "w").close()
-                rows.append({"date": date, "year": year, "site": site,
-                             "transect": transect, "frame": f_idx,
-                             "species_code": "PA", "category": "Coral",
-                             "point_label": "PA", "x": 1000, "y": 700})
+                codes = [("A", "PA")]
                 if si_idx < 3:
-                    rows.append({"date": date, "year": year, "site": site,
-                                 "transect": transect, "frame": f_idx,
-                                 "species_code": "OFAV", "category": "Coral",
-                                 "point_label": "OFAV", "x": 1200, "y": 800})
+                    codes.append(("B", "OFAV"))
+                for letter, code in codes:
+                    rows.append({
+                        "survey": f"TCRMP{date.replace('-', '')}_clip_{site}",
+                        "year": year, "survey_date": date.replace("-", ""),
+                        "site": site, "transect": transect, "frame": f_idx,
+                        "clip_frame": f_idx, "letter": letter,
+                        "x_px": 1000 if letter == "A" else 1200,
+                        "y_px": 700 if letter == "A" else 800,
+                        "photo_w": 3840, "photo_h": 2160, "code": code,
+                        "category": "Coral", "source": "cpc",
+                        "numbering": "transect", "photo": base + ".jpg"})
 
-        ap_path = os.path.join(root, "all_points.csv")
+        ap_path = os.path.join(root, "positions.csv")
         with open(ap_path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
             w.writerows(rows)
         mc_path = os.path.join(root, "master_codes.csv")
         with open(mc_path, "w", newline="") as f:
-            f.write("code,name\nPA,Porites astreoides\nOFAV,Orbicella faveolata\n")
+            f.write("code,category,name\nPA,Coral,Porites astreoides\nOFAV,Coral,Orbicella faveolata\n")
 
         cfg.CLIP_DIR = clip_dir
-        cfg.CPC_ALL_DIR = empty
         cfg.OUTPUT_DIR = out_dir
-        cfg._RECODE_DIR = empty
-        cfg._REPO_DIR = empty
 
-        sys.argv = ["select_images.py", "--all-points", ap_path,
+        sys.argv = ["select_images.py", "--positions", ap_path,
                     "--master-codes", mc_path, "--species", "PA", "OFAV",
                     "--target", "40", "--min-year", "2022",
-                    "--max-year", "2023", "--skip-image-check"]
+                    "--max-year", "2023"]
         si.main()
 
         json_path = os.path.join(out_dir, "selection_summary.json")
