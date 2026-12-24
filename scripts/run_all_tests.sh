@@ -157,6 +157,8 @@ SUITES=(
   "py _reefreview/tests/test_screening.py"
   "js _reefreview/tests/test_viewer_core.js"
   "js _reefreview/tests/test_viewer_dom.js"
+  # Step 1 reads every point of the older workbooks, typed codes only, frames numbered from the first row.
+  "py TCRMPcvr_makeAllPoints/tests/test_older_workbooks.py"
   "py TCRMPcvr_chooseImages/tests/test_selection_topup.py"
   # Season-agnostic image resolver + informative outputs (Step 3).
   "py TCRMPcvr_chooseImages/tests/test_image_resolver.py"

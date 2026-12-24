@@ -13,7 +13,8 @@ Usage:
 Outputs:
     output/all_points_YYYYMMDD.csv   - Every benthic point observation
     output/master_codes.csv          - Species code lookup table
-    output/parse_log.txt             - Parse log with errors and stats
+    output/parse_log.txt             - Parse log with errors, stats, and the older
+                                       sheets whose stated number of points differs
 """
 import os
 import re
@@ -68,6 +69,13 @@ POINT_LABELS_20 = list('ABCDEFGHIJKLMNOPQRST')
 POINT_LABELS_15 = list('ABCDEFGHIJKLMNO')
 POINT_LABELS_10 = list('ABCDEFGHIJ')
 ALL_POINT_LABELS = set(POINT_LABELS_20)
+
+# Legacy template (2001 to 2016): one sheet per transect. The rows above
+# LEGACY_FIRST_ROW (counted from 0) hold the survey's place, date, depth and
+# number of data points; the points start at the first row labeled A below.
+LEGACY_FIRST_ROW = 8
+LEGACY_TRANSECTS = range(1, 7)
+LEGACY_SHEET = re.compile(r'\d\dTRAN')
 
 LOC_TO_SITE = {
     'flat cay': 'FLC', 'brewers bay': 'BWR', 'salt river west': 'SRW',
@@ -280,184 +288,126 @@ def parse_modern_rawdata(filepath, file_codes=None):
     return points, codes
 
 
-def parse_legacy_xls(filepath):
-    wb = xlrd.open_workbook(filepath)
-    codes = parse_codes_legacy(wb)
-    points = []
+def _point_letter(value):
+    """Point letter A to T of a label cell, or None. Two real sheets write J as 'J*'."""
+    letter = str(value).strip().rstrip('*').strip().upper() if value is not None else ''
+    return letter if letter in ALL_POINT_LABELS else None
 
-    for t_num in range(1, 7):
-        sheet_name = f'{t_num:02d}TRAN'
-        if sheet_name not in wb.sheet_names():
+
+def _stated_count(rows):
+    """Number of data points the header of a legacy sheet states, or None when it states none."""
+    for label, value in rows[:LEGACY_FIRST_ROW]:
+        if label is not None and 'data point' in str(label).lower():
+            return int(value) if isinstance(value, (int, float)) else None
+    return None
+
+
+def _read_legacy_rows(rows):
+    """Read the points of one legacy transect sheet.
+
+    Reading starts at the first row labeled A. The species summary in column F
+    stands beside the points, so it does not mark where they begin. Only the
+    typed code (column A) makes a point: the check column repeats it by formula,
+    and holds an error or another transect's code where nothing was typed. Every
+    row labeled A starts a frame, scored or not, so a blank frame keeps its
+    number.
+
+    rows: (column A, column B) of every sheet row, top to bottom, with None for
+    an Excel error.
+    Returns (points with frame, point_label and species_code; list of typed
+    texts that are notes or have no letter, each with its sheet row).
+    Example: rows 11 to 20 typed and labeled A to J give ten points of frame 1.
+    """
+    points, left_out, frame = [], [], 0
+    for row_number, (typed, label) in enumerate(rows[LEGACY_FIRST_ROW:], LEGACY_FIRST_ROW + 1):
+        letter = _point_letter(label)
+        if letter == 'A':
+            frame += 1
+        if frame == 0:
             continue
-        ws = wb.sheet_by_name(sheet_name)
-
-        location = None
-        date = None
-        try:
-            location = ws.cell(0, 1).value
-            if isinstance(location, str):
-                location = location.strip()
-        except (IndexError, TypeError):
-            pass
-        try:
-            date = excel_serial_to_date(ws.cell(3, 1).value)
-        except (IndexError, TypeError):
-            pass
-
-        # Skip the species lookup table at the top of each sheet.
-        # The lookup table has species descriptions in column 5.
-        # Find the last row with a description, then start at the next "A" label.
-        last_desc_row = 9
-        for r in range(10, ws.nrows):
-            try:
-                desc = ws.cell(r, 5).value
-                if desc and str(desc).strip():
-                    last_desc_row = r
-            except (IndexError, TypeError):
-                pass
-
-        # Start at the next row after the lookup table that has label "A"
-        data_start = last_desc_row + 1
-        for r in range(last_desc_row + 1, ws.nrows):
-            try:
-                label = ws.cell(r, 1).value
-                if label and str(label).strip().upper() == 'A':
-                    data_start = r
-                    break
-            except (IndexError, TypeError):
-                pass
-
-        frame = 0
-        for r in range(data_start, ws.nrows):
-            try:
-                point_label = ws.cell(r, 1).value
-                if point_label is None or str(point_label).strip() == '':
-                    continue
-                point_label = str(point_label).strip().upper()
-                if point_label not in ALL_POINT_LABELS:
-                    continue
-
-                species = None
-                try:
-                    species = _clean_species(ws.cell(r, 4).value)
-                except (IndexError, TypeError):
-                    pass
-                if not species:
-                    try:
-                        species = _clean_species(ws.cell(r, 0).value)
-                    except (IndexError, TypeError):
-                        continue
-                if not species:
-                    continue
-
-                # Frame increments when label resets to 'A'
-                if point_label == 'A':
-                    frame += 1
-                points.append({
-                    'location': location, 'date': date,
-                    'transect': t_num, 'frame': frame,
-                    'point_label': point_label, 'species_code': species,
-                })
-            except (IndexError, TypeError):
-                continue
-
-    return points, codes
+        species = _clean_species(typed)
+        if not species:
+            continue
+        if letter is None or len(species.split()) > 1:
+            left_out.append(f'row {row_number}: {str(typed).strip()}')
+            continue
+        points.append({'frame': frame, 'point_label': letter, 'species_code': species})
+    return points, left_out
 
 
-def parse_legacy_xlsx(filepath):
-    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
-    codes = {}
+def _legacy_points(sheets, sheet_checks=None):
+    """Read every transect sheet of a legacy workbook.
+
+    sheets: {sheet name: rows as _read_legacy_rows takes them}.
+    sheet_checks: optional list that receives one dict per transect sheet with
+    sheet, used (False beyond 06TRAN), stated and read (numbers of points) and
+    left_out, so the caller can report what a sheet holds and the table lacks.
+    Returns the points of sheets 01TRAN to 06TRAN.
+    """
     points = []
+    for name, rows in sheets.items():
+        transect = int(name[:2])
+        used = transect in LEGACY_TRANSECTS
+        sheet_points, left_out = _read_legacy_rows(rows)
+        if sheet_checks is not None:
+            sheet_checks.append({'sheet': name, 'used': used, 'stated': _stated_count(rows),
+                                 'read': len(sheet_points), 'left_out': left_out})
+        if not used:
+            continue
+        location = rows[0][1] if rows else None
+        if isinstance(location, str):
+            location = location.strip()
+        date = excel_serial_to_date(rows[3][1]) if len(rows) > 3 else None
+        points.extend({'location': location, 'date': date, 'transect': transect, **p} for p in sheet_points)
+    return points
 
+
+def _xls_value(ws, row, col):
+    """Value of an .xls cell: None for an error or a cell outside the sheet, whole numbers as int."""
+    if col >= ws.ncols:
+        return None
+    cell = ws.cell(row, col)
+    if cell.ctype == xlrd.XL_CELL_ERROR:      # stored as a number: 42 is #N/A, 23 is #REF!
+        return None
+    if isinstance(cell.value, float) and cell.value.is_integer():
+        return int(cell.value)
+    return cell.value
+
+
+def parse_legacy_xls(filepath, sheet_checks=None):
+    """Read a legacy .xls workbook. Returns (points, codes); sheet_checks as in _legacy_points."""
+    wb = xlrd.open_workbook(filepath)
+    sheets = {}
+    for name in sorted(filter(LEGACY_SHEET.fullmatch, wb.sheet_names())):
+        ws = wb.sheet_by_name(name)
+        sheets[name] = [(_xls_value(ws, r, 0), _xls_value(ws, r, 1)) for r in range(ws.nrows)]
+    return _legacy_points(sheets, sheet_checks), parse_codes_legacy(wb)
+
+
+def parse_legacy_xlsx(filepath, sheet_checks=None):
+    """Read a legacy workbook saved as .xlsx. Returns (points, codes); sheet_checks as in _legacy_points."""
+    wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+    try:
+        codes = _codes_from_appendix(wb)
+        sheets = {name: list(wb[name].iter_rows(max_col=2, values_only=True))
+                  for name in sorted(filter(LEGACY_SHEET.fullmatch, wb.sheetnames))}
+    finally:
+        wb.close()
+    return _legacy_points(sheets, sheet_checks), codes
+
+
+def _codes_from_appendix(wb):
+    """Species codes of the appendix sheets of a legacy .xlsx workbook: {code: {category, name}}."""
+    codes = {}
     for sname in wb.sheetnames:
         if 'appendix' in sname.lower():
-            ws = wb[sname]
-            for row in ws.iter_rows(values_only=True):
+            for row in wb[sname].iter_rows(values_only=True):
                 if row and len(row) > 5 and isinstance(row[5], str) and '(' in row[5]:
                     m = re.match(r'(.+?)\s*\((\w+)\)\s*-\s*(.+)', row[5].strip())
                     if m:
                         code = m.group(2).strip().upper()
                         codes[code] = {'category': m.group(3).strip().capitalize(), 'name': m.group(1).strip()}
-
-    for t_num in range(1, 7):
-        sheet_name = f'{t_num:02d}TRAN'
-        if sheet_name not in wb.sheetnames:
-            continue
-        ws = wb[sheet_name]
-        rows_list = list(ws.rows)
-
-        location = None
-        date = None
-        try:
-            location = rows_list[0][1].value
-            if isinstance(location, str):
-                location = location.strip()
-        except (IndexError, TypeError):
-            pass
-        try:
-            date = excel_serial_to_date(rows_list[3][1].value)
-        except (IndexError, TypeError):
-            pass
-
-        # Skip species lookup table (rows with description in column 5)
-        last_desc_row = 9
-        for row_idx in range(10, len(rows_list)):
-            row = rows_list[row_idx]
-            try:
-                desc = row[5].value if len(row) > 5 else None
-                if desc and str(desc).strip():
-                    last_desc_row = row_idx
-            except (IndexError, TypeError):
-                pass
-
-        data_start = last_desc_row + 1
-        for row_idx in range(last_desc_row + 1, len(rows_list)):
-            row = rows_list[row_idx]
-            try:
-                label = row[1].value
-                if label and str(label).strip().upper() == 'A':
-                    data_start = row_idx
-                    break
-            except (IndexError, TypeError):
-                pass
-
-        frame = 0
-        for row_idx in range(data_start, len(rows_list)):
-            row = rows_list[row_idx]
-            try:
-                point_label = row[1].value
-                if not point_label:
-                    continue
-                point_label = str(point_label).strip().upper()
-                if point_label not in ALL_POINT_LABELS:
-                    continue
-
-                species = None
-                try:
-                    species = _clean_species(row[4].value)
-                except (IndexError, TypeError):
-                    pass
-                if not species:
-                    try:
-                        species = _clean_species(row[0].value)
-                    except (IndexError, TypeError):
-                        continue
-                if not species:
-                    continue
-
-                # Frame increments when label resets to 'A'
-                if point_label == 'A':
-                    frame += 1
-                points.append({
-                    'location': location, 'date': date,
-                    'transect': t_num, 'frame': frame,
-                    'point_label': point_label, 'species_code': species,
-                })
-            except (IndexError, TypeError):
-                continue
-
-    wb.close()
-    return points, codes
+    return codes
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +430,33 @@ def find_all_cvr_files(root):
 # Main
 # ---------------------------------------------------------------------------
 
+def log_sheet_checks(sheet_checks, log):
+    """Log where the legacy sheets and the table differ.
+
+    Each legacy sheet states its number of data points, an independent count of
+    what was read. Also named: typed texts that are no point, and sheets beyond
+    06TRAN that hold points.
+    sheet_checks: dicts of _legacy_points with the workbook name added.
+    """
+    used = [c for c in sheet_checks if c['used']]
+    if not used:
+        return
+    differ = [c for c in used if c['read'] != (c['stated'] or 0)]
+    log(f"\nOlder workbooks: {sum(c['read'] for c in used)} points in {len(used)} transect sheets; "
+        f"{len(used) - len(differ)} sheets hold the number of points they state")
+    for c in differ:
+        stated = 'no number' if c['stated'] is None else c['stated']
+        log(f"  {c['workbook']} {c['sheet']}: states {stated}, read {c['read']}")
+    for c in used:
+        for text in c['left_out']:
+            log(f"  {c['workbook']} {c['sheet']} {text} (left out, not a code at a point)")
+    unread = [c for c in sheet_checks if not c['used'] and c['read']]
+    if unread:
+        log("  Transect sheets beyond 06TRAN, not in the table:")
+    for c in unread:
+        log(f"  {c['workbook']} {c['sheet']}: {c['read']} points")
+
+
 def main(cvr_root=None, output_dir=None):
     if cvr_root is None:
         cvr_root = os.path.abspath(DEFAULT_CVR_ROOT)
@@ -500,6 +477,7 @@ def main(cvr_root=None, output_dir=None):
     all_points = []
     master_codes = {}
     errors = []
+    sheet_checks = []
     stats = defaultdict(int)
 
     for i, filepath in enumerate(files):
@@ -508,6 +486,7 @@ def main(cvr_root=None, output_dir=None):
             log(f"  Processing file {i+1}/{len(files)}: {filename}")
 
         file_date, file_site = parse_filename(filename)
+        file_checks = []
 
         try:
             fmt = detect_format(filepath)
@@ -516,9 +495,9 @@ def main(cvr_root=None, output_dir=None):
             if fmt in ('modern', 'intermediate'):
                 points, codes = parse_modern_rawdata(filepath)
             elif fmt == 'legacy':
-                points, codes = parse_legacy_xls(filepath)
+                points, codes = parse_legacy_xls(filepath, file_checks)
             elif fmt == 'legacy_xlsx':
-                points, codes = parse_legacy_xlsx(filepath)
+                points, codes = parse_legacy_xlsx(filepath, file_checks)
             else:
                 errors.append((filepath, f"Unknown format: {fmt}"))
                 continue
@@ -535,6 +514,7 @@ def main(cvr_root=None, output_dir=None):
                         pt.get('location', '').lower().strip() if pt.get('location') else '')
 
             all_points.extend(points)
+            sheet_checks.extend({'workbook': filename, **c} for c in file_checks)
 
         except Exception as e:
             errors.append((filepath, str(e)))
@@ -548,6 +528,7 @@ def main(cvr_root=None, output_dir=None):
             log(f"  {os.path.basename(fp)}: {err}")
         if len(errors) > 20:
             log(f"  ... and {len(errors) - 20} more")
+    log_sheet_checks(sheet_checks, log)
 
     # Build dataframe
     df = pd.DataFrame(all_points)
