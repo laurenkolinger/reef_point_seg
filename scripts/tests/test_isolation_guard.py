@@ -161,11 +161,153 @@ def test_install_keeps_a_board_provided_dir_and_replaces_a_live_one():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ── round 2 (2026-11-05 review, N10): the live event database ──────────────
+# Every probe here builds its OWN scratch "VICARIUS_ROOT" with a minimal
+# events table and points a child process's VICARIUS_ROOT at it BEFORE
+# _isolation is even imported there, so that child treats the scratch copy,
+# never the real production database, as "the live install to protect".
+# Nothing in this file ever opens the real live database for writing.
+
+def _make_fake_vicarius_root_with_db(n_events=3):
+    """A scratch VICARIUS_ROOT with a minimal _logging/db/vicarius_events.db
+    (event_id, timestamp columns only), for a child process to treat as the
+    live install via its own VICARIUS_ROOT. Returns (root, db_path)."""
+    import sqlite3
+    root = tempfile.mkdtemp(prefix="isolation_fake_vicarius_root_")
+    db_dir = os.path.join(root, "_logging", "db")
+    os.makedirs(db_dir)
+    db_path = os.path.join(db_dir, "vicarius_events.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE events (event_id TEXT PRIMARY KEY, timestamp TEXT)")
+        for i in range(n_events):
+            conn.execute("INSERT INTO events (event_id, timestamp) VALUES (?, ?)", (f"e{i}", "2026-01-01"))
+        conn.commit()
+    return root, db_path
+
+
+def test_live_event_db_path_joins_the_captured_live_root():
+    """live_event_db_path() builds its path from _LIVE_VICARIUS_ROOT, the
+    value this process's VICARIUS_ROOT held at import time (captured once,
+    a module-level constant: later changes to os.environ cannot move what
+    this guard considers live mid-process, which is the point). The
+    env-var-sensitivity of that capture itself is proved by the subprocess
+    tests below, each of which starts a fresh process with its own
+    VICARIUS_ROOT already set before _isolation is ever imported there."""
+    expected = os.path.realpath(os.path.join(ISO._LIVE_VICARIUS_ROOT, "_logging", "db", "vicarius_events.db"))
+    check(ISO.live_event_db_path() == expected, f"joins _LIVE_VICARIUS_ROOT correctly: {ISO.live_event_db_path()}")
+
+
+def test_db_fingerprint_reads_size_count_and_max_rowid_and_detects_a_change():
+    root, db_path = _make_fake_vicarius_root_with_db(3)
+    try:
+        before = ISO._db_fingerprint(db_path)
+        check(before[1] == 3, f"row count read correctly: {before}")
+        import sqlite3
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("INSERT INTO events (event_id, timestamp) VALUES ('e99', 'x')")
+            conn.commit()
+        after = ISO._db_fingerprint(db_path)
+        check(after != before, f"a real change is detected: before={before} after={after}")
+        check(after[1] == 4, f"the new row count is read: {after}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_db_fingerprint_missing_file_is_stable_all_none():
+    missing = os.path.join(tempfile.mkdtemp(prefix="isolation_missing_db_"), "nope.db")
+    try:
+        first = ISO._db_fingerprint(missing)
+        second = ISO._db_fingerprint(missing)
+        check(first == (None, None, None), f"a missing database fingerprints as all-None: {first}")
+        check(first == second, "stable across repeated calls, never flagged as a change by itself")
+    finally:
+        shutil.rmtree(os.path.dirname(missing), ignore_errors=True)
+
+
+def test_a_child_that_changes_its_own_fake_live_database_exits_nonzero():
+    """The detection fires end to end: a child process installs isolation
+    with VICARIUS_ROOT pointed at a scratch database, then writes to that
+    SAME scratch database (standing in for "the live one" from that
+    child's own point of view), and must exit with EXIT_CODE_VIOLATION."""
+    root, db_path = _make_fake_vicarius_root_with_db(2)
+    try:
+        body = (
+            "import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            "import sqlite3; conn = sqlite3.connect(%r);"
+            "conn.execute(\"INSERT INTO events (event_id, timestamp) VALUES ('e-child', 'x')\");"
+            "conn.commit(); conn.close()" % (HERE, db_path)
+        )
+        env = dict(os.environ, VICARIUS_ROOT=root)
+        bad = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True, env=env)
+        check(bad.returncode == ISO.EXIT_CODE_VIOLATION,
+              f"a child that changed its own (fake) live database exits {ISO.EXIT_CODE_VIOLATION} "
+              f"(got {bad.returncode}): {bad.stderr[-400:]}")
+        check("live platform event database changed" in bad.stderr,
+              f"the failure names the database: {bad.stderr[-400:]}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_child_that_never_touches_its_fake_live_database_exits_clean():
+    """A fake VICARIUS_ROOT that is not the real install is kept, not
+    redirected again (test_install_keeps_a_board_provided_vicarius_root
+    covers that contract); what this proves is the other half: when
+    nothing writes to the database the fingerprint is watching, the
+    process exits 0, no false positive from the mere act of fingerprinting."""
+    root, db_path = _make_fake_vicarius_root_with_db(2)
+    try:
+        body = ("import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+                "print(d['VICARIUS_ROOT'])" % HERE)
+        env = dict(os.environ, VICARIUS_ROOT=root)
+        clean = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True, env=env)
+        check(clean.returncode == 0, f"a clean child exits 0 (got {clean.returncode}: {clean.stderr[-300:]})")
+        new_root = clean.stdout.strip()
+        check(new_root == root, f"a non-default VICARIUS_ROOT is kept as-is, exactly like the label stores: {new_root!r}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_install_keeps_a_board_provided_vicarius_root():
+    """A VICARIUS_ROOT the board already pointed at a safe scratch
+    directory (not the real install) before this process started is kept,
+    the same contract the three label-store variables already have."""
+    safe = tempfile.mkdtemp(prefix="isolation_board_vicarius_root_")
+    body = ("import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            "print(d['VICARIUS_ROOT'])" % HERE)
+    env = dict(os.environ, VICARIUS_ROOT=safe)
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True, env=env)
+        check(out.stdout.strip() == safe, f"a board-provided safe VICARIUS_ROOT is kept: {out.stdout!r}")
+    finally:
+        shutil.rmtree(safe, ignore_errors=True)
+
+
+def test_install_redirects_an_explicit_real_vicarius_root():
+    """VICARIUS_ROOT explicitly set to the real install, not merely left
+    unset, must still be redirected: the danger is the value, not whether
+    it was typed out."""
+    body = ("import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            "print(d['VICARIUS_ROOT'])" % HERE)
+    env = dict(os.environ, VICARIUS_ROOT="/mnt/rip/vicarius_drive/vicarius")
+    out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True, env=env)
+    check(out.returncode == 0, f"exits clean: {out.returncode}: {out.stderr[-300:]}")
+    result = out.stdout.strip()
+    check(result != "/mnt/rip/vicarius_drive/vicarius", f"an explicit real VICARIUS_ROOT is redirected too: {result!r}")
+    check(result.startswith(tempfile.gettempdir()), f"redirected to a fresh temp dir, not kept: {result!r}")
+
+
 if __name__ == "__main__":
     test_guard_on_the_real_live_paths()
     test_rmtree_and_dir_fd_deletes_are_blocked()
     test_guard_ignores_other_paths_and_is_not_an_exception()
     test_install_isolates_env_and_exits_nonzero_on_violation()
     test_install_keeps_a_board_provided_dir_and_replaces_a_live_one()
+    test_live_event_db_path_joins_the_captured_live_root()
+    test_db_fingerprint_reads_size_count_and_max_rowid_and_detects_a_change()
+    test_db_fingerprint_missing_file_is_stable_all_none()
+    test_a_child_that_changes_its_own_fake_live_database_exits_nonzero()
+    test_a_child_that_never_touches_its_fake_live_database_exits_clean()
+    test_install_keeps_a_board_provided_vicarius_root()
+    test_install_redirects_an_explicit_real_vicarius_root()
     print("FAILED: %d" % _fail if _fail else "ALL PASS")
     sys.exit(1 if _fail else 0)

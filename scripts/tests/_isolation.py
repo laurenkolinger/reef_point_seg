@@ -1,39 +1,82 @@
 """Module: scripts/tests/_isolation.py
 
-Purpose: keep every test suite that can reach the shared label stores off the
-live copies when the suite is run alone (outside scripts/run_all_tests.sh).
+Purpose: keep every test suite that can reach the shared label stores, or the
+platform event database, off the live copies when the suite is run alone
+(outside scripts/run_all_tests.sh).
 
-The three live stores:
+The three live label stores:
   * the mask registry   <module>/inprocess/_mask_registry/
   * the expert library  <module>/inprocess/_expert_id_library/
   * the clip index      <repo>/supporting_data/clip_index/
 
-``install()`` does two things, in this order, before the code under test is
+The live platform event database:
+  * VICARIUS_ROOT/_logging/db/vicarius_events.db
+
+All four are reached under VICARIUS_ROOT (T20261103-224609 round 2, N10):
+the label stores sit under VICARIUS_ROOT/modules/reef_point_seg (the module
+root) and VICARIUS_ROOT/modules/reef_point_seg/github_repo (the clone), and
+the database sits directly under VICARIUS_ROOT. Deriving every live path
+from VICARIUS_ROOT, rather than from this file's own location, is what makes
+the guard correct when this file runs from a worktree that does not nest
+under vicarius_drive/vicarius/modules/reef_point_seg/github_repo the way the
+live clone does: before this fix, a worktree run computed a live_store_paths()
+that pointed nowhere, so the guard watched paths that could never be hit and
+only the (accidental) env-var redirect kept the three label stores safe. The
+database had no redirect and no guard at all: a suite that imports app.py
+(which imports vicarius_bridge, which reads config/pipeline.yaml's
+vicarius_logging_lib, a hardcoded absolute path to the real platform's
+logging library) wrote process_start / process_end / user_note rows straight
+into the live database, because vicarius_log.py's own DB_PATH is
+VICARIUS_ROOT / "_logging" / "db" / "vicarius_events.db" and VICARIUS_ROOT
+defaults to the real install when the variable is unset.
+
+``install()`` does three things, in this order, before the code under test is
 imported:
 
   1. Points TCRMP_MASK_REGISTRY_DIR, TCRMP_EXPERT_LIBRARY_DIR and
      TCRMP_CLIP_INDEX_DIR at fresh temp directories (the same variables the
      board sets), removed when the process exits. A value the board already
      set is kept, unless it points inside a live store.
-  2. Installs a write guard. Any attempt to open a file for writing, or to
-     create, rename, replace, remove or touch anything, under a live store
-     raises ``LiveStoreWriteError`` before the operation happens.
+  2. Points VICARIUS_ROOT itself at a fresh temp directory, on the same
+     terms, so every platform code path keyed off VICARIUS_ROOT (the event
+     database, the module-lock registry, the sidecar generator, the model
+     card writer) reads and writes there instead of the real platform tree.
+     A suite that genuinely needs the real sidecar generator or model-card
+     writer sets VICARIUS_ROOT itself before calling install(); this keeps
+     that choice.
+  3. Installs a write guard over the label stores, and a strict before/after
+     fingerprint over the live event database specifically. Any attempt to
+     open a file for writing, or to create, rename, replace, remove or touch
+     anything, under a live label store raises ``LiveStoreWriteError`` before
+     the operation happens. The database gets a fingerprint, not a function
+     guard, because sqlite3 writes through its own C extension, never through
+     Python's ``open``/``os.open``, so no amount of wrapping those catches a
+     write there; the fingerprint compares the file's size and the table's
+     row count and max rowid before and after the run and fails the process
+     (EXIT_CODE_VIOLATION) the moment either changed, every time, not only
+     when TCRMP_ISOLATION_STRICT_FINGERPRINT=1 (unlike the three label
+     stores' own fingerprint check below, which stays a note by default: a
+     live annotator or the UI may legitimately touch those while a suite
+     runs, but nothing should ever touch the live event database from a test
+     process).
 
-Why a guard on the file functions and not only a before/after hash: the hash
-cannot say which line did it and cannot stop it, and a live annotator or the
-UI may legitimately change the stores while a suite runs. The guard stops the
-write at the call and names the path and the caller. A before/after
-fingerprint of the live stores is kept as a second, independent check for
-writes the patched functions cannot see (a C extension, a child process
-started without the isolating variables). It only prints a note by default,
-because a live annotator or another process may change the stores at the same
-moment; set TCRMP_ISOLATION_STRICT_FINGERPRINT=1 to make it fail the run.
+Why a guard on the file functions and not only a before/after hash for the
+label stores: the hash cannot say which line did it and cannot stop it, and a
+live annotator or the UI may legitimately change the stores while a suite
+runs. The guard stops the write at the call and names the path and the
+caller. A before/after fingerprint of the live stores is kept as a second,
+independent check for writes the patched functions cannot see (a C
+extension, a child process started without the isolating variables). It only
+prints a note by default, because a live annotator or another process may
+change the stores at the same moment; set
+TCRMP_ISOLATION_STRICT_FINGERPRINT=1 to make it fail the run too.
 
 ``LiveStoreWriteError`` derives from BaseException so a suite's broad
 ``except Exception`` cannot swallow it. Every violation is also recorded and
 turns the process exit code into EXIT_CODE_VIOLATION.
 
-Inputs: none (paths are derived from this file's location).
+Inputs: VICARIUS_ROOT (read once, before any redirect, to know what the live
+paths are; defaults to the real platform install when unset).
 Outputs: environment variables, a patched ``builtins.open`` / ``io.open`` /
 ``os`` surface, an atexit hook.
 """
@@ -43,6 +86,7 @@ import hashlib
 import io
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import traceback
@@ -51,28 +95,56 @@ EXIT_CODE_VIOLATION = 97
 ENV_REGISTRY = "TCRMP_MASK_REGISTRY_DIR"
 ENV_LIBRARY = "TCRMP_EXPERT_LIBRARY_DIR"
 ENV_CLIP_INDEX = "TCRMP_CLIP_INDEX_DIR"
+ENV_VICARIUS_ROOT = "VICARIUS_ROOT"
 ENV_VIOLATION_LOG = "TCRMP_ISOLATION_VIOLATION_LOG"
 ENV_STRICT_FINGERPRINT = "TCRMP_ISOLATION_STRICT_FINGERPRINT"   # "1": a changed live file fails the run
 _WRITE_MODE_CHARS = frozenset("wax+")
 _WRITE_OS_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _FINGERPRINT_HASH_LIMIT = 4 * 1024 * 1024   # hash files up to this size
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_SCRIPTS = os.path.dirname(_HERE)
-_REPO = os.path.dirname(_SCRIPTS)            # github_repo
-_MODULE_ROOT = os.path.dirname(_REPO)        # reef_point_seg
+# The real platform install, used only to resolve the live paths this guard
+# protects; never written to directly by this module. Every other file in
+# this codebase that falls back on a hardcoded VICARIUS_ROOT (vicarius_log.py,
+# lock_status.py, model_card_hook.py, vicarius_bridge.py) uses this same path.
+_DEFAULT_LIVE_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 
 
 class LiveStoreWriteError(BaseException):
     """A suite tried to write to a live label store."""
 
 
+class LiveDatabaseWriteError(BaseException):
+    """A suite's run changed the live platform event database."""
+
+
+def _live_vicarius_root():
+    """The real platform tree this guard protects: VICARIUS_ROOT's value at
+    import time (before install() redirects it for the code under test),
+    or the real install when the variable is unset. Captured once, in a
+    module-level constant, so a later redirect of the environment variable
+    never changes what this guard considers "live"."""
+    return os.environ.get(ENV_VICARIUS_ROOT) or _DEFAULT_LIVE_VICARIUS_ROOT
+
+
+_LIVE_VICARIUS_ROOT = _live_vicarius_root()
+_LIVE_MODULE_ROOT = os.path.join(_LIVE_VICARIUS_ROOT, "modules", "reef_point_seg")
+_LIVE_REPO = os.path.join(_LIVE_MODULE_ROOT, "github_repo")
+
+
 def live_store_paths():
-    """Return the three live store directories (real paths, as strings)."""
+    """Return the three live label store directories (real paths, as strings).
+
+    Derived from VICARIUS_ROOT's value at import time (see
+    ``_live_vicarius_root``), not from this file's own location: this file's
+    location is the worktree it happens to run from, which does not nest
+    under vicarius_drive/vicarius/modules/reef_point_seg/github_repo the way
+    the live clone does, so a path built from ``__file__`` resolves to
+    nothing from a worktree and the guard ends up watching paths that can
+    never be hit."""
     return [
-        os.path.realpath(os.path.join(_MODULE_ROOT, "inprocess", "_mask_registry")),
-        os.path.realpath(os.path.join(_MODULE_ROOT, "inprocess", "_expert_id_library")),
-        os.path.realpath(os.path.join(_REPO, "supporting_data", "clip_index")),
+        os.path.realpath(os.path.join(_LIVE_MODULE_ROOT, "inprocess", "_mask_registry")),
+        os.path.realpath(os.path.join(_LIVE_MODULE_ROOT, "inprocess", "_expert_id_library")),
+        os.path.realpath(os.path.join(_LIVE_REPO, "supporting_data", "clip_index")),
     ]
 
 
@@ -104,9 +176,40 @@ def _fingerprint(roots):
     return prints
 
 
+def live_event_db_path():
+    """Return the live platform event database's real path (a string).
+
+    Derived from VICARIUS_ROOT's value at import time (``_live_vicarius_root``),
+    the same source vicarius_log.py's own DB_PATH uses: VICARIUS_ROOT /
+    "_logging" / "db" / "vicarius_events.db".
+    """
+    return os.path.realpath(os.path.join(_LIVE_VICARIUS_ROOT, "_logging", "db", "vicarius_events.db"))
+
+
+def _db_fingerprint(path):
+    """(file size, table row count, max rowid) of the live event database,
+    read through a read-only sqlite URI so the check itself never creates a
+    journal or WAL file beside a database that does not yet exist at the
+    redirected path. None in every slot when the file is absent (the normal
+    case once VICARIUS_ROOT is redirected: nothing should ever create it)."""
+    if not os.path.isfile(path):
+        return (None, None, None)
+    size = os.path.getsize(path)
+    try:
+        uri = f"file:{path}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=5) as conn:
+            row = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events").fetchone()
+            return (size, row[0], row[1])
+    except sqlite3.Error:
+        # A locked or unreadable database still has a size; size alone is
+        # enough to catch a write, and a read failure must never crash a
+        # suite that was not touching the database at all.
+        return (size, None, None)
+
+
 _REAL_OPEN = builtins.open
 _state = {"violations": [], "installed": False, "originals": {}, "fingerprint": None,
-          "roots": [], "tmp_dirs": []}
+          "roots": [], "tmp_dirs": [], "db_path": None, "db_before": None}
 
 
 def _violation(action, path):
@@ -248,16 +351,34 @@ def fingerprint_changes():
             if before.get(path) != now.get(path)]
 
 
+def db_fingerprint_changed():
+    """True when the live event database's size, row count or max rowid
+    differ from the value install() captured before the suite ran. The only
+    legitimate reason this check runs at all is that nothing under test
+    should ever reach VICARIUS_ROOT/_logging/db/vicarius_events.db once
+    install() has redirected VICARIUS_ROOT; unlike fingerprint_changes()
+    above, there is no "another process touched it at the same time" case to
+    excuse, because a temp VICARIUS_ROOT only this process's pid knows about
+    has no other legitimate writer."""
+    if _state["db_path"] is None:
+        return False
+    return _db_fingerprint(_state["db_path"]) != _state["db_before"]
+
+
 def check_unchanged():
     """Return the recorded guard violations (each one is a blocked live write)."""
     return list(_state["violations"])
 
 
 def _exit_check():
-    """atexit hook: fail the process when the live stores were touched."""
+    """atexit hook: fail the process when the live stores, or the live event
+    database, were touched. The database check is unconditional (not gated
+    behind TCRMP_ISOLATION_STRICT_FINGERPRINT): a test process has no
+    legitimate reason to change it at all once VICARIUS_ROOT is redirected."""
     problems = check_unchanged()
     changed = fingerprint_changes()
     strict = os.environ.get(ENV_STRICT_FINGERPRINT) == "1"
+    db_changed = db_fingerprint_changed()
     if changed and not problems:
         sys.stderr.write(
             "\nISOLATION NOTE: a live label store changed while this suite ran, but the "
@@ -265,8 +386,14 @@ def _exit_check():
             "suite run at the same time can do this):\n")
         for line in changed:
             sys.stderr.write("  " + line + "\n")
-    if problems or (changed and strict):
-        sys.stderr.write("\nISOLATION FAILURE: this suite touched a live label store:\n")
+    if db_changed:
+        sys.stderr.write(
+            "\nISOLATION FAILURE: the live platform event database changed while this "
+            f"suite ran ({_state['db_path']}): before {_state['db_before']}, "
+            f"after {_db_fingerprint(_state['db_path'])}. VICARIUS_ROOT was not kept off "
+            "the live install.\n")
+    if problems or db_changed or (changed and strict):
+        sys.stderr.write("\nISOLATION FAILURE: this suite touched a live store:\n")
         for p in problems + (changed if strict else []):
             sys.stderr.write("  " + p.splitlines()[0] + "\n")
         sys.stderr.flush()
@@ -292,9 +419,11 @@ def _isolate_env(var, prefix, roots):
 
 
 def install():
-    """Isolate the three stores and install the guard. Call before importing app code.
+    """Isolate the three label stores and the platform event database, and
+    install the guard. Call before importing app code.
 
-    Returns a dict of the three isolating directories.
+    Returns a dict of the four isolating directories/paths (the three label
+    store variables, plus VICARIUS_ROOT).
     """
     roots = live_store_paths()
     # Registered first so it runs last: the cleanup below must not look like a write.
@@ -306,6 +435,37 @@ def install():
         ENV_CLIP_INDEX: _isolate_env(ENV_CLIP_INDEX, "clip_index_iso_", roots),
     }
     install_guard(roots)
+
+    # The live event database (N10, round 2): fingerprint it before the
+    # redirect below so a later change, from any writer, under any path this
+    # process still resolves to the live file, is caught. Then redirect
+    # VICARIUS_ROOT itself, the same way the three label stores are
+    # redirected above, so vicarius_log.py's own DB_PATH (and the module-lock
+    # registry, the sidecar generator, the model-card writer, all keyed off
+    # VICARIUS_ROOT) stop resolving to the live tree for the rest of the
+    # process. The fingerprint is captured against the LIVE path, which
+    # _live_vicarius_root() fixed before any redirect; db_fingerprint_changed()
+    # at exit re-reads that same fixed live path, so the check holds even
+    # though the running code now sees a different VICARIUS_ROOT.
+    live_db = live_event_db_path()
+    _state["db_path"] = live_db
+    _state["db_before"] = _db_fingerprint(live_db)
+    # The comparison root for THIS redirect decision is the hardcoded real
+    # install (_DEFAULT_LIVE_VICARIUS_ROOT), deliberately not
+    # _LIVE_VICARIUS_ROOT. VICARIUS_ROOT is both "where live_store_paths()
+    # looks for the live install" and "the one variable install() might
+    # redirect", so comparing a pre-set value against its own already-
+    # captured self would always call it live and redirect it again; this
+    # is a problem TCRMP_MASK_REGISTRY_DIR and friends never face, since
+    # each of those compares against a DIFFERENT path (the registry) than
+    # the one it holds. Comparing against the hardcoded default instead
+    # means a board that has already pointed VICARIUS_ROOT at a safe
+    # scratch directory before this process started (a shared fixture
+    # across many suites, say) is trusted and kept, on the same terms the
+    # three label-store variables already get; only the real install
+    # itself, or an unset variable defaulting to it, is redirected.
+    dirs[ENV_VICARIUS_ROOT] = _isolate_env(
+        ENV_VICARIUS_ROOT, "vicarius_root_iso_", [os.path.realpath(_DEFAULT_LIVE_VICARIUS_ROOT)])
     return dirs
 
 
