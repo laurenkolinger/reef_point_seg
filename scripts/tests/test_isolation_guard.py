@@ -162,11 +162,23 @@ def test_install_keeps_a_board_provided_dir_and_replaces_a_live_one():
 
 
 # ── round 2 (2026-11-05 review, N10): the live event database ──────────────
-# Every probe here builds its OWN scratch "VICARIUS_ROOT" with a minimal
-# events table and points a child process's VICARIUS_ROOT at it BEFORE
-# _isolation is even imported there, so that child treats the scratch copy,
-# never the real production database, as "the live install to protect".
-# Nothing in this file ever opens the real live database for writing.
+# The live install is always the real one (_DEFAULT_LIVE_VICARIUS_ROOT),
+# whatever VICARIUS_ROOT a caller set. A probe that must see a change to "the
+# live database" builds its OWN scratch install with a minimal events table
+# and, inside a child process, assigns it to _isolation._LIVE_VICARIUS_ROOT
+# before install(): that child treats the scratch copy as the live install to
+# protect. Nothing in this file ever opens the real live database for writing.
+
+# Child prologue: import the helper and make ``fake`` the stand-in live install.
+_STAND_IN_PROLOGUE = ("import sys; sys.path.insert(0, %r); import _isolation as I;"
+                      "I._LIVE_VICARIUS_ROOT = %r;")
+
+
+def _env_without_root(**extra):
+    """The test environment with VICARIUS_ROOT removed, plus ``extra``."""
+    env = {k: v for k, v in os.environ.items() if k != "VICARIUS_ROOT"}
+    env.update(extra)
+    return env
 
 def _make_fake_vicarius_root_with_db(n_events=3):
     """A scratch VICARIUS_ROOT with a minimal _logging/db/vicarius_events.db
@@ -225,20 +237,20 @@ def test_db_fingerprint_missing_file_is_stable_all_none():
 
 
 def test_a_child_that_changes_its_own_fake_live_database_exits_nonzero():
-    """The detection fires end to end: a child process installs isolation
-    with VICARIUS_ROOT pointed at a scratch database, then writes to that
-    SAME scratch database (standing in for "the live one" from that
-    child's own point of view), and must exit with EXIT_CODE_VIOLATION."""
+    """The detection fires end to end: a child process makes a scratch
+    install its stand-in live install, installs isolation with VICARIUS_ROOT
+    unset, then writes to the stand-in's database, and must exit with
+    EXIT_CODE_VIOLATION."""
     root, db_path = _make_fake_vicarius_root_with_db(2)
     try:
         body = (
-            "import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            _STAND_IN_PROLOGUE % (HERE, root) + "d = I.install();"
             "import sqlite3; conn = sqlite3.connect(%r);"
             "conn.execute(\"INSERT INTO events (event_id, timestamp) VALUES ('e-child', 'x')\");"
-            "conn.commit(); conn.close()" % (HERE, db_path)
+            "conn.commit(); conn.close()" % db_path
         )
-        env = dict(os.environ, VICARIUS_ROOT=root)
-        bad = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True, env=env)
+        bad = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root())
         check(bad.returncode == ISO.EXIT_CODE_VIOLATION,
               f"a child that changed its own (fake) live database exits {ISO.EXIT_CODE_VIOLATION} "
               f"(got {bad.returncode}): {bad.stderr[-400:]}")
@@ -296,6 +308,98 @@ def test_install_redirects_an_explicit_real_vicarius_root():
     check(result.startswith(tempfile.gettempdir()), f"redirected to a fresh temp dir, not kept: {result!r}")
 
 
+# ── 2026-12-24: the root already on a scratch folder ───────────────────────
+# A board, or a person, may point VICARIUS_ROOT at an empty scratch folder
+# before any suite starts. That folder is where the code under test writes,
+# never "the live install": the live paths stay the real ones.
+
+def test_with_the_root_on_scratch_a_write_there_exits_clean():
+    """VICARIUS_ROOT on an empty scratch folder: the code under test creating
+    the event database there (as VEGA's app does through the platform logging
+    library) is the redirect working, so the child exits 0 and keeps the root."""
+    scratch = tempfile.mkdtemp(prefix="isolation_scratch_root_")
+    body = ("import sys, os, sqlite3; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            "db = os.path.join(os.environ['VICARIUS_ROOT'], '_logging', 'db');"
+            "os.makedirs(db, exist_ok=True);"
+            "conn = sqlite3.connect(os.path.join(db, 'vicarius_events.db'));"
+            "conn.execute('CREATE TABLE events (event_id TEXT PRIMARY KEY, timestamp TEXT)');"
+            "conn.execute(\"INSERT INTO events VALUES ('e-scratch', 'x')\"); conn.commit(); conn.close();"
+            "print(d['VICARIUS_ROOT'])" % HERE)
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root(VICARIUS_ROOT=scratch))
+        check(out.returncode == 0, f"a write under the scratch root exits 0 (got {out.returncode}): {out.stderr[-300:]}")
+        check(out.stdout.strip() == scratch, f"the scratch root is kept: {out.stdout.strip()!r}")
+        check(os.path.isfile(os.path.join(scratch, "_logging", "db", "vicarius_events.db")),
+              "the child's database went to the scratch root")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_with_the_root_on_scratch_the_live_paths_stay_the_real_install():
+    """VICARIUS_ROOT on a scratch folder moves nothing the guard watches: the
+    live database and the three live label stores are still the real ones."""
+    scratch = tempfile.mkdtemp(prefix="isolation_scratch_root_")
+    body = ("import sys, json; sys.path.insert(0, %r); import _isolation as I;"
+            "print(json.dumps([I.live_event_db_path()] + I.live_store_paths()))" % HERE)
+    real = os.path.realpath(ISO._DEFAULT_LIVE_VICARIUS_ROOT)
+    module = os.path.join(real, "modules", "reef_point_seg")
+    expected = [os.path.join(real, "_logging", "db", "vicarius_events.db"),
+                os.path.join(module, "inprocess", "_mask_registry"),
+                os.path.join(module, "inprocess", "_expert_id_library"),
+                os.path.join(module, "github_repo", "supporting_data", "clip_index")]
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root(VICARIUS_ROOT=scratch))
+        import json
+        got = json.loads(out.stdout or "[]")
+        check(got == [os.path.realpath(p) for p in expected],
+              f"the live database and stores are the real install's: {got}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_with_the_root_on_scratch_a_write_to_the_real_label_store_is_caught():
+    """VICARIUS_ROOT on a scratch folder: a write aimed at the REAL mask
+    registry is still blocked before it happens, and the child exits 97."""
+    scratch = tempfile.mkdtemp(prefix="isolation_scratch_root_")
+    real_registry = os.path.realpath(os.path.join(
+        ISO._DEFAULT_LIVE_VICARIUS_ROOT, "modules", "reef_point_seg", "inprocess", "_mask_registry"))
+    probe = os.path.join(real_registry, "zz_isolation_probe_never_created")
+    body = ("import sys; sys.path.insert(0, %r); import _isolation as I; d = I.install();"
+            "\ntry:\n open(%r, 'w')\nexcept BaseException:\n pass\n" % (HERE, probe))
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root(VICARIUS_ROOT=scratch))
+        check(out.returncode == ISO.EXIT_CODE_VIOLATION,
+              f"the child exits {ISO.EXIT_CODE_VIOLATION} (got {out.returncode}): {out.stderr[-300:]}")
+        check("ISOLATION FAILURE" in out.stderr and real_registry in out.stderr,
+              "the failure names the real registry")
+        check(not os.path.exists(probe), "no probe file appeared in the real registry")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_with_the_root_on_scratch_a_change_to_the_live_database_is_caught():
+    """VICARIUS_ROOT on a scratch folder: a change to the live install's
+    database (a scratch stand-in, never the real one) still exits 97."""
+    scratch = tempfile.mkdtemp(prefix="isolation_scratch_root_")
+    live, db_path = _make_fake_vicarius_root_with_db(2)
+    body = (_STAND_IN_PROLOGUE % (HERE, live) + "d = I.install();"
+            "import sqlite3; conn = sqlite3.connect(%r);"
+            "conn.execute(\"INSERT INTO events VALUES ('e-child', 'x')\"); conn.commit(); conn.close()"
+            % db_path)
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root(VICARIUS_ROOT=scratch))
+        check(out.returncode == ISO.EXIT_CODE_VIOLATION,
+              f"the child exits {ISO.EXIT_CODE_VIOLATION} (got {out.returncode}): {out.stderr[-300:]}")
+        check("live platform event database changed" in out.stderr, "the failure names the database")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(live, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_guard_on_the_real_live_paths()
     test_rmtree_and_dir_fd_deletes_are_blocked()
@@ -309,5 +413,9 @@ if __name__ == "__main__":
     test_a_child_that_never_touches_its_fake_live_database_exits_clean()
     test_install_keeps_a_board_provided_vicarius_root()
     test_install_redirects_an_explicit_real_vicarius_root()
+    test_with_the_root_on_scratch_a_write_there_exits_clean()
+    test_with_the_root_on_scratch_the_live_paths_stay_the_real_install()
+    test_with_the_root_on_scratch_a_write_to_the_real_label_store_is_caught()
+    test_with_the_root_on_scratch_a_change_to_the_live_database_is_caught()
     print("FAILED: %d" % _fail if _fail else "ALL PASS")
     sys.exit(1 if _fail else 0)

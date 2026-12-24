@@ -12,11 +12,16 @@ The three live label stores:
 The live platform event database:
   * VICARIUS_ROOT/_logging/db/vicarius_events.db
 
-All four are reached under VICARIUS_ROOT (T20261103-224609 round 2, N10):
-the label stores sit under VICARIUS_ROOT/modules/reef_point_seg (the module
-root) and VICARIUS_ROOT/modules/reef_point_seg/github_repo (the clone), and
-the database sits directly under VICARIUS_ROOT. Deriving every live path
-from VICARIUS_ROOT, rather than from this file's own location, is what makes
+All four sit under the real platform install, _DEFAULT_LIVE_VICARIUS_ROOT
+(T20261103-224609 round 2, N10): the label stores under
+<install>/modules/reef_point_seg (the module root) and
+<install>/modules/reef_point_seg/github_repo (the clone), and the database
+directly under <install>. Every live path is derived from that fixed install,
+never from the VICARIUS_ROOT a caller set (2026-12-24: a caller that pointed
+VICARIUS_ROOT at an empty scratch folder made the guard call that folder live,
+so a suite creating the event database there failed with exit 97 and the
+label store guard watched the scratch folder instead of the real stores), and
+never from this file's own location, which is what makes
 the guard correct when this file runs from a worktree that does not nest
 under vicarius_drive/vicarius/modules/reef_point_seg/github_repo the way the
 live clone does: before this fix, a worktree run computed a live_store_paths()
@@ -75,8 +80,9 @@ TCRMP_ISOLATION_STRICT_FINGERPRINT=1 to make it fail the run too.
 ``except Exception`` cannot swallow it. Every violation is also recorded and
 turns the process exit code into EXIT_CODE_VIOLATION.
 
-Inputs: VICARIUS_ROOT (read once, before any redirect, to know what the live
-paths are; defaults to the real platform install when unset).
+Inputs: VICARIUS_ROOT (only to decide whether install() redirects it: the
+real install or an unset variable is redirected, any other folder is kept).
+The live paths come from _DEFAULT_LIVE_VICARIUS_ROOT alone.
 Outputs: environment variables, a patched ``builtins.open`` / ``io.open`` /
 ``os`` surface, an atexit hook.
 """
@@ -117,34 +123,32 @@ class LiveDatabaseWriteError(BaseException):
     """A suite's run changed the live platform event database."""
 
 
-def _live_vicarius_root():
-    """The real platform tree this guard protects: VICARIUS_ROOT's value at
-    import time (before install() redirects it for the code under test),
-    or the real install when the variable is unset. Captured once, in a
-    module-level constant, so a later redirect of the environment variable
-    never changes what this guard considers "live"."""
-    return os.environ.get(ENV_VICARIUS_ROOT) or _DEFAULT_LIVE_VICARIUS_ROOT
+# The live install this guard protects: always the real one, whatever
+# VICARIUS_ROOT the caller set (a caller's folder is where the code under test
+# writes, never what is protected). A test of this guard alone may assign a
+# scratch stand-in here before install(), so it never writes the real database.
+_LIVE_VICARIUS_ROOT = _DEFAULT_LIVE_VICARIUS_ROOT
 
 
-_LIVE_VICARIUS_ROOT = _live_vicarius_root()
-_LIVE_MODULE_ROOT = os.path.join(_LIVE_VICARIUS_ROOT, "modules", "reef_point_seg")
-_LIVE_REPO = os.path.join(_LIVE_MODULE_ROOT, "github_repo")
+def _live_module_root():
+    """The live reef_point_seg module folder under the live install."""
+    return os.path.join(_LIVE_VICARIUS_ROOT, "modules", "reef_point_seg")
 
 
 def live_store_paths():
     """Return the three live label store directories (real paths, as strings).
 
-    Derived from VICARIUS_ROOT's value at import time (see
-    ``_live_vicarius_root``), not from this file's own location: this file's
+    Derived from the live install (``_LIVE_VICARIUS_ROOT``, the real one),
+    never from a caller's VICARIUS_ROOT, and not from this file's own location: this file's
     location is the worktree it happens to run from, which does not nest
     under vicarius_drive/vicarius/modules/reef_point_seg/github_repo the way
     the live clone does, so a path built from ``__file__`` resolves to
     nothing from a worktree and the guard ends up watching paths that can
     never be hit."""
     return [
-        os.path.realpath(os.path.join(_LIVE_MODULE_ROOT, "inprocess", "_mask_registry")),
-        os.path.realpath(os.path.join(_LIVE_MODULE_ROOT, "inprocess", "_expert_id_library")),
-        os.path.realpath(os.path.join(_LIVE_REPO, "supporting_data", "clip_index")),
+        os.path.realpath(os.path.join(_live_module_root(), "inprocess", "_mask_registry")),
+        os.path.realpath(os.path.join(_live_module_root(), "inprocess", "_expert_id_library")),
+        os.path.realpath(os.path.join(_live_module_root(), "github_repo", "supporting_data", "clip_index")),
     ]
 
 
@@ -179,8 +183,8 @@ def _fingerprint(roots):
 def live_event_db_path():
     """Return the live platform event database's real path (a string).
 
-    Derived from VICARIUS_ROOT's value at import time (``_live_vicarius_root``),
-    the same source vicarius_log.py's own DB_PATH uses: VICARIUS_ROOT /
+    Derived from the live install (``_LIVE_VICARIUS_ROOT``, the real one),
+    joined the way vicarius_log.py builds its own DB_PATH: VICARIUS_ROOT /
     "_logging" / "db" / "vicarius_events.db".
     """
     return os.path.realpath(os.path.join(_LIVE_VICARIUS_ROOT, "_logging", "db", "vicarius_events.db"))
@@ -444,7 +448,7 @@ def install():
     # registry, the sidecar generator, the model-card writer, all keyed off
     # VICARIUS_ROOT) stop resolving to the live tree for the rest of the
     # process. The fingerprint is captured against the LIVE path, which
-    # _live_vicarius_root() fixed before any redirect; db_fingerprint_changed()
+    # _LIVE_VICARIUS_ROOT fixes whatever the caller set; db_fingerprint_changed()
     # at exit re-reads that same fixed live path, so the check holds even
     # though the running code now sees a different VICARIUS_ROOT.
     live_db = live_event_db_path()
@@ -452,13 +456,8 @@ def install():
     _state["db_before"] = _db_fingerprint(live_db)
     # The comparison root for THIS redirect decision is the hardcoded real
     # install (_DEFAULT_LIVE_VICARIUS_ROOT), deliberately not
-    # _LIVE_VICARIUS_ROOT. VICARIUS_ROOT is both "where live_store_paths()
-    # looks for the live install" and "the one variable install() might
-    # redirect", so comparing a pre-set value against its own already-
-    # captured self would always call it live and redirect it again; this
-    # is a problem TCRMP_MASK_REGISTRY_DIR and friends never face, since
-    # each of those compares against a DIFFERENT path (the registry) than
-    # the one it holds. Comparing against the hardcoded default instead
+    # _LIVE_VICARIUS_ROOT, which a test of this guard may have replaced with
+    # a stand-in. Comparing against the hardcoded default
     # means a board that has already pointed VICARIUS_ROOT at a safe
     # scratch directory before this process started (a shared fixture
     # across many suites, say) is trusted and kept, on the same terms the
