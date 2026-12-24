@@ -6,7 +6,11 @@ paths:
   supporting_data_dir: /mnt/rip/vicarius_drive/hopper/CVR_CLIP_forAI/seg_AI_img_full_april2026/supporting_data
   projects_dir: /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/inprocess
   unified_env_python: ${repo_root}/env/bin/python
-  all_points_csv: /mnt/rip/vicarius_drive/hopper/CVR_CLIP_forAI/seg_AI_img_full_april2026/supporting_data/all_points.csv
+  # Point table read from every TCRMP scoring workbook (step 1 as corrected
+  # 2026-12-16). The older table beside cpc_all in the hopper lacks the first
+  # frames of every transect of 2001 to 2016. Fetch Points links this file into
+  # a project under its own name, so it stays named all_points.csv.
+  all_points_csv: ${repo_root}/supporting_data/all_points_rebuild_20261216/all_points.csv
   master_codes_csv: /mnt/rip/vicarius_drive/vicarius/_METADATA/library/definitions/tcrmp_species_codes.csv
   # Hopper duplicate mirror of master_codes.csv kept in sync by the Label
   # Manager; empty disables the mirror (standalone installs have no hopper).
