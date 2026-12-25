@@ -225,7 +225,8 @@ def _db_fingerprint(path):
 
 _REAL_OPEN = builtins.open
 _state = {"violations": [], "installed": False, "originals": {}, "fingerprint": None,
-          "roots": [], "tmp_dirs": [], "links": [], "db_path": None, "db_before": None}
+          "roots": [], "fingerprint_roots": [], "tmp_dirs": [], "links": [],
+          "db_path": None, "db_before": None}
 # Captured before the guard patches os: removing a platform code link at exit
 # is not a write to its live target, so it goes past the guard.
 _REAL_UNLINK = os.unlink
@@ -329,7 +330,10 @@ def install_guard(live_roots=None):
         return
     roots = [os.path.realpath(r) for r in (live_roots or live_store_paths())]
     _state["roots"] = roots
-    _state["fingerprint"] = _fingerprint([r for r in roots if os.path.isdir(r)])
+    # The label stores only: platform code folders added to the roots later
+    # are guarded against writes but never fingerprinted.
+    _state["fingerprint_roots"] = [r for r in roots if os.path.isdir(r)]
+    _state["fingerprint"] = _fingerprint(_state["fingerprint_roots"])
     orig = _state["originals"]
     orig["builtins.open"], orig["io.open"] = builtins.open, io.open
     orig["os.open"] = os.open
@@ -363,7 +367,7 @@ def fingerprint_changes():
     """Return one line per live-store file that differs from the install-time fingerprint."""
     if _state["fingerprint"] is None:
         return []
-    now = _fingerprint([r for r in _state["roots"] if os.path.isdir(r)])
+    now = _fingerprint(_state["fingerprint_roots"])
     before = _state["fingerprint"]
     return [f"live store file changed during the run: {path}"
             for path in sorted(set(before) | set(now))

@@ -442,6 +442,8 @@ def test_a_made_temp_root_reaches_the_platform_code_folders():
               f"the model card writer imports, the sidecar generator and descriptors resolve: {lines[1:]!r}")
         check(not os.path.exists(os.path.join(live, "_METADATA", "model_card", "__pycache__")),
               "no bytecode cache is written beside the live code")
+        check("live store file changed" not in out.stderr,
+              f"the linked code folders are not reported as changed stores: {out.stderr[-300:]}")
     finally:
         shutil.rmtree(live, ignore_errors=True)
 
