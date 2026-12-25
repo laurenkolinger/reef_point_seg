@@ -400,6 +400,118 @@ def test_with_the_root_on_scratch_a_change_to_the_live_database_is_caught():
         shutil.rmtree(live, ignore_errors=True)
 
 
+# ── 2026-12-25: the temp root still reaches the platform code ──────────────
+# The model card writer, the sidecar generator and the descriptors it reads
+# are code the suites import from VICARIUS_ROOT/_METADATA. A temp root made
+# by install() links them from the live install, and the write guard covers
+# every link's live target, so the imports resolve and no write gets through.
+
+def _make_stand_in_with_platform_code():
+    """A scratch stand-in live install holding small fake platform code folders.
+    Returns the root."""
+    live = tempfile.mkdtemp(prefix="isolation_stand_in_code_")
+    for folder, name in (("model_card", "build.py"), ("sidecar", "generate.py")):
+        os.makedirs(os.path.join(live, "_METADATA", folder))
+        with open(os.path.join(live, "_METADATA", folder, name), "w") as fh:
+            fh.write("VALUE = %r\n" % folder)
+    os.makedirs(os.path.join(live, "_METADATA", "dictionary", "datasets"))
+    with open(os.path.join(live, "_METADATA", "dictionary", "datasets", "d.yaml"), "w") as fh:
+        fh.write("name: d\n")
+    return live
+
+
+def test_a_made_temp_root_reaches_the_platform_code_folders():
+    """VICARIUS_ROOT unset: the temp root install() makes resolves the model
+    card, sidecar and dictionary folders of the live install, and Python's
+    bytecode cache for them is written in the temp root."""
+    live = _make_stand_in_with_platform_code()
+    body = (_STAND_IN_PROLOGUE % (HERE, live)) + (
+        "import os; d = I.install(); r = d['VICARIUS_ROOT'];"
+        "sys.path.insert(0, os.path.join(r, '_METADATA', 'model_card')); import build;"
+        "print(r); print(build.VALUE);"
+        "print(os.path.isfile(os.path.join(r, '_METADATA', 'sidecar', 'generate.py')));"
+        "print(os.path.isfile(os.path.join(r, '_METADATA', 'dictionary', 'datasets', 'd.yaml')))")
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root())
+        lines = out.stdout.split()
+        check(out.returncode == 0, f"exits clean: {out.returncode}: {out.stderr[-300:]}")
+        check(len(lines) == 4 and lines[0].startswith(tempfile.gettempdir()),
+              f"VICARIUS_ROOT moves to a fresh temp dir: {lines[:1]!r}")
+        check(lines[1:] == ["model_card", "True", "True"],
+              f"the model card writer imports, the sidecar generator and descriptors resolve: {lines[1:]!r}")
+        check(not os.path.exists(os.path.join(live, "_METADATA", "model_card", "__pycache__")),
+              "no bytecode cache is written beside the live code")
+        check("live store file changed" not in out.stderr,
+              f"the linked code folders are not reported as changed stores: {out.stderr[-300:]}")
+    finally:
+        shutil.rmtree(live, ignore_errors=True)
+
+
+def test_a_write_through_a_platform_code_link_is_caught():
+    """A write that resolves into a linked live code folder is a violation:
+    the child exits nonzero and the live file is unchanged."""
+    live = _make_stand_in_with_platform_code()
+    target = os.path.join(live, "_METADATA", "dictionary", "datasets", "d.yaml")
+    body = (_STAND_IN_PROLOGUE % (HERE, live)) + (
+        "import os; d = I.install(); r = d['VICARIUS_ROOT'];"
+        "p = os.path.join(r, '_METADATA', 'dictionary', 'datasets', 'd.yaml');\n"
+        "try:\n    open(p, 'w').write('changed')\nexcept I.LiveStoreWriteError:\n    pass\n")
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root())
+        check(out.returncode == ISO.EXIT_CODE_VIOLATION,
+              f"the child exits {ISO.EXIT_CODE_VIOLATION} (got {out.returncode}): {out.stderr[-300:]}")
+        with open(target) as fh:
+            check(fh.read() == "name: d\n", "the live descriptor is unchanged")
+    finally:
+        shutil.rmtree(live, ignore_errors=True)
+
+
+def test_a_caller_set_root_gets_no_links():
+    """A VICARIUS_ROOT the caller pointed at a scratch folder is kept exactly
+    as given: install() adds nothing to it."""
+    live = _make_stand_in_with_platform_code()
+    scratch = tempfile.mkdtemp(prefix="isolation_caller_root_")
+    body = (_STAND_IN_PROLOGUE % (HERE, live)) + "import os; I.install(); print(sorted(os.listdir(%r)))" % scratch
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root(VICARIUS_ROOT=scratch))
+        check(out.returncode == 0 and out.stdout.strip() == "[]",
+              f"the caller's folder stays empty: {out.stdout.strip()!r} {out.stderr[-200:]}")
+    finally:
+        shutil.rmtree(live, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_a_second_install_in_one_process_adds_no_links_or_roots():
+    """VICARIUS_ROOT unset, install() called twice in one process (a suite
+    that installs, then imports a suite that installs again at import): the
+    child exits 0, both calls return the one temp root, and the second call
+    adds no link, no temp root and no guard root."""
+    live = _make_stand_in_with_platform_code()
+    body = (_STAND_IN_PROLOGUE % (HERE, live)) + (
+        "import json; a = I.install(); n = (len(I._state['links']), len(I._state['tmp_dirs']),"
+        " len(I._state['roots'])); b = I.install();"
+        "m = (len(I._state['links']), len(I._state['tmp_dirs']), len(I._state['roots']));"
+        "print(json.dumps([a['VICARIUS_ROOT'], b['VICARIUS_ROOT'], n, m,"
+        " len(set(I._state['links'])) == len(I._state['links'])]))")
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root())
+        check(out.returncode == 0, f"two installs exit 0 (got {out.returncode}): {out.stderr[-300:]}")
+        import json
+        got = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else None
+        check(got is not None and got[0] == got[1] and got[0].startswith(tempfile.gettempdir()),
+              f"both calls return the one temp root: {got!r}")
+        check(got is not None and got[2] == got[3],
+              f"the second call adds no link, temp root or guard root: {got!r}")
+        check(got is not None and got[4] is True, f"no link is listed twice: {got!r}")
+        check(got is not None and not os.path.exists(got[0]), "the temp root is gone after exit")
+    finally:
+        shutil.rmtree(live, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_guard_on_the_real_live_paths()
     test_rmtree_and_dir_fd_deletes_are_blocked()
@@ -417,5 +529,9 @@ if __name__ == "__main__":
     test_with_the_root_on_scratch_the_live_paths_stay_the_real_install()
     test_with_the_root_on_scratch_a_write_to_the_real_label_store_is_caught()
     test_with_the_root_on_scratch_a_change_to_the_live_database_is_caught()
+    test_a_made_temp_root_reaches_the_platform_code_folders()
+    test_a_write_through_a_platform_code_link_is_caught()
+    test_a_caller_set_root_gets_no_links()
+    test_a_second_install_in_one_process_adds_no_links_or_roots()
     print("FAILED: %d" % _fail if _fail else "ALL PASS")
     sys.exit(1 if _fail else 0)

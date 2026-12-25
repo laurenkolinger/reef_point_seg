@@ -50,10 +50,7 @@ Opens the web UI at `http://localhost:5050`. Default port can be changed: `./run
 ### Starting a New Project
 
 1. Launch the app and select **"Start New Processing"**
-2. Set the **Import Directory** to the TCRMP_clip root:
-   ```
-   /home/bizon/UVI Dropbox/SMITH LAB TEAM FOLDER/TCRMP/TCRMP_clip
-   ```
+2. Set the **Import Directory** to the TCRMP_clip root (the field starts blank; the clone's local copy is `supporting_data/TCRMP_clip`).
    **WARNING**: This directory is READ-ONLY. The app never modifies, deletes, or writes to it.
 3. Set the **Export Directory** to where you want output (e.g., `/mnt/rip/.../output/ocr_all`)
 4. Click **"Scan Directories"** to see available years and image counts

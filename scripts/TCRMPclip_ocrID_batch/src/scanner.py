@@ -187,9 +187,9 @@ def get_available_years(root_dir, min_year=2020):
 
 if __name__ == '__main__':
     import sys
-    root = sys.argv[1] if len(sys.argv) > 1 else (
-        '/home/bizon/UVI Dropbox/SMITH LAB TEAM FOLDER/TCRMP/TCRMP_clip'
-    )
+    if len(sys.argv) < 2:
+        sys.exit("usage: python scanner.py <TCRMP_clip root folder>")
+    root = sys.argv[1]
     print(f"Scanning: {root}")
     years = get_available_years(root)
     print(f"Available years: {years}")

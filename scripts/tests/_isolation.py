@@ -46,9 +46,13 @@ imported:
      terms, so every platform code path keyed off VICARIUS_ROOT (the event
      database, the module-lock registry, the sidecar generator, the model
      card writer) reads and writes there instead of the real platform tree.
-     A suite that genuinely needs the real sidecar generator or model-card
-     writer sets VICARIUS_ROOT itself before calling install(); this keeps
-     that choice.
+     A temp root made here gets links to the live platform code folders the
+     code under test imports from it (the model card writer, the sidecar
+     generator, the descriptors that generator reads and the species table
+     the card builder reads), and the write guard
+     covers each link's live target, so those imports resolve while every
+     write still goes to the temp root. A VICARIUS_ROOT the caller pointed at
+     another folder is kept as given, with nothing added to it.
   3. Installs a write guard over the label stores, and a strict before/after
      fingerprint over the live event database specifically. Any attempt to
      open a file for writing, or to create, rename, replace, remove or touch
@@ -107,6 +111,14 @@ ENV_STRICT_FINGERPRINT = "TCRMP_ISOLATION_STRICT_FINGERPRINT"   # "1": a changed
 _WRITE_MODE_CHARS = frozenset("wax+")
 _WRITE_OS_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _FINGERPRINT_HASH_LIMIT = 4 * 1024 * 1024   # hash files up to this size
+# Platform code folders, under VICARIUS_ROOT, that the code under test imports
+# or reads (the card builder reads the species table in library/definitions):
+# a temp root made by install() links each one from the live install.
+_LINKED_PLATFORM_FOLDERS = (("_METADATA", "model_card"), ("_METADATA", "sidecar"),
+                            ("_METADATA", "dictionary"), ("_METADATA", "library", "definitions"))
+# Folders inside a linked code folder that are never linked: Python writes
+# its bytecode cache, and pytest its own cache, in the temp root instead.
+_UNLINKED_ENTRIES = frozenset({"__pycache__", ".pytest_cache"})
 
 # The real platform install, used only to resolve the live paths this guard
 # protects; never written to directly by this module. Every other file in
@@ -213,7 +225,11 @@ def _db_fingerprint(path):
 
 _REAL_OPEN = builtins.open
 _state = {"violations": [], "installed": False, "originals": {}, "fingerprint": None,
-          "roots": [], "tmp_dirs": [], "db_path": None, "db_before": None}
+          "roots": [], "fingerprint_roots": [], "tmp_dirs": [], "links": [],
+          "db_path": None, "db_before": None}
+# Captured before the guard patches os: removing a platform code link at exit
+# is not a write to its live target, so it goes past the guard.
+_REAL_UNLINK = os.unlink
 
 
 def _violation(action, path):
@@ -314,7 +330,10 @@ def install_guard(live_roots=None):
         return
     roots = [os.path.realpath(r) for r in (live_roots or live_store_paths())]
     _state["roots"] = roots
-    _state["fingerprint"] = _fingerprint([r for r in roots if os.path.isdir(r)])
+    # The label stores only: platform code folders added to the roots later
+    # are guarded against writes but never fingerprinted.
+    _state["fingerprint_roots"] = [r for r in roots if os.path.isdir(r)]
+    _state["fingerprint"] = _fingerprint(_state["fingerprint_roots"])
     orig = _state["originals"]
     orig["builtins.open"], orig["io.open"] = builtins.open, io.open
     orig["os.open"] = os.open
@@ -348,7 +367,7 @@ def fingerprint_changes():
     """Return one line per live-store file that differs from the install-time fingerprint."""
     if _state["fingerprint"] is None:
         return []
-    now = _fingerprint([r for r in _state["roots"] if os.path.isdir(r)])
+    now = _fingerprint(_state["fingerprint_roots"])
     before = _state["fingerprint"]
     return [f"live store file changed during the run: {path}"
             for path in sorted(set(before) | set(now))
@@ -406,7 +425,13 @@ def _exit_check():
 
 
 def _remove_tmp_dirs():
-    """atexit hook: delete the temp stores this module created."""
+    """atexit hook: delete the temp stores this module created, after removing
+    the platform code links in them (the links only; their live targets stay)."""
+    for link in _state["links"]:
+        try:
+            _REAL_UNLINK(link)
+        except FileNotFoundError:
+            pass
     for path in _state["tmp_dirs"]:
         shutil.rmtree(path, ignore_errors=True)
 
@@ -420,6 +445,38 @@ def _isolate_env(var, prefix, roots):
     _state["tmp_dirs"].append(path)
     os.environ[var] = path
     return path
+
+
+def _link_platform_code(temp_root):
+    """Link the live platform code folders into a temp VICARIUS_ROOT.
+
+    Each folder of _LINKED_PLATFORM_FOLDERS becomes a real folder in
+    ``temp_root`` holding one symbolic link per entry of the live folder, so
+    imports resolve while Python's bytecode cache is written in the temp root,
+    never beside the live code. The live folders join the write guard's roots,
+    so a write through a link is a violation like a write to a label store.
+    A folder the live install lacks is skipped.
+
+    Parameters:
+        temp_root: the temp VICARIUS_ROOT install() just made.
+    Returns:
+        The live folders linked (real paths), possibly empty.
+    """
+    linked = []
+    for parts in _LINKED_PLATFORM_FOLDERS:
+        live = os.path.realpath(os.path.join(_LIVE_VICARIUS_ROOT, *parts))
+        if not os.path.isdir(live):
+            continue
+        dest = os.path.join(temp_root, *parts)
+        os.makedirs(dest, exist_ok=True)
+        for name in sorted(os.listdir(live)):
+            if name not in _UNLINKED_ENTRIES:
+                link = os.path.join(dest, name)
+                os.symlink(os.path.join(live, name), link)
+                _state["links"].append(link)
+        linked.append(live)
+    _state["roots"].extend(linked)
+    return linked
 
 
 def install():
@@ -463,8 +520,14 @@ def install():
     # across many suites, say) is trusted and kept, on the same terms the
     # three label-store variables already get; only the real install
     # itself, or an unset variable defaulting to it, is redirected.
+    # The platform code is linked only into a temp root THIS call made: a
+    # second install() in the same process gets back the root the first call
+    # made and linked, and linking it again would fail on the existing links.
+    made_before = len(_state["tmp_dirs"])
     dirs[ENV_VICARIUS_ROOT] = _isolate_env(
         ENV_VICARIUS_ROOT, "vicarius_root_iso_", [os.path.realpath(_DEFAULT_LIVE_VICARIUS_ROOT)])
+    if len(_state["tmp_dirs"]) > made_before:
+        _link_platform_code(dirs[ENV_VICARIUS_ROOT])
     return dirs
 
 

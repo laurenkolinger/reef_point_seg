@@ -337,9 +337,14 @@ def test_api_composites_lists_exports_under_composite_root():
     root = tempfile.mkdtemp(prefix="reviewer_env_composite_", dir=_TMP_ROOT)
     orig_root = appmod._composite_root
     orig_bbox_root = appmod._bbox_root
+    orig_standalone = appmod._list_standalone_exports
+    orig_bbox_seg = appmod._labruns.list_bbox_seg_sources
     appmod._composite_root = lambda: root
-    # The list also carries staged box datasets; keep this box's own out.
+    # The list also carries staged box datasets, Annotate Images exports and
+    # box-to-outline conversions; keep this box's own out of all three.
     appmod._bbox_root = lambda: os.path.join(root, "no_bbox_datasets")
+    appmod._list_standalone_exports = lambda: []
+    appmod._labruns.list_bbox_seg_sources = lambda _inprocess: []
     try:
         good = os.path.join(root, "composite_26-08-26_1200")
         os.makedirs(os.path.join(good, "all_images"))
@@ -372,6 +377,8 @@ def test_api_composites_lists_exports_under_composite_root():
     finally:
         appmod._composite_root = orig_root
         appmod._bbox_root = orig_bbox_root
+        appmod._list_standalone_exports = orig_standalone
+        appmod._labruns.list_bbox_seg_sources = orig_bbox_seg
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -393,8 +400,12 @@ def test_api_composites_skips_entries_outside_the_root():
     os.symlink(outside, os.path.join(root, "sneaky"))
     orig_root = appmod._composite_root
     orig_bbox_root = appmod._bbox_root
+    orig_standalone = appmod._list_standalone_exports
+    orig_bbox_seg = appmod._labruns.list_bbox_seg_sources
     appmod._composite_root = lambda: root
     appmod._bbox_root = lambda: os.path.join(base, "no_bbox_datasets")
+    appmod._list_standalone_exports = lambda: []
+    appmod._labruns.list_bbox_seg_sources = lambda _inprocess: []
     try:
         names = [c["name"] for c in appmod._list_composites()]
         check(names == ["composite_real"], f"symlink out of the root must be skipped: {names}")
@@ -405,6 +416,8 @@ def test_api_composites_skips_entries_outside_the_root():
     finally:
         appmod._composite_root = orig_root
         appmod._bbox_root = orig_bbox_root
+        appmod._list_standalone_exports = orig_standalone
+        appmod._labruns.list_bbox_seg_sources = orig_bbox_seg
         shutil.rmtree(base, ignore_errors=True)
 
 
