@@ -1258,10 +1258,104 @@ def returned_cases():
         check('the checker stays read-only with returned frames present', hash_tree(tmp) == before)
 
 
+class SettingEnv:
+    """Point the shared place reader at made-up homes: a data home, a moved-folders list, no machine file.
+
+    run_snapshots_home.FORMER_ROOT stands in for /mnt/tear/vega_run_snapshots.
+    """
+
+    KEYS = ('VICARIUS_DATA_HOME', 'VICARIUS_OLD_PATHS_FILE', 'VICARIUS_MACHINE_FILE')
+
+    def __init__(self, tmp):
+        import run_snapshots_home as home
+        self.home, self.tmp = home, tmp
+        self.former = os.path.join(tmp, 'tear', 'vega_run_snapshots')
+        self.moved = os.path.join(tmp, 'drive_layout.json')
+        write(self.moved, '{"version": 1, "old_paths": []}')
+        os.makedirs(os.path.join(tmp, 'data'))
+
+    def __enter__(self):
+        self.saved = {k: os.environ.get(k) for k in self.KEYS}
+        self.saved_former = self.home.FORMER_ROOT
+        os.environ.update({'VICARIUS_DATA_HOME': os.path.join(self.tmp, 'data'),
+                           'VICARIUS_OLD_PATHS_FILE': self.moved,
+                           'VICARIUS_MACHINE_FILE': os.path.join(self.tmp, 'none.json')})
+        self.home.FORMER_ROOT = self.home.Path(self.former)
+        return self
+
+    def __exit__(self, *_exc):
+        self.home.FORMER_ROOT = self.saved_former
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return False
+
+
+def setting_cases():
+    """Without --report-dir and --snapshot-dir both places come from paths.run_snapshots_dir."""
+    with tempfile.TemporaryDirectory() as tmp, SettingEnv(tmp) as env:
+        fx = Fixture(os.path.join(tmp, 'fx'))
+        copies = os.path.join(tmp, 'copies')
+        write(fx.pipeline, f'paths:\n  duplicate_master_codes: {fx.mirror}\n'
+                           '  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n'
+                           f'  run_snapshots_dir: {copies}\nvicarius:\n  module_name: reef_point_seg\n')
+        stamp = (NOW - timedelta(hours=9)).strftime('%Y%m%d-%H%M%S')
+        os.makedirs(os.path.join(copies, 'daily', stamp))
+        rc = cic.main(['--root', fx.root, '--archive-dir', fx.archive, '--vocab', fx.vocab,
+                       '--pipeline-config', fx.pipeline, '--manual-source-file', fx.const_file,
+                       '--exceptions', fx.exceptions, '--now', NOW.isoformat(), '--json'])
+        reports = os.path.join(copies, 'integrity')
+        names = sorted(os.listdir(reports)) if os.path.isdir(reports) else []
+        check('setting: exit 0 with both places from the setting', rc == 0, str(rc))
+        check('setting: reports are made in <setting>/integrity', len(names) == 2, str(names))
+        body = json.load(open(os.path.join(reports, names[0]))) if names else {'findings': []}
+        r14 = [f for f in body['findings'] if f['rule'] == 'R14']
+        check('setting: R14 reads <setting>/daily',
+              bool(r14) and all(f['path'].startswith(os.path.join(copies, 'daily')) for f in r14), str(r14[:2]))
+
+    with tempfile.TemporaryDirectory() as tmp, SettingEnv(tmp) as env:
+        fx = Fixture(os.path.join(tmp, 'fx'))
+        write(fx.pipeline, f'paths:\n  duplicate_master_codes: {fx.mirror}\n'
+                           '  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n'
+                           "  run_snapshots_dir: ''\nvicarius:\n  module_name: reef_point_seg\n")
+        old_reports = os.path.join(env.former, 'integrity')
+        write(os.path.join(old_reports, '20261225-031501.json'), '{}')
+        stamp = (NOW - timedelta(hours=9)).strftime('%Y%m%d-%H%M%S')
+        os.makedirs(os.path.join(env.former, 'daily', stamp))
+        rc = cic.main(['--root', fx.root, '--archive-dir', fx.archive, '--vocab', fx.vocab,
+                       '--pipeline-config', fx.pipeline, '--manual-source-file', fx.const_file,
+                       '--exceptions', fx.exceptions, '--now', NOW.isoformat(), '--json'])
+        new_home = os.path.join(tmp, 'data', 'reef_point_seg', 'run_snapshots')
+        check('not moved yet: exit 0', rc == 0, str(rc))
+        check('not moved yet: tonight\'s reports join the old reports',
+              len(os.listdir(old_reports)) == 3 and not os.path.exists(new_home), str(os.listdir(old_reports)))
+
+    with tempfile.TemporaryDirectory() as tmp, SettingEnv(tmp) as env:
+        fx = Fixture(os.path.join(tmp, 'fx'))
+        write(fx.pipeline, f'paths:\n  run_snapshots_dir: relative/place\n')
+        proc_err = io_capture(lambda: cic.main(['--root', fx.root, '--pipeline-config', fx.pipeline,
+                                                '--now', NOW.isoformat()]))
+        check('a bad setting exits 2 with a sentence', proc_err[0] == 2 and 'run_snapshots_dir' in proc_err[1],
+              str(proc_err))
+
+
+def io_capture(fn):
+    """Run fn with stdout and stderr captured; returns (its return value, stderr text)."""
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        value = fn()
+    return value, err.getvalue()
+
+
 def main():
     """Run every group and exit nonzero on any failure."""
     for fn in (clean_cases, rule_cases, structure_cases, read_only_cases, cli_cases,
-               exceptions_cases, exceptions_file_cases, exceptions_cli_cases, returned_cases):
+               exceptions_cases, exceptions_file_cases, exceptions_cli_cases, returned_cases,
+               setting_cases):
         fn()
     print(f'\n{len(PASSES)} passed, {len(FAILS)} failed')
     for name in FAILS:

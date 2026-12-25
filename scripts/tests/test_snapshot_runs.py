@@ -43,6 +43,7 @@ import _isolation
 _isolation.install()
 
 import fcntl
+import json
 import os
 import shutil
 import stat
@@ -443,15 +444,29 @@ def test_dest_parent_missing():
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "inprocess"
         make_run(source, "run_zeta", {"project.json": b"{}"})
-        dest = Path(tmp) / "unmounted_drive" / "sub" / "daily"
+        dest = Path("/no_such_drive_zz9") / "sub" / "daily"
         raised = False
         try:
             M.take_snapshot(source, dest, keep=14, log=lambda *_: None)
         except M.SnapshotError as exc:
             raised = True
-            check("does not exist" in str(exc) and "mounted" in str(exc),
-                  "error message names the missing parent and asks about the mount")
-        check(raised, "a dest whose parent is missing raises SnapshotError")
+            check("mounted" in str(exc) and "/no_such_drive_zz9" in str(exc),
+                  "error message names the missing drive and asks about the mount")
+        check(raised, "a dest whose drive is missing raises SnapshotError")
+        check(not Path("/no_such_drive_zz9").exists(), "nothing was made for a missing drive")
+
+
+# ---------------------------------------------------------------------
+# 8b. A missing dest below an existing folder is made, parents included.
+# ---------------------------------------------------------------------
+def test_missing_dest_is_created():
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "inprocess"
+        make_run(source, "run_zeta", {"project.json": b"{}"})
+        dest = Path(tmp) / "data" / "reef_point_seg" / "run_snapshots" / "daily"
+        result = M.take_snapshot(source, dest, keep=14, verify_retry_wait_seconds=0, log=lambda *_: None)
+        check(dest.is_dir() and result["final_dir"].parent == dest,
+              "a missing destination and its parents are made, and the copy is written there")
 
 
 # ---------------------------------------------------------------------
@@ -1076,6 +1091,162 @@ def test_corrupt_manifest_snapshot_prunes_normally_when_not_sole_copy():
               "a corrupt-manifest snapshot is pruned normally once it is not the only copy")
 
 
+# ---------------------------------------------------------------------
+# 29. Without --dest the copy goes where the one setting says, and an
+#     earlier chain of copies is found through the moved-folders list.
+# ---------------------------------------------------------------------
+class SettingWorld:
+    """A made-up settings file, data home, moved-folders list and old place.
+
+    The settings file leaves paths.run_snapshots_dir blank, so the copies go
+    in <data>/reef_point_seg/run_snapshots/daily. The old place stands in
+    for /mnt/tear/vega_run_snapshots through run_snapshots_home.FORMER_ROOT.
+    """
+
+    KEYS = ("VICARIUS_DATA_HOME", "VICARIUS_OLD_PATHS_FILE", "VICARIUS_MACHINE_FILE", "TCRMP_CONFIG_PATH")
+
+    def __init__(self, tmp):
+        import run_snapshots_home as home
+        self.home = home
+        self.tmp = Path(tmp)
+        self.source = self.tmp / "inprocess"
+        make_run(self.source, "run_alpha", {"project.json": b'{"name": "alpha"}'})
+        self.settings = self.tmp / "pipeline.yaml"
+        self.settings.write_text("paths:\n  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n"
+                                 "  run_snapshots_dir: ''\nvicarius:\n  module_name: reef_point_seg\n")
+        (self.tmp / "data").mkdir()
+        self.moved = self.tmp / "drive_layout.json"
+        self.moved.write_text('{"version": 1, "old_paths": []}')
+        self.former = self.tmp / "tear" / "vega_run_snapshots"
+        self.daily = self.tmp / "data" / "reef_point_seg" / "run_snapshots" / "daily"
+
+    def __enter__(self):
+        self.saved_env = {k: os.environ.get(k) for k in self.KEYS}
+        self.saved_former = self.home.FORMER_ROOT
+        os.environ.update({"VICARIUS_DATA_HOME": str(self.tmp / "data"), "VICARIUS_OLD_PATHS_FILE": str(self.moved),
+                           "VICARIUS_MACHINE_FILE": str(self.tmp / "none.json"),
+                           "TCRMP_CONFIG_PATH": str(self.settings)})
+        self.home.FORMER_ROOT = self.former
+        return self
+
+    def __exit__(self, *_exc):
+        self.home.FORMER_ROOT = self.saved_former
+        for key, value in self.saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return False
+
+    def main(self, *extra):
+        """Run snapshot_runs.main without --dest; returns (exit code, stdout, stderr)."""
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        real_wait = M.VERIFY_RETRY_WAIT_SECONDS
+        M.VERIFY_RETRY_WAIT_SECONDS = 0
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = M.main(["--source", str(self.source), *extra])
+        finally:
+            M.VERIFY_RETRY_WAIT_SECONDS = real_wait
+        return code, out.getvalue(), err.getvalue()
+
+
+def stamped(folder):
+    """Names of the finished snapshots in folder (empty when it is missing)."""
+    return [p.name for p in M.list_finished_snapshots(Path(folder))] if Path(folder).is_dir() else []
+
+
+def test_default_dest_follows_the_setting():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w:
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 0, f"no --dest: exit 0 ({err.strip()})")
+        check(stamped(w.daily) == ["20261226-023001"], "the copy is in <data>/reef_point_seg/run_snapshots/daily")
+
+
+def test_default_dest_joins_copies_not_moved_yet():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w:
+        old_daily = w.former / "daily"
+        (old_daily / "20261225-023001").mkdir(parents=True)
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 0, f"copies not moved yet: exit 0 ({err.strip()})")
+        check(stamped(old_daily) == ["20261225-023001", "20261226-023001"], "tonight's copy joins the old chain")
+        check(not w.daily.exists(), "no second chain is started at the setting's place")
+        check("not been moved" in out, "the log says the copies have not been moved yet")
+
+
+def test_default_dest_follows_a_listed_move():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w:
+        (w.daily / "20261225-023001").mkdir(parents=True)
+        w.moved.write_text(json.dumps({"version": 1, "old_paths": [{
+            "old": str(w.former), "new": str(w.daily.parent), "module": "reef_point_seg",
+            "moved_at": "2026-12-25T20:00:00-04:00", "move_record": "test"}]}))
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 0 and stamped(w.daily) == ["20261225-023001", "20261226-023001"],
+              f"after the listed move the chain carries on at the new place ({err.strip()})")
+
+
+def test_default_dest_refuses_a_second_chain():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w:
+        (w.former / "daily" / "20261225-023001").mkdir(parents=True)
+        (w.daily / "20261225-023002").mkdir(parents=True)
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 1 and "both" in err, f"copies in both places: exit 1 with a sentence ({err.strip()})")
+        check(stamped(w.daily) == ["20261225-023002"] and stamped(w.former / "daily") == ["20261225-023001"],
+              "and nothing new is written in either place")
+
+
+def test_disk_full_is_a_sentence_and_exit_1():
+    import errno
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "inprocess"
+        make_run(source, "run_alpha", {"project.json": b"{}"})
+        dest = Path(tmp) / "daily"
+        real = M.write_manifest
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device", str(dest))
+        M.write_manifest = full
+        import contextlib
+        import io
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = M.main(["--source", str(source), "--dest", str(dest)])
+        finally:
+            M.write_manifest = real
+        check(code == 1, "a full destination drive exits 1")
+        check("disk full" in err.getvalue() and str(dest) in err.getvalue(),
+              f"and says so in one sentence naming the place ({err.getvalue().strip()})")
+
+
+def test_unreadable_run_is_a_sentence_and_exit_1():
+    if os.geteuid() == 0:
+        check(True, "skipped: root reads every folder")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "inprocess"
+        run = make_run(source, "run_locked", {"project.json": b"{}", "sub/a.txt": b"a"})
+        dest = Path(tmp) / "daily"
+        (run / "sub").chmod(0)
+        import contextlib
+        import io
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = M.main(["--source", str(source), "--dest", str(dest)])
+        finally:
+            (run / "sub").chmod(0o755)
+        check(code == 1, "an unreadable run exits 1")
+        check("run_locked" in err.getvalue(), f"and the sentence names it ({err.getvalue().strip()[:200]})")
+        check(stamped(dest) == [], "and no finished copy claims to hold it")
+
+
 def main():
     test_happy_path()
     test_second_run_hardlinks_unchanged()
@@ -1105,6 +1276,13 @@ def main():
     test_shrink_guard_survives_unreadable_manifest_read_race()
     test_corrupt_manifest_snapshot_survives_as_sole_copy()
     test_corrupt_manifest_snapshot_prunes_normally_when_not_sole_copy()
+    test_missing_dest_is_created()
+    test_default_dest_follows_the_setting()
+    test_default_dest_joins_copies_not_moved_yet()
+    test_default_dest_follows_a_listed_move()
+    test_default_dest_refuses_a_second_chain()
+    test_disk_full_is_a_sentence_and_exit_1()
+    test_unreadable_run_is_a_sentence_and_exit_1()
 
     print("PASS" if _fail == 0 else f"{_fail} FAILED")
     return 1 if _fail else 0
