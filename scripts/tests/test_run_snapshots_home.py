@@ -252,9 +252,13 @@ def test_ensure_folder_makes_and_refuses():
 
 def test_command_line_prints_the_places():
     with fixture() as (tmp, settings):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = H.main(["where", "--json"])
+        saved, H.FORMER_ROOT = H.FORMER_ROOT, tmp / "tear" / "vega_run_snapshots"
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = H.main(["where", "--json"])
+        finally:
+            H.FORMER_ROOT = saved
         data = json.loads(out.getvalue())
         root = tmp / "data" / "reef_point_seg" / "run_snapshots"
         check(code == 0 and data["root"] == str(root) and data["daily"] == str(root / "daily")
