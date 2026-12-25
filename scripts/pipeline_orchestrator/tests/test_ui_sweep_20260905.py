@@ -126,11 +126,14 @@ def _read(path):
     return _CACHE[path]
 
 
-def _render():
+def _render(admin=False):
     """Render templates/index.html through Jinja with stand-ins for every
     variable app.py's index() passes, plus a stub url_for for the expertids
-    static files. The card and expertids partials come from their real folders."""
-    if "html" not in _CACHE:
+    static files. The card and expertids partials come from their real folders.
+    ``admin`` renders the page as admin mode draws it (the Bounding Boxes
+    tool shows only there)."""
+    key = "html_admin" if admin else "html"
+    if key not in _CACHE:
         from jinja2 import ChoiceLoader, Environment, FileSystemLoader
         env = Environment(loader=ChoiceLoader([
             FileSystemLoader(os.path.join(_ORCH, "templates")),
@@ -138,7 +141,7 @@ def _render():
         ]), autoescape=False)
         env.globals["url_for"] = lambda endpoint, **kw: f"/stub/{endpoint}/{kw.get('filename', '')}"
         tpl = env.get_template("index.html")
-        _CACHE["html"] = tpl.render(
+        _CACHE[key] = tpl.render(
             asset_version=ASSET_STAMP,
             repo_root="/stub/repo",
             projects_dir="/stub/projects",
@@ -147,8 +150,9 @@ def _render():
             master_codes_csv="/stub/master_codes.csv",
             project_loaded=False,
             project_state={},
+            admin=admin,
         )
-    return _CACHE["html"]
+    return _CACHE[key]
 
 
 def _panel(html, key):
@@ -767,7 +771,9 @@ def test_no_models_link_remains():
     check('href="/models"' not in html, "the Train + Infer link must go")
     tools = html[html.index('class="nav-tool"'):html.index('<!-- Main Content -->')]
     check("Train + Infer" not in tools, "the Train + Infer label must go from the tools cluster")
-    check('href="/boxes"' in tools, "the Bounding Boxes link stays")
+    admin_html = _render(admin=True)
+    admin_tools = admin_html[admin_html.index('class="nav-tool"'):admin_html.index('<!-- Main Content -->')]
+    check('href="/boxes"' in admin_tools, "the Bounding Boxes link stays in admin mode")
     check("&#9881;" not in tools, "the Train + Infer glyph goes with its link")
     # The runs card's section tooltip still names the page, to say where a lab
     # run came from. Every surviving mention must read as history, not a label.

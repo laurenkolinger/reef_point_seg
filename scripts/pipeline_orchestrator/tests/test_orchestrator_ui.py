@@ -85,6 +85,16 @@ def _html():
     return _RENDERED["html"]
 
 
+def _admin_html():
+    """The window as admin mode draws it (GET /?admin=1): the Bounding Boxes
+    tool tile shows only there."""
+    if "admin_html" not in _RENDERED:
+        import app as appmod
+        client = appmod.create_app().test_client()
+        _RENDERED["admin_html"] = client.get("/?admin=1").get_data(as_text=True)
+    return _RENDERED["admin_html"]
+
+
 def _nav_order(html):
     nav = re.search(r'<ul class="step-nav" id="step-nav">(.*?)</ul>', html, re.DOTALL)
     check(nav is not None, "step-nav <ul> not found")
@@ -162,13 +172,15 @@ def test_nav_tool_glyphs():
     """Each tool tile keeps its own glyph, so the Tools group reads as four
     distinct destinations rather than four identical circles. The Expert Review
     I/O tile and its star went out with the 2026-09-16 relic sweep: nothing in
-    the window reached it, so it is no longer drawn."""
+    the window reached it, so it is no longer drawn. Bounding Boxes shows in
+    admin mode only, so it is read from the admin page."""
     html = _html()
-    for glyph, name in (("&#9638;", "Coverage Matrix"), ("&#9782;", "Label Manager"),
-                        ("&#9998;", "Annotate Images"), ("&#9636;", "Bounding Boxes")):
+    for glyph, name, page in (("&#9638;", "Coverage Matrix", html), ("&#9782;", "Label Manager", html),
+                              ("&#9998;", "Annotate Images", html),
+                              ("&#9636;", "Bounding Boxes", _admin_html())):
         tile = re.search(r'<li class="nav-tool">.*?' + re.escape(glyph)
                          + r'.*?<div class="step-title">' + re.escape(name),
-                         html, re.DOTALL)
+                         page, re.DOTALL)
         check(tile is not None, f"{name} tool tile lost its {glyph} glyph")
     check('data-step="s4review"' not in html, "s4review tile should be removed")
 
