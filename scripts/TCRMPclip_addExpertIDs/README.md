@@ -29,7 +29,7 @@ Idempotent — re-dropping the same CSV is a no-op; new CSVs accumulate. The mod
 
 ## Config (env, set by the orchestrator)
 - `TCRMP_EXPORT_DIR` — the active project's step-5 export dir
-- `TCRMP_REVIEW_DIR` — review-repo working tree (default `/mnt/tear/REVIEW_reefpointseg`)
+- `TCRMP_REVIEW_DIR` — review-repo working tree (default `/mnt/rip/vicarius_data/reef_point_seg/review_site`)
 - `TCRMP_REVIEW_REPO_URL` — remote (default `laurenkolinger/reefpointseg-review`)
 - `TCRMP_EXPERT_LIBRARY_DIR` — library dir (default: module `inprocess/_expert_id_library`)
 - `TCRMP_REVIEW_GIT_PUSH` — `1` to push (default), `0` to commit locally only

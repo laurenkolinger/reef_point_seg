@@ -49,7 +49,7 @@ The desktop's launcher on port 5090 creates a project (it mints the `run_*`
 folder), so the orchestrator writes no event of its own for a new project.
 
 The expert-review round-trip writes outside the event stream: REVIEW-flagged
-masks go to the GitHub-Pages review repo (`/mnt/tear/REVIEW_reefpointseg`) and
+masks go to the GitHub-Pages review repo (`/mnt/rip/vicarius_data/reef_point_seg/review_site`) and
 the cross-project `inprocess/_expert_id_library/` via `scripts/_reefreview/`.
 The Add Expert IDs tool (`scripts/TCRMPclip_addExpertIDs/`, port 5075, run by
 hand since its tile left the rail) folds returned expert CSVs back in. Every

@@ -82,7 +82,7 @@ LOCKED_MSG = (
 EXPORT_FOLDER_TOOLTIP_LEAD = (
     "Set the local folder holding the public expert-review site, a git clone "
     "of laurenkolinger/reefpointseg-review with GitHub Pages switched on; the "
-    "default is /mnt/tear/REVIEW_reefpointseg."
+    "default is /mnt/rip/vicarius_data/reef_point_seg/review_site."
 )
 EXPORT_FOLDER_TOOLTIP_RUNNING = (
     "VICARIUS writes every mask already flagged for expert review into that "
@@ -620,7 +620,7 @@ def test_folder_tooltip_is_two_sentences_and_does_not_contradict_itself():
           "the locked tooltip is the agreed copy, got %r" % locked)
     check(_sentence_count(locked) == 2,
           "the locked tooltip is two sentences, counted %d" % _sentence_count(locked))
-    check("/mnt/tear/REVIEW_reefpointseg" in locked,
+    check("/mnt/rip/vicarius_data/reef_point_seg/review_site" in locked,
           "the locked tooltip keeps the default folder path")
     for claim in ("exported here", "auto-pushed", "are exported"):
         check(claim not in locked,
@@ -633,7 +633,7 @@ def test_folder_tooltip_is_two_sentences_and_does_not_contradict_itself():
           "the unlocked tooltip is the agreed copy, got %r" % unlocked)
     check(_sentence_count(unlocked) == 2,
           "the unlocked tooltip is two sentences, counted %d" % _sentence_count(unlocked))
-    check("/mnt/tear/REVIEW_reefpointseg" in unlocked,
+    check("/mnt/rip/vicarius_data/reef_point_seg/review_site" in unlocked,
           "the unlocked tooltip keeps the default folder path")
     check("suspended" not in unlocked,
           "the unlocked tooltip carries no suspension sentence")

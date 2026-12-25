@@ -1,7 +1,7 @@
 """
 The expert-review GitHub-Pages repo.
 
-Backed by a local working tree (default /mnt/tear/REVIEW_reefpointseg) that is a
+Backed by a local working tree (default /mnt/rip/vicarius_data/reef_point_seg/review_site) that is a
 git clone of the standalone public repo laurenkolinger/reefpointseg-review with
 Pages enabled. The emailed reviewer link points at the Pages site, which is the
 static viewer in viewer/ rendering review_manifest.json + codes.json.

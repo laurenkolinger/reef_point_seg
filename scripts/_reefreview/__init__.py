@@ -18,7 +18,7 @@ Modules:
   codes           master_codes.csv loader + group hierarchy + confidence defs
   library         permanent, cross-project expert-ID library (manifest+polygons)
   render_review   per-mask closeup (outline + bbox) + alpha mask + full frame
-  review_repo     the /mnt/tear/REVIEW_reefpointseg GitHub-Pages repo (push)
+  review_repo     the /mnt/rip/vicarius_data/reef_point_seg/review_site GitHub-Pages repo (push)
 """
 
 __all__ = [
