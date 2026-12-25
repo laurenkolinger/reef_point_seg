@@ -103,7 +103,7 @@ outputs:
     eml: true
 
   - dataset: "reef_point_seg_expert_review_bundle"     # REVIEW masks -> GitHub Pages queue
-    path_template: "/mnt/tear/REVIEW_reefpointseg/review_manifest.json"
+    path_template: "/mnt/rip/vicarius_data/reef_point_seg/review_site/review_manifest.json"
     eml: true
 
   - dataset: "reef_point_seg_expert_id_library"        # permanent cross-project expert-ID store

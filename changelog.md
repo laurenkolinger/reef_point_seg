@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-25 17:25 AST - The review site export lives in the module's data folder (LO)
+- **The default review folder is `/mnt/rip/vicarius_data/reef_point_seg/review_site` (`config/pipeline.yaml`, key `paths.review_dir`; the declared output in `module.yaml`; the tooltips of the three windows that name it; the manual).** Rationale: the data folder is divided by module id on rip, and the old place `/mnt/tear/REVIEW_reefpointseg` is moved there by the platform's move tool in the same step. `TCRMP_REVIEW_DIR` still overrides it. The history file `_DOCS/expert_review_revamp/CHANGELOG.md` keeps the old path as written.
+
 ## 2026-12-25 16:58 AST - module.yaml declares the ports the one module list reads (LO)
 - **Ports declared (`module.yaml`).** The orchestrator 5050, its sub-apps 5055, 5065, 5066, 5070, 5075 and 5096, and the annotator range 5080 to 5089. Rationale: the one module list takes ports from the module's own declaration; no code changed.
 

@@ -26,7 +26,7 @@
 #                                          event logging, it never raises)
 #   paths.vicarius_logging_lib          -> {run}/root/_logging/src  (see above)
 #   paths.review_dir                   -> {run}/data/review  (production is
-#                                          /mnt/tear/REVIEW_reefpointseg)
+#                                          /mnt/rip/vicarius_data/reef_point_seg/review_site)
 #   VICARIUS_LOCKS_PATH                -> {run}/root/_METADATA/module_locks.json
 #                                          (a committed fixture with reef_point_seg
 #                                          explicitly unlocked, read fresh by

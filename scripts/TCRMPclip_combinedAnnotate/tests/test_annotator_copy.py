@@ -123,7 +123,7 @@ def _context(**overrides):
         all_categories=["Target species only", "Coral", "Sponge"],
         target_species=[lbl["code"] for lbl in TARGET_LABELS],
         target_labels=TARGET_LABELS,
-        default_review_dir="/mnt/tear/REVIEW_reefpointseg",
+        default_review_dir="/mnt/rip/vicarius_data/reef_point_seg/review_site",
         default_contacts="lauren.olinger@uvi.edu",
         target_species_only=True,
         reference_default=True,

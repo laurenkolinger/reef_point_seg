@@ -31,7 +31,7 @@ paths:
   vicarius_root: /mnt/rip/vicarius_drive/vicarius
   vicarius_logging_lib: /mnt/rip/vicarius_drive/vicarius/_logging/src
   # Expert-review round-trip (REVIEW-flagged masks -> GitHub Pages -> expert CSV)
-  review_dir: /mnt/tear/REVIEW_reefpointseg
+  review_dir: /mnt/rip/vicarius_data/reef_point_seg/review_site
   review_repo_url: https://github.com/laurenkolinger/reefpointseg-review.git
   expert_library_dir: ${projects_dir}/_expert_id_library
   # Nightly copies of every run folder (scripts/snapshot_runs.py, in daily/)
