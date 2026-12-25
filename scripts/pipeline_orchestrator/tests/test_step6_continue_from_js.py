@@ -599,7 +599,7 @@ $('s6-task').value = 'detect';
 return { query: step6DataSummaryQuery() };
 """)
     check(result["query"] == "source_dir=%2Fx%2Finprocess%2F_composite%2Fqs1&pin_split=1"
-          "&valid_ratio=0.2&test_ratio=0.1&task=detect",
+          "&outlines_only=0&valid_ratio=0.2&test_ratio=0.1&min_samples=10&task=detect",
           f"query string: {result['query']}")
 
 
@@ -613,7 +613,8 @@ $('s6-test').value = '';
 $('s6-task').value = 'segment';
 return { query: step6DataSummaryQuery() };
 """)
-    check(result["query"] == "source_dir=&pin_split=0&valid_ratio=0.2&test_ratio=0.1&task=segment",
+    check(result["query"] == "source_dir=&pin_split=0&outlines_only=0&valid_ratio=0.2&test_ratio=0.1"
+          "&min_samples=10&task=segment",
           f"a blank source and unticked split, with blank fractions taking their defaults: {result['query']}")
 
 
