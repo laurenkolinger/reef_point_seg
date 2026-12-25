@@ -233,6 +233,13 @@ parameters:
     default: "yolo11m-seg.pt"
     description: "Base pretrained YOLO11-seg weights (n|s|m|l|x)."
 
+runtime:
+  python_version: ">=3.11"   # scripts/setup_unified_env.sh builds env/ on Python 3.11 (requirements.lock)
+  gpu_required: true          # steps 4 to 8 load SAM3, the OCR detector and YOLO onto a card (gpu.stages above)
+  dependencies: "requirements.lock"
+  tested_os:
+    - "Ubuntu 24.04"
+
 cli:
   main_script: "scripts/run_pipeline.sh"
   interactive: true     # module opens its own browser UI at http://localhost:5050
