@@ -34,6 +34,11 @@ paths:
   review_dir: /mnt/tear/REVIEW_reefpointseg
   review_repo_url: https://github.com/laurenkolinger/reefpointseg-review.git
   expert_library_dir: ${projects_dir}/_expert_id_library
+  # Nightly copies of every run folder (scripts/snapshot_runs.py, in daily/)
+  # and nightly integrity reports (scripts/check_project_integrity.py, in
+  # integrity/). Blank: run_snapshots in VEGA's folder of the VICARIUS data
+  # home (location platform/data); scripts/run_snapshots_home.py reads it.
+  run_snapshots_dir: ''
 python_paths:
   1: ${unified_env_python}
   2: ${unified_env_python}

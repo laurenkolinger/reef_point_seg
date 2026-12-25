@@ -213,6 +213,7 @@ beside `best.pt`, written by the Train step and refreshed by Evaluate
 - [x] **IX. Version code, track data**, `.gitignore` excludes
       `supporting_data/` + `env/`; live runs live outside `github_repo/`
       under `inprocess/`; `scripts/snapshot_runs.py` copies `inprocess/`
-      nightly to `/mnt/tear/vega_run_snapshots/daily/`.
+      nightly to `<paths.run_snapshots_dir>/daily/` (blank: VEGA's folder
+      of the VICARIUS data home, `scripts/run_snapshots_home.py`).
 - [x] **X. Keep it simple, then grow**, plain Flask, plain JS, single
       YAML config, one env. No React, no build step, no SPA framework.
