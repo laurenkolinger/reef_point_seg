@@ -1175,6 +1175,14 @@ def test_run_pipeline_script_is_valid_bash_and_flushes_before_every_kill():
           "run_pipeline.sh's port sweep must not free 5080, VICAR Lab's port")
     check('"TCRMPclip_combinedAnnotate/src/app.py"' in text,
           "the combined annotator stays a stale pattern, so one on 5080 is still stopped")
+    # lsof hangs on this box (stale network mounts under /mnt), and lsof -i
+    # also matches clients connected to a port: the sweep finds the listening
+    # pid with ss, as restart_reef_point_seg.sh does.
+    code_lines = [ln for ln in lines if not ln.lstrip().startswith("#")]
+    check(not any(re.search(r"\blsof\b", ln) for ln in code_lines),
+          "run_pipeline.sh must not call lsof")
+    check(sweep_idx is not None and any("ss -ltnpH" in ln for ln in lines[sweep_idx:sweep_idx + 3]),
+          "the port sweep finds each listening pid with ss -ltnpH")
 
 
 def test_shell_scripts_only_flush_annotator_owned_ports():

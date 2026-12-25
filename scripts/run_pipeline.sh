@@ -122,9 +122,10 @@ done
 
 # Free default ports too (catches anything else bound to them). Never 5080:
 # VICAR Lab's server.py listens there, and this clone's annotator on it is
-# already stopped by its entry-script pattern above.
+# already stopped by its entry-script pattern above. The listening pid comes
+# from ss, as in restart_reef_point_seg.sh: lsof hangs on this box.
 for p in "$PORT" 5055 5065 5066 5070 5075; do
-    pids=$(lsof -ti:"$p" 2>/dev/null || true)
+    pids=$(ss -ltnpH "sport = :${p}" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)
     for pid in $pids; do
         kill "$pid" 2>/dev/null && echo "    killed pid $pid (port $p)" && KILLED=$((KILLED+1))
     done
