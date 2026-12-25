@@ -15,7 +15,10 @@ platform's list of moved folders, so a run never starts a second chain of
 copies beside the first: copies listed as moved are followed to their new
 place; copies not moved yet are joined where they are, with a sentence for
 the log; copies in two places, or moved somewhere the setting does not name,
-are refused.
+are refused. A folder that should already hold the output is never made
+anew: a listed move whose folder is missing, and an old place that is
+missing on a drive that is not mounted, are refused. The setting's place is
+made only on a first run, with no copies anywhere.
 
 Inputs
 ------
@@ -60,10 +63,10 @@ LOCATIONS_READER = ("_METADATA", "locations", "vicarius_locations.py")
 # copies made so far through the moved-folders list; never written by name.
 FORMER_ROOT = Path("/mnt/tear/vega_run_snapshots")
 
-# A missing folder is made only below an existing folder of at least this
-# many path parts: "/mnt/rip" has two, so a drive top (an unmounted drive
-# shows an empty mount point) is never written into.
-MIN_EXISTING_PARTS = 3
+# The folders drives are mounted in. A folder directly inside one is a drive
+# top: a drive that is not mounted leaves it as an empty stand-in, and
+# nothing new is ever made at the top of a drive, mounted or not.
+DRIVE_PARENTS = (Path("/mnt"), Path("/media"))
 PLACEHOLDER = re.compile(r"\$\{(\w+)\}")
 PLACEHOLDER_PASSES = 3  # the same depth config/pipeline.yaml's own reader resolves
 EXIT_OK, EXIT_ERROR = 0, 2
@@ -212,6 +215,29 @@ def _holds_entries(folder):
         raise HomeError(f"{folder} cannot be listed: {exc}") from exc
 
 
+def drive_top(path):
+    """Return the drive top ``path`` is on (the folder directly inside a DRIVE_PARENTS entry), or None.
+
+    Example: /mnt/tear/vega_run_snapshots/daily gives /mnt/tear; /tmp/x gives None.
+    """
+    path = Path(os.path.abspath(path))
+    for folder in (path, *path.parents):
+        if folder != folder.parent and folder.parent in DRIVE_PARENTS:
+            return folder
+    return None
+
+
+def drive_mounted(top):
+    """True when the drive top ``top`` is a mount point, that is, when its drive is mounted."""
+    return os.path.ismount(top)
+
+
+def _top_or_above(folder):
+    """True when ``folder`` is the root, a DRIVE_PARENTS entry or a drive top: places nothing new is made in."""
+    folder = Path(folder)
+    return folder == folder.parent or folder in DRIVE_PARENTS or folder.parent in DRIVE_PARENTS
+
+
 def chain_place(wanted, former, settings_path=None):
     """Return (folder tonight's output goes in, a sentence for the log or None).
 
@@ -220,11 +246,15 @@ def chain_place(wanted, former, settings_path=None):
         former: the same folder at the place before the move (under FORMER_ROOT).
         settings_path: the settings file, to find the locations library.
 
-    Listed as moved to ``wanted``: ``wanted``. Listed as moved elsewhere:
-    refused, since writing at ``wanted`` would start a second chain. Not
-    listed and ``former`` holds entries: ``former``, with a sentence, unless
-    ``wanted`` holds entries too (refused: a person rules which chain is
-    kept). Otherwise ``wanted``. Raises HomeError.
+    Listed as moved to ``wanted``: ``wanted``, refused when ``wanted`` is
+    missing (the moved output is not where the list says). Listed as moved
+    elsewhere: refused, since writing at ``wanted`` would start a second
+    chain. Not listed and ``former`` missing on a drive that is not mounted:
+    refused, since the copies made so far cannot be seen. Not listed and
+    ``former`` holds entries: ``former``, with a sentence, unless ``wanted``
+    holds entries too (refused: a person rules which chain is kept).
+    Otherwise ``wanted``: a first run with no copies anywhere, or the chain
+    already there. Raises HomeError.
     """
     wanted, former = Path(wanted), Path(former)
     if wanted == former:
@@ -236,10 +266,21 @@ def chain_place(wanted, former, settings_path=None):
         raise HomeError(f"the moved-folders list cannot be read: {exc}") from exc
     if moved_to != former:
         if moved_to == wanted:
+            if not wanted.is_dir():
+                raise HomeError(f"the moved-folders list says the output made so far moved from {former} to "
+                                f"{wanted}, but {wanted} is missing; check that its drive is mounted and that the "
+                                "move finished, then run again")
             return wanted, None
         raise HomeError(f"the output made so far moved from {former} to {moved_to}, but {SETTING_KEY} names "
                         f"{wanted}; writing there would start a second chain beside the first. Correct the setting "
                         "or move the folder to the place it names.")
+    if not former.is_dir():
+        top = drive_top(former)
+        if top is not None and not drive_mounted(top):
+            raise HomeError(f"the output made so far should be at {former}, but that folder is missing, its drive "
+                            f"{top} is not mounted and the moved-folders list names no move; mount the drive, or "
+                            "move the folder with tools/maintenance/move_data.py, then run again")
+        return wanted, None
     if not _holds_entries(former):
         return wanted, None
     if _holds_entries(wanted):
@@ -257,11 +298,14 @@ def ensure_folder(path):
     """Make ``path`` and its missing parents; return the folders made, outermost first.
 
     Refuses (HomeError, nothing made) when something on the way is not a
-    folder, or when the nearest existing folder has fewer than
-    MIN_EXISTING_PARTS path parts, which on this machine means the drive is
-    not mounted.
+    folder, or when the nearest existing folder is the root, a folder drives
+    are mounted in (DRIVE_PARENTS) or a drive top: the drive is not mounted,
+    or a new folder would be made at the top of a drive.
+
+    Example: /mnt/tear/vega_run_snapshots/daily with /mnt/tear/vega_run_snapshots
+    gone is refused, nearest existing folder /mnt/tear.
     """
-    path = Path(path)
+    path = Path(os.path.abspath(path))
     missing = []
     probe = path
     while not probe.exists() and probe != probe.parent:
@@ -269,9 +313,10 @@ def ensure_folder(path):
         probe = probe.parent
     if not probe.is_dir():
         raise HomeError(f"cannot make {path}: {probe} is not a folder")
-    if missing and len(probe.parts) < MIN_EXISTING_PARTS:
-        raise HomeError(f"cannot make {path}: the nearest existing folder is {probe}, a drive top or the root; "
-                        "is its drive mounted?")
+    if missing and _top_or_above(probe):
+        raise HomeError(f"cannot make {path}: {missing[-1]} is missing and {probe} is the top of a drive or above "
+                        "it, where nothing new is made; check that the drive is mounted and that the folder exists "
+                        "on it, then run again")
     made = []
     for folder in reversed(missing):
         try:

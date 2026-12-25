@@ -1714,7 +1714,7 @@ def render_json(report):
 def write_reports(report, report_dir, now):
     """Write <stamp>.txt and <stamp>.json into report_dir, made when missing; returns the two paths.
 
-    Raises OSError (a folder that cannot be made below a drive top is one too).
+    Raises OSError (a folder refused because it would be made at the top of a drive or above it is one too).
     """
     try:
         home.ensure_folder(report_dir)

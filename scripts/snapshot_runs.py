@@ -42,9 +42,13 @@ moved are followed to the setting's place; copies not moved yet are joined
 where they are, with a sentence in the log; copies in two places, or moved
 somewhere the setting does not name, stop the run with exit 1. So the
 retention below carries on across the move with no gap and no second chain.
-A missing destination folder is made, unless the nearest existing folder is
-a drive top (the drive is not mounted). A full destination drive, or a run
-folder rsync cannot read, is one sentence on stderr and exit 1.
+A destination that should already hold copies is never made anew: a listed
+move whose folder is missing, and the old place missing on a drive that is
+not mounted, stop the run with exit 1. Any other missing destination folder
+is made, unless the nearest existing folder is the top of a drive or above
+it (the drive is not mounted, or the folder would be new at a drive's top);
+that holds for --dest too. A full destination drive, or a run folder rsync
+cannot read, is one sentence on stderr and exit 1.
 
 Every --dest must end in a folder literally named "daily" unless
 --allow-dest is passed; this catches a typo'd or copy-pasted --dest
@@ -341,9 +345,10 @@ def prepare_dest(dest):
         The folders made, outermost first (empty when dest existed).
 
     Raises:
-        SnapshotError: when the nearest existing folder is a drive top or
-        the root (the drive is not mounted), something on the way is not a
-        folder, or a folder cannot be made; the message names it.
+        SnapshotError: when the nearest existing folder is the top of a
+        drive or above it (the drive is not mounted, or the folder would be
+        new at a drive's top), something on the way is not a folder, or a
+        folder cannot be made; the message names it.
     """
     try:
         return home.ensure_folder(dest)
@@ -1240,8 +1245,10 @@ def resolve_dest(given, log=print):
              that have not moved yet.
 
     Raises:
-        SnapshotError: the setting cannot be read, or the copies made so
-        far are in two places or moved somewhere the setting does not name.
+        SnapshotError: the setting cannot be read, the copies made so far
+        are in two places or moved somewhere the setting does not name, a
+        listed move's folder is missing, or the old place is missing on a
+        drive that is not mounted.
     """
     if given is not None:
         return Path(given)
