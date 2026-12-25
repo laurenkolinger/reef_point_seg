@@ -1341,6 +1341,48 @@ def setting_cases():
               str(proc_err))
 
 
+def missing_place_cases():
+    """A missing report folder is refused, never made: --report-dir at the old place after the move, a listed move whose folder is gone."""
+    with tempfile.TemporaryDirectory() as tmp, SettingEnv(tmp) as env:
+        fx = Fixture(os.path.join(tmp, 'fx'))
+        home = env.home
+        mnt = os.path.join(tmp, 'mnt')
+        os.makedirs(os.path.join(mnt, 'tear'))  # the drive is there; its old folder went with the move
+        saved = getattr(home, 'DRIVE_PARENTS', None), getattr(home, 'drive_mounted', None)
+        home.DRIVE_PARENTS = (home.Path(mnt),)
+        home.drive_mounted = lambda top: True
+        old_place = os.path.join(mnt, 'tear', 'vega_run_snapshots')
+        try:
+            rc, err = io_capture(lambda: cic.main([
+                '--root', fx.root, '--archive-dir', fx.archive, '--vocab', fx.vocab,
+                '--pipeline-config', fx.pipeline, '--manual-source-file', fx.const_file,
+                '--exceptions', fx.exceptions, '--now', NOW.isoformat(),
+                '--report-dir', os.path.join(old_place, 'integrity'),
+                '--snapshot-dir', os.path.join(tmp, 'copies', 'daily')]))
+        finally:
+            home.DRIVE_PARENTS, home.drive_mounted = saved
+        check('--report-dir at the old place after the move exits 2 with a sentence',
+              rc == 2 and 'top of a drive' in err, err.strip())
+        check('--report-dir at the old place: the old folder is not made again', not os.path.exists(old_place))
+
+    with tempfile.TemporaryDirectory() as tmp, SettingEnv(tmp) as env:
+        fx = Fixture(os.path.join(tmp, 'fx'))
+        write(fx.pipeline, f'paths:\n  duplicate_master_codes: {fx.mirror}\n'
+                           '  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n'
+                           "  run_snapshots_dir: ''\nvicarius:\n  module_name: reef_point_seg\n")
+        new_home = os.path.join(tmp, 'data', 'reef_point_seg', 'run_snapshots')
+        write(env.moved, json.dumps({'version': 1, 'old_paths': [{
+            'old': env.former, 'new': new_home, 'module': 'reef_point_seg',
+            'moved_at': '2026-12-25T20:00:00-04:00', 'move_record': 'test'}]}))
+        rc, err = io_capture(lambda: cic.main([
+            '--root', fx.root, '--archive-dir', fx.archive, '--vocab', fx.vocab,
+            '--pipeline-config', fx.pipeline, '--manual-source-file', fx.const_file,
+            '--exceptions', fx.exceptions, '--now', NOW.isoformat()]))
+        check('a listed move whose folder is missing exits 2 with a sentence',
+              rc == 2 and 'missing' in err and new_home in err, err.strip())
+        check('a listed move whose folder is missing: nothing is made', not os.path.exists(new_home))
+
+
 def io_capture(fn):
     """Run fn with stdout and stderr captured; returns (its return value, stderr text)."""
     import contextlib
@@ -1355,7 +1397,7 @@ def main():
     """Run every group and exit nonzero on any failure."""
     for fn in (clean_cases, rule_cases, structure_cases, read_only_cases, cli_cases,
                exceptions_cases, exceptions_file_cases, exceptions_cli_cases, returned_cases,
-               setting_cases):
+               setting_cases, missing_place_cases):
         fn()
     print(f'\n{len(PASSES)} passed, {len(FAILS)} failed')
     for name in FAILS:

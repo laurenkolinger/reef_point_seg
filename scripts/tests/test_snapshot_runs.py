@@ -11,7 +11,10 @@ entry outside dest, a symlink inside dest that pruning must not follow),
 a missing source, a dest whose parent (mount) does not exist, an empty
 source, rsync exit 24 (vanished source files) logged as a warning rather
 than failing, a temp file present on attempt 1 and gone by the retry
-recovering once --delete is in the rsync command, --dest name refusal
+recovering once --delete is in the rsync command, a missing destination
+refused without a folder made (the old place's drive not mounted, a listed
+move whose folder is gone, an explicit --dest at the old place after the
+move), --dest name refusal
 (and its --allow-dest override), the PROTECTED_SNAPSHOT_NAMES set never
 being pruned, manifest.json surviving a simulated crash between being
 written and the rename to the final name, the monthly tier (oldest
@@ -42,6 +45,7 @@ _iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
 import _isolation
 _isolation.install()
 
+import contextlib
 import fcntl
 import json
 import os
@@ -1201,6 +1205,62 @@ def test_default_dest_refuses_a_second_chain():
               "and nothing new is written in either place")
 
 
+@contextlib.contextmanager
+def fake_drives(tmp, mounted=()):
+    """Stand <tmp>/mnt in for /mnt in the place reader; only drive tops in ``mounted`` are mounted.
+
+    Yields the stand-in /mnt; the reader's DRIVE_PARENTS and drive_mounted are restored afterwards.
+    """
+    home = M.home
+    parent = Path(tmp) / "mnt"
+    parent.mkdir(exist_ok=True)
+    mounted = {Path(m) for m in mounted}
+    saved = getattr(home, "DRIVE_PARENTS", None), getattr(home, "drive_mounted", None)
+    home.DRIVE_PARENTS = (parent,)
+    home.drive_mounted = lambda top: Path(top) in mounted
+    try:
+        yield parent
+    finally:
+        home.DRIVE_PARENTS, home.drive_mounted = saved
+
+
+def test_default_dest_refuses_when_the_old_drive_is_not_mounted():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w, fake_drives(tmp) as mnt:
+        (mnt / "tear").mkdir()  # the empty stand-in a drive that is not mounted leaves
+        w.home.FORMER_ROOT = mnt / "tear" / "vega_run_snapshots"
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 1 and "not mounted" in err, f"old drive not mounted, no move listed: exit 1 ({err.strip()})")
+        check(not w.daily.exists() and not w.home.FORMER_ROOT.exists(), "and no folder is made in either place")
+
+
+def test_default_dest_refuses_a_listed_move_whose_folder_is_missing():
+    with tempfile.TemporaryDirectory() as tmp, SettingWorld(tmp) as w:
+        w.moved.write_text(json.dumps({"version": 1, "old_paths": [{
+            "old": str(w.former), "new": str(w.daily.parent), "module": "reef_point_seg",
+            "moved_at": "2026-12-25T20:00:00-04:00", "move_record": "test"}]}))
+        M._now_ast = fixed_now(datetime(2026, 12, 26, 2, 30, 1, tzinfo=M.AST))
+        code, out, err = w.main()
+        check(code == 1 and "missing" in err and str(w.daily) in err,
+              f"a listed move whose folder is missing: exit 1 with a sentence ({err.strip()})")
+        check(not w.daily.exists(), "and no fresh chain is started there")
+
+
+def test_explicit_dest_at_the_old_place_after_the_move_is_refused():
+    with tempfile.TemporaryDirectory() as tmp, fake_drives(tmp, mounted=[Path(tmp) / "mnt" / "tear"]) as mnt:
+        (mnt / "tear").mkdir()  # the drive is there; its old folder went with the move
+        source = Path(tmp) / "inprocess"
+        make_run(source, "run_alpha", {"project.json": b"{}"})
+        dest = mnt / "tear" / "vega_run_snapshots" / "daily"
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = M.main(["--source", str(source), "--dest", str(dest)])
+        check(code == 1 and "top of a drive" in err.getvalue(),
+              f"--dest at the old place after the move: exit 1 with a sentence ({err.getvalue().strip()})")
+        check(not dest.parent.exists(), "and the old folder is not made again")
+
+
 def test_disk_full_is_a_sentence_and_exit_1():
     import errno
     with tempfile.TemporaryDirectory() as tmp:
@@ -1281,6 +1341,9 @@ def main():
     test_default_dest_joins_copies_not_moved_yet()
     test_default_dest_follows_a_listed_move()
     test_default_dest_refuses_a_second_chain()
+    test_default_dest_refuses_when_the_old_drive_is_not_mounted()
+    test_default_dest_refuses_a_listed_move_whose_folder_is_missing()
+    test_explicit_dest_at_the_old_place_after_the_move_is_refused()
     test_disk_full_is_a_sentence_and_exit_1()
     test_unreadable_run_is_a_sentence_and_exit_1()
 

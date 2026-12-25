@@ -12,9 +12,12 @@ explicit setting wins; ${repo_root} in the setting expands; a relative,
 unresolved or wrong-typed setting is refused; a missing or broken settings
 file is refused with a sentence; the chain of copies is found through the
 moved-folders list (moved to the setting, moved elsewhere, not moved yet,
-copies in both places, nothing anywhere); a missing folder is made below an
-existing folder and refused at a drive top; the command line prints the
-places.
+copies in both places, nothing anywhere, a listed move whose folder is
+missing, the old place missing on a drive that is not mounted); a missing
+folder is made below an existing folder and refused when the nearest
+existing folder is a drive top (a made-up /mnt stands in for the real one,
+and one real path below /mnt is refused before any folder is made); the
+command line prints the places.
 
 Run: <clone>/env/bin/python scripts/tests/test_run_snapshots_home.py
 """
@@ -93,6 +96,24 @@ def fixture(setting="''", extra_paths="", write_settings=True):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+@contextlib.contextmanager
+def fake_drives(tmp, mounted=()):
+    """Stand <tmp>/mnt in for /mnt: its children are drive tops, and only those in ``mounted`` are mounted.
+
+    Yields the stand-in /mnt. H.DRIVE_PARENTS and H.drive_mounted are restored afterwards.
+    """
+    parent = Path(tmp) / "mnt"
+    parent.mkdir(exist_ok=True)
+    mounted = {Path(m) for m in mounted}
+    saved = getattr(H, "DRIVE_PARENTS", None), getattr(H, "drive_mounted", None)
+    H.DRIVE_PARENTS = (parent,)
+    H.drive_mounted = lambda top: Path(top) in mounted
+    try:
+        yield parent
+    finally:
+        H.DRIVE_PARENTS, H.drive_mounted = saved
 
 
 def list_moves(tmp, pairs):
@@ -177,9 +198,36 @@ def test_chain_moved_to_the_setting():
     with fixture() as (tmp, settings):
         former = tmp / "tear" / "vega_run_snapshots" / "daily"
         wanted = H.daily_dir(settings)
+        (wanted / "20261225-023001").mkdir(parents=True)
         list_moves(tmp, [(former.parent, wanted.parent)])
         place, note = H.chain_place(wanted, former, settings)
         check(place == wanted and note is None, "copies listed as moved to the setting: the setting, no note")
+
+
+def test_chain_listed_move_with_the_moved_folder_missing_is_refused():
+    with fixture() as (tmp, settings):
+        former = tmp / "tear" / "vega_run_snapshots" / "daily"
+        wanted = H.daily_dir(settings)
+        list_moves(tmp, [(former.parent, wanted.parent)])
+        text = refused(H.chain_place, wanted, former, settings)
+        check("missing" in text and str(wanted) in text and not wanted.exists(),
+              f"a listed move whose folder is missing is refused, nothing made: {text}")
+
+
+def test_chain_old_drive_not_mounted_is_refused():
+    with fixture() as (tmp, settings), fake_drives(tmp) as mnt:
+        (mnt / "tear").mkdir()  # the empty stand-in a drive that is not mounted leaves
+        former = mnt / "tear" / "vega_run_snapshots" / "daily"
+        wanted = H.daily_dir(settings)
+        text = refused(H.chain_place, wanted, former, settings)
+        check("not mounted" in text and str(former) in text and not wanted.exists(),
+              f"the old place missing on a drive that is not mounted, no move listed: refused: {text}")
+    with fixture() as (tmp, settings), fake_drives(tmp, mounted=[tmp / "mnt" / "tear"]) as mnt:
+        (mnt / "tear").mkdir()
+        former = mnt / "tear" / "vega_run_snapshots" / "daily"
+        place, note = H.chain_place(H.daily_dir(settings), former, settings)
+        check(place == H.daily_dir(settings) and note is None,
+              "a first run with the old drive mounted and no copies anywhere: the setting's place")
 
 
 def test_chain_moved_elsewhere_is_refused():
@@ -248,6 +296,25 @@ def test_ensure_folder_makes_and_refuses():
     text = refused(H.ensure_folder, Path("/no_such_drive_zz9/run_snapshots/daily"))
     check("drive" in text and not Path("/no_such_drive_zz9").exists(),
           f"a path whose drive is missing is refused and nothing is made: {text}")
+
+
+def test_ensure_folder_refuses_at_a_drive_top():
+    with tempfile.TemporaryDirectory() as tmp, fake_drives(tmp) as mnt:
+        (mnt / "tear").mkdir()  # the empty stand-in a drive that is not mounted leaves
+        target = mnt / "tear" / "vega_run_snapshots" / "daily"
+        text = refused(H.ensure_folder, target)
+        check("mounted" in text and str(mnt / "tear") in text and not target.parent.exists(),
+              f"a folder below an empty drive top is refused and nothing is made: {text}")
+        text = refused(H.ensure_folder, mnt / "rip" / "vicarius_data" / "daily")
+        check("mounted" in text and not (mnt / "rip").exists(),
+              f"a folder below a drive that is not there is refused and nothing is made: {text}")
+        (mnt / "rip" / "vicarius_data").mkdir(parents=True)
+        made = H.ensure_folder(mnt / "rip" / "vicarius_data" / "reef_point_seg" / "run_snapshots" / "daily")
+        check(len(made) == 3, "below an existing folder inside a drive the missing folders are made")
+    target = Path("/mnt/zz_vega_nothing_20261225/run_snapshots/daily")
+    text = refused(H.ensure_folder, target)
+    check("mounted" in text and not target.parents[1].exists(),
+          f"a real path below /mnt with no drive is refused before any folder is made: {text}")
 
 
 def test_command_line_prints_the_places():
