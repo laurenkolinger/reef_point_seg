@@ -8,7 +8,11 @@ and training work survives an accidental delete, a bad merge, or a crashed
 process. Copies every run_* project directory plus the platform-wide
 _mask_registry, _expert_id_library, _composite, _bbox and _standalone
 directories out of the module's inprocess/ tree into a dated, read-only
-snapshot under /mnt/tear/vega_run_snapshots/daily/. Uses rsync --link-dest
+snapshot under <run_snapshots>/daily/, where <run_snapshots> is the one
+setting paths.run_snapshots_dir of config/pipeline.yaml (blank: the folder
+run_snapshots in VEGA's folder of the VICARIUS data home, today
+/mnt/rip/vicarius_data/reef_point_seg/run_snapshots; scripts/run_snapshots_home.py
+reads it). Uses rsync --link-dest
 against the newest previous finished snapshot so a file unchanged since
 last night costs no extra disk space: it is hard-linked, not copied.
 Keeps the newest 14 finished snapshots and prunes older ones, but only
@@ -31,6 +35,16 @@ save file, before rsync could even read them) is logged as a warning, not
 treated as a failure, and the run proceeds straight to verification. A
 genuine disk-full failure (ENOSPC, or "No space left" in rsync's stderr)
 is logged explicitly as "disk full" before the error is raised.
+
+Without --dest, the copies made so far are found through the platform's
+list of moved folders (run_snapshots_home.chain_place): copies listed as
+moved are followed to the setting's place; copies not moved yet are joined
+where they are, with a sentence in the log; copies in two places, or moved
+somewhere the setting does not name, stop the run with exit 1. So the
+retention below carries on across the move with no gap and no second chain.
+A missing destination folder is made, unless the nearest existing folder is
+a drive top (the drive is not mounted). A full destination drive, or a run
+folder rsync cannot read, is one sentence on stderr and exit 1.
 
 Every --dest must end in a folder literally named "daily" unless
 --allow-dest is passed; this catches a typo'd or copy-pasted --dest
@@ -90,7 +104,8 @@ Inputs
                       inprocess/ run directory (reef_point_seg/inprocess,
                       resolved from this file's own location).
 --dest PATH           Directory dated snapshots are written under.
-                      Default: /mnt/tear/vega_run_snapshots/daily/.
+                      Default: <run_snapshots>/daily/ from the setting,
+                      or the place the copies made so far are (see above).
 --keep N              How many finished snapshots to retain. Default 14.
 --include-models      Also copy inprocess/_models. Off by default (see
                       Purpose above).
@@ -137,10 +152,12 @@ they exercise a verification failure by monkeypatching _sha256_of rather
 than by adding a hidden flag to production code.
 
 Run with /usr/bin/python3 scripts/snapshot_runs.py [options] (stdlib
-only; no virtualenv needed).
+only, plus PyYAML from the python3-yaml package to read the setting when
+--dest is not given; no virtualenv needed).
 """
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -154,13 +171,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import run_snapshots_home as home
+
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
 _REPO = Path(__file__).resolve().parent.parent  # .../reef_point_seg/github_repo
 DEFAULT_SOURCE = _REPO.parent / "inprocess"      # .../reef_point_seg/inprocess
-DEFAULT_DEST = Path("/mnt/tear/vega_run_snapshots/daily")
 DEFAULT_KEEP = 14
 
 RUN_PREFIX = "run_"
@@ -313,25 +331,24 @@ def validate_source(source):
         raise SnapshotError(f"source is not a directory: {source}")
 
 
-def validate_dest_parent(dest):
-    """Raise a clear error if dest's parent directory is missing, which on
-    this platform almost always means the destination drive (usually
-    /mnt/tear) is not mounted right now.
+def prepare_dest(dest):
+    """Make the destination folder and its missing parents.
 
     Parameters:
-        dest: The snapshot destination directory. It need not exist yet
-              itself (the first run creates it); only its parent must.
+        dest: The snapshot destination directory.
+
+    Returns:
+        The folders made, outermost first (empty when dest existed).
 
     Raises:
-        SnapshotError: naming the missing parent and asking whether the
-        drive is mounted.
+        SnapshotError: when the nearest existing folder is a drive top or
+        the root (the drive is not mounted), something on the way is not a
+        folder, or a folder cannot be made; the message names it.
     """
-    parent = dest.parent
-    if not parent.is_dir():
-        raise SnapshotError(
-            f"destination's parent directory does not exist: {parent} "
-            "(is its drive mounted?)"
-        )
+    try:
+        return home.ensure_folder(dest)
+    except home.HomeError as exc:
+        raise SnapshotError(f"the destination {dest} cannot be used: {exc}") from exc
 
 
 def validate_dest_name(dest, allow_dest=False):
@@ -339,7 +356,7 @@ def validate_dest_name(dest, allow_dest=False):
     caller explicitly opts out.
 
     Every real destination this script has ever run against is named
-    .../vega_run_snapshots/daily. A --dest with a different final folder
+    .../daily. A --dest with a different final folder
     name is far more likely to be a typo or a copy-pasted path than a
     deliberate choice, and this script's retention logic deletes old
     finished snapshots inside whatever --dest it is given, so a silent
@@ -1105,8 +1122,9 @@ def take_snapshot(source, dest, keep=DEFAULT_KEEP, include_models=False, dry_run
         return {"stamp": None, "final_dir": None, "counts": {}, "verified_files": [],
                 "pruned": [], "dry_run": True}
 
-    validate_dest_parent(dest)
-    dest.mkdir(exist_ok=True)
+    made = prepare_dest(dest)
+    if made:
+        log(f"  made the destination folder(s): {', '.join(str(p) for p in made)}")
 
     with SnapshotLock(dest):
         log("Step 2 complete: lock acquired")
@@ -1193,8 +1211,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--source", default=str(DEFAULT_SOURCE),
                          help=f"Directory to copy from. Default: {DEFAULT_SOURCE}")
-    parser.add_argument("--dest", default=str(DEFAULT_DEST),
-                         help=f"Directory dated snapshots are written under. Default: {DEFAULT_DEST}")
+    parser.add_argument("--dest", default=None,
+                         help="Directory dated snapshots are written under. Default: "
+                              f"<{home.SETTING_KEY}>/{home.DAILY_NAME} from config/pipeline.yaml, "
+                              "or where the copies made so far are until they are moved")
     parser.add_argument("--keep", type=int, default=DEFAULT_KEEP,
                          help=f"Number of finished snapshots to retain. Default: {DEFAULT_KEEP}")
     parser.add_argument("--include-models", action="store_true",
@@ -1211,21 +1231,54 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def resolve_dest(given, log=print):
+    """Return the destination: --dest when given, else the chain's place from the setting.
+
+    Parameters:
+        given: the --dest value, or None.
+        log: a callable taking one string, for the sentence about copies
+             that have not moved yet.
+
+    Raises:
+        SnapshotError: the setting cannot be read, or the copies made so
+        far are in two places or moved somewhere the setting does not name.
+    """
+    if given is not None:
+        return Path(given)
+    try:
+        place, note = home.chain_place(home.daily_dir(), home.FORMER_ROOT / home.DAILY_NAME)
+    except home.HomeError as exc:
+        raise SnapshotError(f"the destination cannot be decided: {exc}") from exc
+    if note:
+        log(f"  NOTE: {note}")
+    return place
+
+
+def _os_error_sentence(exc):
+    """One sentence for an OSError a run hit; a full drive says "disk full"."""
+    where = f" at {exc.filename}" if getattr(exc, "filename", None) else ""
+    if exc.errno == errno.ENOSPC:
+        return f"disk full{where}: {exc.strerror}; nothing was pruned, free space and run again"
+    return f"a file operation failed{where}: {exc.strerror or exc}"
+
+
 def main(argv=None):
     """Parse arguments, validate them, run one snapshot cycle, and report
     the result. Entry point for the cron job and for manual runs.
 
     Returns:
         0 on success (including a clean dry run); 1 if a SnapshotError
-        (or subclass) was raised.
+        (or subclass) was raised, or a file operation failed (a full drive
+        among them), each as one sentence on stderr.
     """
     args = parse_args(argv)
     try:
-        validate_dest_name(args.dest, args.allow_dest)
+        dest = resolve_dest(args.dest)
+        validate_dest_name(dest, args.allow_dest)
         validate_source(Path(args.source))
         result = take_snapshot(
             source=args.source,
-            dest=args.dest,
+            dest=dest,
             keep=args.keep,
             include_models=args.include_models,
             dry_run=args.dry_run,
@@ -1233,6 +1286,9 @@ def main(argv=None):
         )
     except SnapshotError as exc:
         print(f"snapshot_runs.py: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"snapshot_runs.py: {_os_error_sentence(exc)}", file=sys.stderr)
         return 1
 
     if not result["dry_run"]:

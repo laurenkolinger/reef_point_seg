@@ -2,7 +2,7 @@
 
 Every fixture lives under a fresh tempfile.TemporaryDirectory(); nothing
 here ever reads or writes the real inprocess/ tree or the real
-/mnt/tear/vega_run_snapshots/. Covers: happy path, hard-linking of
+nightly copies. Covers: happy path, hard-linking of
 unchanged files across two nights, retention pruning, a mismatch that
 clears on retry still producing a finished snapshot, a mismatch on every
 retry exhausting the attempts (pruning nothing, exiting nonzero), lock
