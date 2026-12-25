@@ -9,17 +9,22 @@ Purpose: Audit every project under inprocess/ (project.json, Step 1 to 3 files,
          The checker never modifies anything it reads: every file is opened
          read-only, no application code that writes is called, and the only
          files it creates are its own <YYYYMMDD-HHMMSS>.txt and .json reports
-         inside --report-dir.
+         inside --report-dir (and that folder, when it is missing).
 Inputs:  --root         inprocess/ tree (default: the module's own inprocess/)
          --archive-dir  archive/ tree (default: <root>/../archive)
          --vocab        species vocabulary CSV (tcrmp_species_codes.csv)
-         --pipeline-config  config/pipeline.yaml (names the hopper mirror)
-         --snapshot-dir nightly snapshot folder (default /mnt/tear/vega_run_snapshots/daily)
+         --pipeline-config  config/pipeline.yaml (names the hopper mirror and
+                        paths.run_snapshots_dir, the one setting for the two folders below)
+         --snapshot-dir nightly snapshot folder (default <run_snapshots_dir>/daily)
+         --report-dir   where the reports go (default <run_snapshots_dir>/integrity);
+                        until the folders are moved, both defaults are the old place
+                        the copies and reports already are (scripts/run_snapshots_home.py)
          --exceptions   integrity_exceptions.yaml: frames a person ruled out of the
                         coverage matrix (default <VICARIUS_ROOT>/_METADATA/)
 Outputs: findings on stdout (text, or one JSON document with --json),
          Step checkpoints on stderr, the two report files in --report-dir,
-         exit 0 (no FAIL), 1 (any FAIL), 2 (usage or I/O error).
+         exit 0 (no FAIL), 1 (any FAIL), 2 (usage or I/O error, an unreadable
+         setting, or the reports or copies found in two places).
 
 Rules (each finding carries rule id, PASS/INFO/WARN/FAIL, project, path, sentence):
   R01 project.json shape, ids, step folders, file permissions
@@ -68,13 +73,13 @@ from typing import Callable, Optional
 
 sys.dont_write_bytecode = True  # importing app code must not write __pycache__
 
+import run_snapshots_home as home  # noqa: E402 - the one setting for the report and snapshot folders
+
 # ---------------------------------------------------------------- constants
 AST = timezone(timedelta(hours=-4))  # Atlantic Standard Time, no DST
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 MODULE_ROOT = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
 DEFAULT_ROOT = os.path.join(MODULE_ROOT, 'inprocess')
-DEFAULT_REPORT_DIR = '/mnt/tear/vega_run_snapshots/integrity'
-DEFAULT_SNAPSHOT_DIR = '/mnt/tear/vega_run_snapshots/daily'
 DEFAULT_VOCAB = ('/mnt/rip/vicarius_drive/vicarius/_METADATA/library/definitions/'
                  'tcrmp_species_codes.csv')
 DEFAULT_PIPELINE_CONFIG = os.path.join(os.path.dirname(SCRIPTS_DIR), 'config', 'pipeline.yaml')
@@ -173,7 +178,7 @@ class Config:
     vocab_path: str = DEFAULT_VOCAB
     pipeline_config: str = DEFAULT_PIPELINE_CONFIG
     scripts_dir: str = SCRIPTS_DIR
-    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR
+    snapshot_dir: Optional[str] = None  # main() fills it from the setting when --snapshot-dir is not given
     manual_source_files: Optional[list] = None
     exceptions_path: str = DEFAULT_EXCEPTIONS
     now: Optional[datetime] = None
@@ -1442,6 +1447,8 @@ def rule_r13_stores(cfg, now_ts):
 # ---------------------------------------------------------------- R14
 def rule_r14_snapshots(cfg, now):
     """Newest nightly snapshot is under 26 hours old."""
+    if not cfg.snapshot_dir:
+        return [(FAIL, '', 'No nightly snapshot folder was named.')]
     names = [n for n in _list_dir(cfg.snapshot_dir) if SNAPSHOT_STAMP.match(n)]
     if not names:
         return [(FAIL, cfg.snapshot_dir, 'No nightly snapshot folders found.')]
@@ -1705,8 +1712,14 @@ def render_json(report):
 
 
 def write_reports(report, report_dir, now):
-    """Write <stamp>.txt and <stamp>.json into report_dir; returns the two paths."""
-    os.makedirs(report_dir, exist_ok=True)
+    """Write <stamp>.txt and <stamp>.json into report_dir, made when missing; returns the two paths.
+
+    Raises OSError (a folder refused because it would be made at the top of a drive or above it is one too).
+    """
+    try:
+        home.ensure_folder(report_dir)
+    except home.HomeError as exc:
+        raise OSError(str(exc)) from exc
     stamp = now.strftime(REPORT_STAMP_FORMAT)
     paths = []
     for ext, body in (('txt', render_text(report, verbose=True)), ('json', render_json(report))):
@@ -1722,10 +1735,11 @@ def build_parser():
     ap = argparse.ArgumentParser(description='Read-only integrity checker for VEGA projects.')
     ap.add_argument('--root', default=DEFAULT_ROOT, help='inprocess/ tree to check')
     ap.add_argument('--archive-dir', default=None, help='archive/ tree (default: <root>/../archive)')
-    ap.add_argument('--report-dir', default=DEFAULT_REPORT_DIR, help='where <stamp>.txt and .json are written')
+    ap.add_argument('--report-dir', default=None,
+                    help='where <stamp>.txt and .json are written (default <run_snapshots_dir>/integrity)')
     ap.add_argument('--vocab', default=DEFAULT_VOCAB, help='species vocabulary CSV')
     ap.add_argument('--pipeline-config', default=DEFAULT_PIPELINE_CONFIG, help='config/pipeline.yaml')
-    ap.add_argument('--snapshot-dir', default=DEFAULT_SNAPSHOT_DIR, help='nightly snapshot folder')
+    ap.add_argument('--snapshot-dir', default=None, help='nightly snapshot folder (default <run_snapshots_dir>/daily)')
     ap.add_argument('--manual-source-file', action='append', default=None,
                     help='file to scan for manual-source lists (repeatable; default: the known files)')
     ap.add_argument('--exceptions', default=DEFAULT_EXCEPTIONS,
@@ -1736,9 +1750,37 @@ def build_parser():
     return ap
 
 
+def default_places(pipeline_config, report_dir, snapshot_dir):
+    """Return (report_dir, snapshot_dir, notes): each given value, else its place from the setting.
+
+    A folder whose output has not moved yet is the old place, with a note.
+    Raises home.HomeError when the setting cannot be read or the output is in two places.
+    """
+    notes = []
+    places = []
+    for given, name in ((report_dir, home.INTEGRITY_NAME), (snapshot_dir, home.DAILY_NAME)):
+        if given is not None:
+            places.append(given)
+            continue
+        wanted = home.snapshot_root(pipeline_config) / name
+        place, note = home.chain_place(wanted, home.FORMER_ROOT / name, pipeline_config)
+        places.append(str(place))
+        if note:
+            notes.append(note)
+    return places[0], places[1], notes
+
+
 def main(argv=None):
     """Parse arguments, run the checks, write reports, print, return the exit code."""
     args = build_parser().parse_args(argv)
+    try:
+        args.report_dir, args.snapshot_dir, notes = default_places(args.pipeline_config, args.report_dir,
+                                                                   args.snapshot_dir)
+    except home.HomeError as exc:
+        print(f'error: the report and snapshot folders cannot be decided: {exc}', file=sys.stderr)
+        return EXIT_USAGE
+    for note in notes:
+        print(f'note: {note}', file=sys.stderr)
     if not os.path.isdir(args.root):
         print(f'error: --root {args.root} is not a directory', file=sys.stderr)
         return EXIT_USAGE
