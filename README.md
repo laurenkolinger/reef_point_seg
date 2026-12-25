@@ -2,7 +2,7 @@
 
 VEGA (module `reef_point_seg`, formerly named Reef Point Seg) turns decades of TCRMP CVR coral point-count data into a trained YOLO11 instance-segmentation model, for the TCRMP benthic-monitoring team, and trains a YOLO11 detector from a bounding-box dataset staged on its Bounding Boxes page. A project belongs to one of those two families and its window shows only that family's stages. This README is the technical contract; the stage-by-stage procedure, with the annotator's keys, is the student manual at `/mnt/rip/vicarius_drive/vicarius/_DOCS/modules/reef_point_seg.md` (the Manual button on the module page).
 
-- Tags: AI, TCRMP | Version: 1.10.0 | Status: active | Owner: Lauren K Olinger
+- Tags: AI, TCRMP | Version: 1.11.0 | Status: active | Owner: Lauren K Olinger
 - Repo: `vicarius/modules/reef_point_seg/github_repo` | Related studies: TCRMP (Territorial Coral Reef Monitoring Program), study default `S1_historical`
 - Repo root on this machine: `/mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo`. Every bare path in this document is relative to that root unless it starts with a slash.
 
