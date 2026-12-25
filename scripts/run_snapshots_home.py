@@ -28,7 +28,9 @@ Outputs
 -------
 Paths and sentences. ensure_folder() makes missing folders; nothing else is
 written. Command line: ``python3 run_snapshots_home.py where [--json]``
-prints the three places; exit 0, or 2 with a sentence on stderr.
+prints the three places the setting names and the two places tonight's
+runs write (daily_now, integrity_now: the old place until the output made
+so far is moved); exit 0, or 2 with a sentence on stderr.
 
 Needs PyYAML (the python3-yaml package and VEGA's own environment carry it).
 """
@@ -287,7 +289,7 @@ def ensure_folder(path):
 # --------------------------------------------------------------------------
 
 def main(argv=None):
-    """Print the three places (where), as text or JSON; exit 0, or 2 with a sentence."""
+    """Print the places (where), as text or JSON; exit 0, or 2 with a sentence."""
     parser = argparse.ArgumentParser(description="Where VEGA's nightly copies and integrity reports go.")
     parser.add_argument("action", choices=("where",))
     parser.add_argument("--json", action="store_true", help="print one JSON object")
@@ -297,10 +299,12 @@ def main(argv=None):
         data = _read_settings(path)
         source = "setting" if _path_setting(data, SETTING_KEY, path) else "data home"
         root = snapshot_root(path)
+        now = {name: chain_place(root / name, FORMER_ROOT / name, path)[0] for name in (DAILY_NAME, INTEGRITY_NAME)}
     except HomeError as exc:
         print(f"run_snapshots_home.py: {exc}", file=sys.stderr)
         return EXIT_ERROR
     places = {"root": str(root), "daily": str(root / DAILY_NAME), "integrity": str(root / INTEGRITY_NAME),
+              "daily_now": str(now[DAILY_NAME]), "integrity_now": str(now[INTEGRITY_NAME]),
               "setting": source, "settings_file": str(path)}
     if args.json:
         print(json.dumps(places))

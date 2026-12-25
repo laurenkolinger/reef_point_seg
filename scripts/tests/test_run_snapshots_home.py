@@ -260,6 +260,20 @@ def test_command_line_prints_the_places():
         check(code == 0 and data["root"] == str(root) and data["daily"] == str(root / "daily")
               and data["integrity"] == str(root / "integrity") and data["setting"] == "data home",
               f"where --json prints the three places and the source: {data}")
+        check(data["daily_now"] == data["daily"] and data["integrity_now"] == data["integrity"],
+              "with nothing at the old place, tonight's runs write where the setting says")
+        saved, H.FORMER_ROOT = H.FORMER_ROOT, tmp / "tear" / "vega_run_snapshots"
+        try:
+            (H.FORMER_ROOT / "daily" / "20261225-023001").mkdir(parents=True)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                H.main(["where", "--json"])
+            data = json.loads(out.getvalue())
+        finally:
+            H.FORMER_ROOT = saved
+        check(data["daily_now"] == str(tmp / "tear" / "vega_run_snapshots" / "daily")
+              and data["integrity_now"] == data["integrity"],
+              f"copies not moved yet: daily_now is the old place ({data['daily_now']})")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = H.main(["where"])
