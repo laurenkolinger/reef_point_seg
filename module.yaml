@@ -233,6 +233,16 @@ parameters:
     default: "yolo11m-seg.pt"
     description: "Base pretrained YOLO11-seg weights (n|s|m|l|x)."
 
+ports:
+  - {port: 5050, role: primary}
+  - {port: 5055, role: secondary}
+  - {port: 5065, role: secondary}
+  - {port: 5066, role: secondary}
+  - {port: 5070, role: secondary}
+  - {port: 5075, role: secondary}
+  - {port: 5096, role: secondary}
+  - {port: 5080, last: 5089, role: range}
+
 runtime:
   python_version: ">=3.11"   # scripts/setup_unified_env.sh builds env/ on Python 3.11 (requirements.lock)
   gpu_required: true          # steps 4 to 8 load SAM3, the OCR detector and YOLO onto a card (gpu.stages above)
