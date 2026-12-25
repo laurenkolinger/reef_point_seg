@@ -520,9 +520,13 @@ def install():
     # across many suites, say) is trusted and kept, on the same terms the
     # three label-store variables already get; only the real install
     # itself, or an unset variable defaulting to it, is redirected.
+    # The platform code is linked only into a temp root THIS call made: a
+    # second install() in the same process gets back the root the first call
+    # made and linked, and linking it again would fail on the existing links.
+    made_before = len(_state["tmp_dirs"])
     dirs[ENV_VICARIUS_ROOT] = _isolate_env(
         ENV_VICARIUS_ROOT, "vicarius_root_iso_", [os.path.realpath(_DEFAULT_LIVE_VICARIUS_ROOT)])
-    if dirs[ENV_VICARIUS_ROOT] in _state["tmp_dirs"]:
+    if len(_state["tmp_dirs"]) > made_before:
         _link_platform_code(dirs[ENV_VICARIUS_ROOT])
     return dirs
 

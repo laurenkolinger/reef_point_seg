@@ -484,6 +484,34 @@ def test_a_caller_set_root_gets_no_links():
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def test_a_second_install_in_one_process_adds_no_links_or_roots():
+    """VICARIUS_ROOT unset, install() called twice in one process (a suite
+    that installs, then imports a suite that installs again at import): the
+    child exits 0, both calls return the one temp root, and the second call
+    adds no link, no temp root and no guard root."""
+    live = _make_stand_in_with_platform_code()
+    body = (_STAND_IN_PROLOGUE % (HERE, live)) + (
+        "import json; a = I.install(); n = (len(I._state['links']), len(I._state['tmp_dirs']),"
+        " len(I._state['roots'])); b = I.install();"
+        "m = (len(I._state['links']), len(I._state['tmp_dirs']), len(I._state['roots']));"
+        "print(json.dumps([a['VICARIUS_ROOT'], b['VICARIUS_ROOT'], n, m,"
+        " len(set(I._state['links'])) == len(I._state['links'])]))")
+    try:
+        out = subprocess.run([sys.executable, "-c", body], capture_output=True, text=True,
+                             env=_env_without_root())
+        check(out.returncode == 0, f"two installs exit 0 (got {out.returncode}): {out.stderr[-300:]}")
+        import json
+        got = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else None
+        check(got is not None and got[0] == got[1] and got[0].startswith(tempfile.gettempdir()),
+              f"both calls return the one temp root: {got!r}")
+        check(got is not None and got[2] == got[3],
+              f"the second call adds no link, temp root or guard root: {got!r}")
+        check(got is not None and got[4] is True, f"no link is listed twice: {got!r}")
+        check(got is not None and not os.path.exists(got[0]), "the temp root is gone after exit")
+    finally:
+        shutil.rmtree(live, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_guard_on_the_real_live_paths()
     test_rmtree_and_dir_fd_deletes_are_blocked()
@@ -504,5 +532,6 @@ if __name__ == "__main__":
     test_a_made_temp_root_reaches_the_platform_code_folders()
     test_a_write_through_a_platform_code_link_is_caught()
     test_a_caller_set_root_gets_no_links()
+    test_a_second_install_in_one_process_adds_no_links_or_roots()
     print("FAILED: %d" % _fail if _fail else "ALL PASS")
     sys.exit(1 if _fail else 0)
