@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-25 16:58 AST - module.yaml declares the ports the one module list reads (LO)
+- **Ports declared (`module.yaml`).** The orchestrator 5050, its sub-apps 5055, 5065, 5066, 5070, 5075 and 5096, and the annotator range 5080 to 5089. Rationale: the one module list takes ports from the module's own declaration; no code changed.
+
 ## 2026-12-25 16:07 AST - A missing destination of the nightly jobs is refused, never made anew (LO)
 - **The drive-top guard fires at a drive top (`scripts/run_snapshots_home.py`, `ensure_folder`).** A missing folder is refused when the nearest existing folder is the root, `/mnt` or `/media`, or a folder directly inside one of them (`DRIVE_PARENTS`); before, the guard counted three path parts in `/mnt/rip` and fired only at `/mnt` or the root. So `--dest` or `--report-dir` at `/mnt/tear/vega_run_snapshots` after the move, or a data home on a drive that is not mounted, stops with one sentence and a non-zero exit, and no folder is made. Rationale: an unmounted drive leaves an empty folder on the system disk, and nothing new is made at the top of a drive.
 - **A folder that should already hold the output is refused when missing (`chain_place`).** A listed move whose folder is missing, and the old place missing on a drive that is not mounted with no move listed, stop both jobs (exit 1 for the copy, 2 for the check). The setting's place is made only on a first run with no copies anywhere. Rationale: making the folder in those cases started a fresh chain beside the copies made so far, and the loss showed only as one log line.
