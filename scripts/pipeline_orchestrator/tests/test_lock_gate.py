@@ -23,7 +23,7 @@ _isolation.install()
 import contextlib
 import io
 import json
-import os, sys, tempfile
+import os, re, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -73,6 +73,13 @@ check('href="mailto:lauren.olinger@uvi.edu"' in body, "Email Lauren is a mailto 
 check(">Email Lauren</a> for questions." in body, "anchor text is exactly 'Email Lauren'")
 check("Reef Point Seg" in body, "lock page names the module")
 check("VICARIUS module lock" in body, "muted footer line present")
+# The page as a person reads it: tags dropped, white space collapsed. The
+# platform contract names this exact sentence, and every page Lauren builds
+# carries her name in small text at the bottom, lock pages included.
+_visible = " ".join(re.sub(r"<style.*?</style>|<[^>]+>", " ", body, flags=re.S).split())
+check(MSG in _visible, "the page reads exactly the canonical lock sentence")
+check("Built by Lauren Olinger" in _visible, "the footer credits Lauren Olinger")
+check(_visible.endswith("Built by Lauren Olinger"), "the credit is the last line of the page")
 check("s3-label-chips" not in body, "locked GET / never serves the SPA")
 
 # b. locked: ?project_dir= auto-open never executes
