@@ -56,6 +56,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     _HAVE_FCNTL = False
 
 from orchestrator_config import REPO_DIR, DEFAULT_STEP_CONFIGS
+from code_record import build_code_block
 
 # Images are never deleted: a reset sets image-holding content aside in
 # <project>/_superseded/<stamp>/ (scripts/_superseded.py).
@@ -818,6 +819,8 @@ def create_project(name, base_dir):
         "repo_dir": REPO_DIR,
         "current_step": 1,
         "steps": {},
+        # The code that made this project, written once at its start.
+        "code": build_code_block(Path(REPO_DIR)),
     }
 
     for s in STEP_KEYS:
