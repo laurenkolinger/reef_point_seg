@@ -5147,6 +5147,7 @@ _LOCK_PAGE_HTML = """<!doctype html>
   .vic-lock-page p { font-size: 15px; line-height: 1.6; margin: 0; color: #b8c4d0; }
   .vic-lock-page a { color: #7fb3e8; }
   .vic-lock-footer { margin-top: 28px; font-size: 12px; color: #5a6673; }
+  .vic-lock-credit { margin-top: 4px; font-size: 12px; color: #5a6673; }
 </style>
 </head>
 <body>
@@ -5163,6 +5164,7 @@ _LOCK_PAGE_HTML = """<!doctype html>
   <p>Under development. Please come back later.
      <a href="mailto:lauren.olinger@uvi.edu">Email Lauren</a> for questions.</p>
   <div class="vic-lock-footer">VICARIUS module lock</div>
+  <div class="vic-lock-credit">Built by Lauren Olinger</div>
 </div>
 </body>
 </html>"""
