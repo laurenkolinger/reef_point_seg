@@ -1,4 +1,11 @@
 {
+  "lock": {
+    "error": "locked",
+    "mailto": "mailto:lauren.olinger@uvi.edu",
+    "message": "Under development. Please come back later. Email Lauren for questions.",
+    "page_text": "Under development. Please come back later.",
+    "status": 423
+  },
   "preset": {
     "happy": {
       "description": "A tiny preset the black-box kit reads; not used for a real run.",
