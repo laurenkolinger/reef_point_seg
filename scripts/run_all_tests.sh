@@ -13,6 +13,11 @@
 #   node                  scripts/_reefreview/tests/test_viewer_core.js  (and friends)
 #
 # Usage:  bash scripts/run_all_tests.sh   (or ./scripts/run_all_tests.sh)
+#         bash scripts/run_all_tests.sh --check-list
+#           runs only the list check (every tests/test_*.py file under
+#           scripts/ is on SUITES or on BOARD_EXCLUDED, no entry is doubled or
+#           missing) and no suite at all, so it needs neither the unified env
+#           nor node and touches no graphics card. Exit 0 when the list is true.
 # ─────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
@@ -20,8 +25,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .../scripts
 REPO="$(cd "$HERE/.." && pwd)"                          # github_repo root
 SCRIPTS="$REPO/scripts"
 
+CHECK_LIST_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --check-list) CHECK_LIST_ONLY=1 ;;
+  *) echo "usage: bash scripts/run_all_tests.sh [--check-list]" >&2; exit 64 ;;
+esac
+
 PY="$REPO/env/bin/python"
-if [ ! -x "$PY" ]; then
+if [ "$CHECK_LIST_ONLY" -eq 0 ] && [ ! -x "$PY" ]; then
   echo "FATAL: unified env python not found at $PY" >&2
   exit 2
 fi
@@ -92,7 +104,7 @@ _sweep_leaked_fixture_dirs() {
 }
 
 trap 'rm -rf "$TMP_CLIP_INDEX" "$TMP_MASK_REGISTRY" "$TMP_EXPERT_LIBRARY"; _sweep_leaked_fixture_dirs; rm -f "$RUN_START_STAMP"' EXIT
-if ! command -v node >/dev/null 2>&1; then
+if [ "$CHECK_LIST_ONLY" -eq 0 ] && ! command -v node >/dev/null 2>&1; then
   echo "FATAL: node not on PATH (required for the .js suites)" >&2
   exit 2
 fi
@@ -108,9 +120,6 @@ SUITES=(
   "py _labels/tests/test_labels_states.py"
   "py _labels/tests/test_labels_design.py"
   "py pipeline_orchestrator/tests/test_remap_loader_recode.py"
-  "py tests/test_clip_index.py"
-  "py tests/test_host_open_guard.py"
-  "py tests/test_make_lores.py"
   "py TCRMPclip_combinedAnnotate/tests/test_annotator_copy.py"
   "py pipeline_orchestrator/tests/test_champion_scope.py"
   "py pipeline_orchestrator/tests/test_project_atomic_write.py"
@@ -565,7 +574,99 @@ SUITES=(
   "py _tutorial/tests/test_tutorial_projects.py"
   # Export project's tool (2026-11-02, LO).
   "py tests/test_export_project.py"
+  # Suites that were on disk but off this array until 2026-12-26 (LO). Each
+  # was run alone first in the read-only sandbox (tools/sandbox/readonly.sh)
+  # with no graphics card and VICARIUS_ROOT in a temporary folder, and passed.
+  # None loads a model; the two GPU ones replace gpu_claim and Popen first.
+  # The two Coral Intel driver and augmentation suites read the Coral Intel
+  # dataset and staged weights under supporting_data, which only the live
+  # clone holds.
+  "py _ablation/tests/test_coral_intel_offline_aug.py"
+  "py _ablation/tests/test_coral_intel_study_report.py"
+  "py _ablation/tests/test_coral_intel_vega_driver.py"
+  "py _ablation/tests/test_images_never_deleted.py"
+  "py _boxes/tests/test_boxes_gpu_gate.py"
+  "py _boxes/tests/test_initials_seed.py"
+  "py _matrix/tests/test_initials_seed.py"
+  "py pipeline_orchestrator/tests/test_annotate_initials.py"
+  "py pipeline_orchestrator/tests/test_gpu_traffic_stage_runner.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_custom_imports_keep_images.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_initials_seed.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_mask_status_log.py"
+  "py TCRMPclip_editMasks/tests/test_editmasks_house_rules.py"
+  "py TCRMPclip_editMasks/tests/test_mask_status_log.py"
+  "py TCRMPtrain_oceankindCV/tests/test_gpu_device_override.py"
+  "py TCRMPtrain_oceankindCV/tests/test_images_never_deleted.py"
+  "py tests/test_clip_trees_keep_images.py"
+  "py tests/test_run_snapshots_home.py"
+  "py tools/tests/test_remove_test_events.py"
 )
+
+# Test files kept off the board on purpose: "<path relative to scripts/> <reason>".
+# The list check below counts a file named here as accounted for. A file whose
+# reason no longer holds moves to SUITES, and its line here goes.
+BOARD_EXCLUDED=(
+  "tests/test_blackbox_openapi_drift.py imports app.py with the module's own config and no isolation, so with VICARIUS_ROOT unset it runs the event schema script on the live platform event database; the isolated version is on branch work/20261226-vega-kit (0d4ef43) and moves to SUITES once that branch is merged"
+  "TCRMPclip_editMasks/tests/test_open_routes.py fails under this board's VICARIUS_HOST_OPEN=0, because it expects folder opening enabled (first failure: _host_open existing non-temp dir returns ok=True (got False)); not yet repaired"
+)
+
+# ---------------------------------------------------------------------------
+# List check (2026-09-16, LO; exclusions and --check-list 2026-12-26): a test
+# suite that exists on disk but is absent from SUITES is a silent hole in the
+# board, which is how seven working suites went unrun. Every tests/test_*.py
+# file under scripts/ must be on SUITES or on BOARD_EXCLUDED, never both; no
+# SUITES entry may appear twice or name a missing file; no exclusion may name
+# a missing file. Vendored upstream tests (ultralytics_src) and virtualenvs
+# are not ours and are skipped by pattern.
+# ---------------------------------------------------------------------------
+check_board_list() {
+  local found entry ex hit excluded drift="" both="" stale="" missing="" doubled n_found=0
+  while IFS= read -r found; do
+    case "$found" in
+      */env/*|*site-packages*|*ultralytics_src*) continue ;;
+    esac
+    n_found=$((n_found + 1))
+    hit=""
+    for entry in "${SUITES[@]}"; do
+      [ "${entry#* }" = "$found" ] && { hit=1; break; }
+    done
+    excluded=""
+    for ex in "${BOARD_EXCLUDED[@]}"; do
+      [ "${ex%% *}" = "$found" ] && { excluded=1; break; }
+    done
+    [ -n "$hit" ] && [ -n "$excluded" ] && both="$both $found"
+    [ -z "$hit" ] && [ -z "$excluded" ] && drift="$drift $found"
+  done < <(cd "$HERE" 2>/dev/null && find . -path '*/tests/test_*.py' | sed 's|^\./||' | sort)
+  for entry in "${SUITES[@]}"; do
+    [ -f "$SCRIPTS/${entry#* }" ] || missing="$missing ${entry#* }"
+  done
+  for ex in "${BOARD_EXCLUDED[@]}"; do
+    [ -f "$SCRIPTS/${ex%% *}" ] || stale="$stale ${ex%% *}"
+  done
+  doubled="$(printf '%s\n' "${SUITES[@]}" | sort | uniq -d | sed 's/^[a-z]* //' | tr '\n' ' ')"
+
+  if [ -z "$drift$both$missing$stale" ] && [ -z "${doubled// /}" ]; then
+    echo " LIST CHECK: ${#SUITES[@]} suites on the board, ${#BOARD_EXCLUDED[@]} excluded, $n_found test files on disk, every one accounted for."
+    if [ "$CHECK_LIST_ONLY" -eq 1 ]; then
+      for ex in "${BOARD_EXCLUDED[@]}"; do echo "   excluded: ${ex%% *}: ${ex#* }"; done
+    fi
+    return 0
+  fi
+  echo "============================================================"
+  [ -n "$drift" ] && { echo " BOARD DRIFT: these suites exist on disk but are not on the board:"; for d in $drift; do echo "   - $d"; done; }
+  [ -n "$both" ] && { echo " BOTH ON THE BOARD AND EXCLUDED:"; for d in $both; do echo "   - $d"; done; }
+  [ -n "${doubled// /}" ] && { echo " ON THE BOARD TWICE:"; for d in $doubled; do echo "   - $d"; done; }
+  [ -n "$missing" ] && { echo " ON THE BOARD BUT NOT ON DISK:"; for d in $missing; do echo "   - $d"; done; }
+  [ -n "$stale" ] && { echo " EXCLUDED BUT NOT ON DISK:"; for d in $stale; do echo "   - $d"; done; }
+  echo " Add each to the SUITES array, or exclude it by name with a reason."
+  echo "============================================================"
+  return 1
+}
+
+if [ "$CHECK_LIST_ONLY" -eq 1 ]; then
+  check_board_list
+  exit $?
+fi
 
 PASS=0
 FAIL=0
@@ -610,32 +711,9 @@ for entry in "${SUITES[@]}"; do
   rm -f /tmp/run_all_tests.$$.log
 done
 
-# ---------------------------------------------------------------------------
-# Drift check (2026-09-16, LO): a test suite that exists on disk but is absent
-# from SUITES above is a silent hole in the board, which is how seven working
-# suites went unrun. Vendored upstream tests (ultralytics_src) and virtualenvs
-# are not ours and are excluded by name.
-# ---------------------------------------------------------------------------
-DRIFT=""
-while IFS= read -r found; do
-  case "$found" in
-    */env/*|*site-packages*|*ultralytics_src*) continue ;;
-  esac
-  hit=""
-  for entry in "${SUITES[@]}"; do
-    [ "${entry#* }" = "$found" ] && { hit=1; break; }
-  done
-  [ -z "$hit" ] && DRIFT="$DRIFT $found"
-done < <(cd "$HERE" 2>/dev/null && find . -path '*/tests/test_*.py' | sed 's|^\./||' | sort)
-
-if [ -n "$DRIFT" ]; then
-  echo "============================================================"
-  echo " BOARD DRIFT: these suites exist on disk but are not on the board:"
-  for d in $DRIFT; do echo "   - $d"; done
-  echo " Add each to the SUITES array, or exclude it by name with a reason."
-  echo "============================================================"
-  exit 1
-fi
+# The list check (check_board_list, defined after SUITES) runs once more after
+# the suites, so a full board run fails on a list that is not true.
+check_board_list || exit 1
 
 TOTAL=$((PASS + FAIL))
 echo "============================================================"
