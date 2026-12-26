@@ -31,6 +31,8 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 
+from _code_block import code_block_for
+
 AST = timezone(timedelta(hours=-4))
 
 # github_repo root: <repo>/scripts/_reefreview/training_projects.py. project.json
@@ -321,6 +323,7 @@ def mint_training_project(inprocess_root, source_kind, source_name, source_path,
         }],
         "initials": initials,
         "project_type": _PROJECT_TYPE_FOR[kind],
+        "code": code_block_for(_REPO_DIR),
     }
 
     path_label = extra.get("path_label") or _display_path(inprocess_root, source_path)

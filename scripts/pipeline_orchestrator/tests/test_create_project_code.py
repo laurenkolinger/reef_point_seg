@@ -99,11 +99,33 @@ def test_a_hostile_desktop_commit_is_taken_as_absent():
     check(_stored(project_dir)["code"]["desktop_commit"] is None, "a non-hex desktop commit was stored")
 
 
+def test_a_real_desktop_commit_keeps_the_error_empty():
+    record = {"code": {"desktop_commit": FULL_COMMIT, "error": None}}
+    cr.merge_code_block(record, cr.build_code_block(environ={}))
+    check(record["code"]["error"] in (None, "") or cr.DESKTOP_UNKNOWN not in record["code"]["error"],
+          "the not-started-by-the-desktop sentence was written beside a real desktop_commit")
+
+
+def test_a_missing_desktop_commit_gets_the_sentence():
+    record = {"code": {"desktop_commit": None, "error": None}}
+    cr.merge_code_block(record, cr.build_code_block(environ={}))
+    check(cr.DESKTOP_UNKNOWN in (record["code"]["error"] or ""), "the sentence is missing")
+
+
+def test_other_errors_survive_the_dropped_sentence():
+    record = {"code": {"desktop_commit": FULL_COMMIT}}
+    cr.merge_code_block(record, {"error": "the code reader x failed; " + cr.DESKTOP_UNKNOWN})
+    check(record["code"]["error"] == "the code reader x failed", f"got {record['code']['error']!r}")
+
+
 if __name__ == "__main__":
     print("VEGA create_project records the code block\n")
     run(test_create_project_stores_the_six_code_keys)
     run(test_a_later_save_keeps_the_code_block)
     run(test_a_hostile_desktop_commit_is_taken_as_absent)
+    run(test_a_real_desktop_commit_keeps_the_error_empty)
+    run(test_a_missing_desktop_commit_gets_the_sentence)
+    run(test_other_errors_survive_the_dropped_sentence)
     n_pass = sum(1 for _, ok, _ in _RESULTS if ok)
     n_fail = len(_RESULTS) - n_pass
     print(f"\n{n_pass}/{len(_RESULTS)} passed" + (f", {n_fail} FAILED:" if n_fail else ""))

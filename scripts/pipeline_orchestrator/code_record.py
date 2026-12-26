@@ -24,6 +24,8 @@ RULE_KEYS = ("repository", "branch", "commit", "dirty", "module_version", "deskt
 DEFAULT_VICARIUS_ROOT = "/mnt/rip/vicarius_drive/vicarius"
 CODE_STATE_REL = ("vicarius_ui_os", "code_state.py")
 DESKTOP_COMMIT_ENV = "VICARIUS_DESKTOP_COMMIT"
+DESKTOP_UNKNOWN = "this run was not started by the desktop, so desktop_commit is not known"
+ERROR_SEPARATOR = "; "
 # A full commit id: 40 hexadecimal characters (SHA-1) or 64 (SHA-256).
 COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -78,8 +80,8 @@ def build_code_block(folder: Path = REPO_ROOT, environ: Optional[Mapping[str, st
     if COMMIT_ID.fullmatch(desktop):
         block["desktop_commit"] = desktop
     else:
-        errors.append("this run was not started by the desktop, so desktop_commit is not known")
-    block["error"] = "; ".join(errors) or None
+        errors.append(DESKTOP_UNKNOWN)
+    block["error"] = ERROR_SEPARATOR.join(errors) or None
     return block
 
 
@@ -95,6 +97,20 @@ def merge_code_block(record: dict, block: dict) -> dict:
         record["code"] = dict(block)
     elif isinstance(existing, dict):
         for key, value in block.items():
+            if key == "error":
+                value = _error_without_stale_desktop_sentence(value, existing.get("desktop_commit"))
             if existing.get(key) in (None, ""):
                 existing[key] = value
     return record
+
+
+def _error_without_stale_desktop_sentence(error: Optional[str], desktop_commit: Optional[str]) -> Optional[str]:
+    """Drop the "desktop_commit is not known" sentence from `error` when the record's desktop_commit is set.
+
+    The launcher knows the desktop's commit even when this process's environment does not,
+    so the sentence would contradict the record. Other sentences stay; returns None when none remain.
+    """
+    if not error or desktop_commit in (None, ""):
+        return error
+    kept = [part for part in error.split(ERROR_SEPARATOR) if part != DESKTOP_UNKNOWN]
+    return ERROR_SEPARATOR.join(kept) or None

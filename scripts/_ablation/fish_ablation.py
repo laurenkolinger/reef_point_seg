@@ -59,6 +59,8 @@ from typing import Any, Iterable, Mapping
 AST = timezone(timedelta(hours=-4))
 
 REPO_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_DIR / "scripts"))
+from _code_block import code_block_for  # noqa: E402
 TRAIN_DIR = REPO_DIR / "scripts" / "TCRMPtrain_oceankindCV"
 PYTHON = REPO_DIR / "env" / "bin" / "python"
 TRAIN_WRAPPER = TRAIN_DIR / "src" / "train_wrapper.py"
@@ -414,6 +416,7 @@ def project_json(project_dir: Path, name: str, source_dir: Path) -> dict[str, An
         "project_dir": str(project_dir),
         "repo_dir": str(REPO_DIR),
         "project_type": "bbox_training",
+        "code": code_block_for(REPO_DIR),
         "current_step": 6,
         "steps": steps,
         "access_log": [{

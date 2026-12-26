@@ -231,6 +231,10 @@ try:
           "step 6 points at the folder name VEGA expects")
     check(doc["access_log"][0]["initials"] == "LO", "the access log is signed LO")
     check("-04:00" in doc["created_at"], "timestamps carry the Atlantic Standard offset")
+    code = doc.get("code")
+    check(isinstance(code, dict) and all(k in code for k in (
+        "repository", "branch", "commit", "dirty", "module_version", "desktop_commit", "error")),
+        "project.json records the code block, as every VEGA project does")
 
     # ── the report ──────────────────────────────────────────────────────────
     section("the report")
