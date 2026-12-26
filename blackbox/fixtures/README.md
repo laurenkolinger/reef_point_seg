@@ -1,6 +1,6 @@
 # VEGA (reef_point_seg) black-box fixtures
 
-Last updated: 2026-10-30 (LO)
+Last updated: 2026-12-26 (LO)
 
 The synthetic inputs and hand derived expected values for VEGA's black-box tests
 (`/mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo/blackbox/tests/`).
@@ -21,7 +21,7 @@ and `test_kit_rules.py` runs that mode on every smoke run.
 | `standalone/bb_source/all_labels/bb_img_01.txt` .. `_10.txt` | one polygon line of class 0 each, so every one of the 10 images counts |
 | `presets/bb_happy.yaml` | a well formed training/evaluation preset (`_meta` + `params`); `blackbox/profile.yaml`'s `root_skeleton` copies it into both `config/presets/` and `config/eval_presets/` as `__bb_happy.yaml` |
 | `presets/bb_malformed.yaml` | a bare YAML list, the "not a mapping" shape the Step 6 and Step 7 preset guards refuse; copied the same way as `__bb_malformed.yaml` |
-| `platform/module_locks.json` | the run's own lock registry, with `reef_point_seg` explicitly unlocked |
+| `platform/module_locks.json` | the run's own lock registry, with `reef_point_seg` explicitly unlocked; `tests/test_lock_gate.py` marks it locked for one test and puts it back |
 | `expected.json` | every expected value `tests/` asserts against |
 
 ## Why these numbers
@@ -52,9 +52,15 @@ refusal both the Step 6 and Step 7 listing and single-preset routes carry for th
 shape. Two copies of the pair (`presets/`, `eval_presets/`) are used rather than two
 different fixture files, since the two route pairs share one contract.
 
+The `lock` part of `expected.json` is the platform contract for a locked module
+(`/mnt/rip/vicarius_drive/CLAUDE.md`, Modules, Locks): status 423, `error` equal to
+`locked`, the sentence "Under development. Please come back later. Email Lauren for
+questions." as the message, and a lock page carrying the first two sentences and a
+mailto to lauren.olinger@uvi.edu.
+
 ## Not fixtured here, on purpose
 
-This kit tests GET routes and one project-open write; it does not stage a trained
+This kit tests GET routes, the module lock and one project-open write; it does not stage a trained
 run, a champion, a composite export, or a bounding-box dataset. `/api/step/6/all_runs`
 and `/api/composites` are tested against the empty state their own code already
 documents (`[]` / `None` for a root with nothing under it), which needs no fixture at
