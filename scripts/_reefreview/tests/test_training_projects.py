@@ -200,6 +200,15 @@ try:
     check(set(TP.TRAINING_PROJECT_TYPES) == {"composite_training", "bbox_training"},
           f"the shared list of training project types (got {TP.TRAINING_PROJECT_TYPES})")
 
+    # ---- the code block ----------------------------------------------------
+    print("\n-- code block --")
+    CODE_KEYS = ("repository", "branch", "commit", "dirty", "module_version", "desktop_commit")
+    for kind, src in (("composite", comp), ("bbox", bbox)):
+        made = TP.mint_training_project(inprocess, kind, "code_" + kind, src, "LO")
+        code = json.load(open(os.path.join(made["run_dir"], "project.json"))).get("code")
+        check(isinstance(code, dict) and all(k in code for k in CODE_KEYS) and "error" in code,
+              f"a {kind} training project records the code block (got {code})")
+
     # ---- guards ----------------------------------------------------------
     print("\n-- guards --")
     for bad in ("", "12345", "toolong"):
