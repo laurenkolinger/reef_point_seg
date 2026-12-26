@@ -597,6 +597,7 @@ SUITES=(
   "py TCRMPclip_editMasks/tests/test_mask_status_log.py"
   "py TCRMPtrain_oceankindCV/tests/test_gpu_device_override.py"
   "py TCRMPtrain_oceankindCV/tests/test_images_never_deleted.py"
+  "py tests/test_blackbox_openapi_drift.py"
   "py tests/test_clip_trees_keep_images.py"
   "py tests/test_run_snapshots_home.py"
   "py tools/tests/test_remove_test_events.py"
@@ -606,7 +607,6 @@ SUITES=(
 # The list check below counts a file named here as accounted for. A file whose
 # reason no longer holds moves to SUITES, and its line here goes.
 BOARD_EXCLUDED=(
-  "tests/test_blackbox_openapi_drift.py imports app.py with the module's own config and no isolation, so with VICARIUS_ROOT unset it runs the event schema script on the live platform event database; the isolated version is on branch work/20261226-vega-kit (0d4ef43) and moves to SUITES once that branch is merged"
   "TCRMPclip_editMasks/tests/test_open_routes.py fails under this board's VICARIUS_HOST_OPEN=0, because it expects folder opening enabled (first failure: _host_open existing non-temp dir returns ok=True (got False)); not yet repaired"
 )
 
