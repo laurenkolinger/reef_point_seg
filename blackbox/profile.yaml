@@ -31,14 +31,37 @@
 #                                          (a committed fixture with reef_point_seg
 #                                          explicitly unlocked, read fresh by
 #                                          lock_status.is_locked() on every request)
-#   VEGA_BACKEND_TOKEN_PATH             -> {run}/root/backend_token  (never read: the
-#                                          lock gate short circuits before this, since
-#                                          the fixture registry is always unlocked;
-#                                          redirected anyway so nothing in this
-#                                          instance can touch the real
-#                                          ~/.config/vicarius/vega_backend_token)
-# No `live` section: port 5050 is not running in production today and the kit never
-# starts it, so no test here is marked `live` and no --live run is ever made.
+#   VICARIUS_ROOT                      -> {run}/root  (the platform tree that
+#                                          lock_status.py, model_card_hook.py and the
+#                                          sidecar writer in vicarius_bridge.py fall
+#                                          back to; without it each would default to
+#                                          the live /mnt/rip/vicarius_drive/vicarius,
+#                                          whose _logging/db holds the live event
+#                                          database)
+#   VEGA_BACKEND_TOKEN_PATH             -> {run}/root/backend_token  (a file that never
+#                                          exists: the lock test sends a made-up key
+#                                          and the gate must still answer 423, because
+#                                          an absent key never matches; the real key
+#                                          under ~/.config/vicarius is never opened)
+# The lock test (tests/test_lock_gate.py) flips only the run's own copy of the lock
+# registry ({run}/root/_METADATA/module_locks.json) and puts it back afterwards.
+#
+# Production guard (listed by name, size and modification time before the start and
+# after the tests; any difference is a refusal, exit 2):
+#   the live project folder inprocess/ to depth 2: every LO and AT run, the mask
+#     registry (_mask_registry), the expert id library and the model labs. AT's runs
+#     are run_26-07-06_AT_test_6July2026, run_26-07-06_AT_2nd_test_6July2026,
+#     run_26-09-18_AT, run_26-10-04_AT, run_26-11-09_AT and run_26-11-10_AT;
+#   the live event database folder _logging/db;
+#   VEGA's data home /mnt/rip/vicarius_data/reef_point_seg (nightly copies of every
+#     run, the review site);
+#   the live lock registry _METADATA/module_locks.json.
+# Forbidden roots (no file of the app may be open or mapped there): the whole synced
+# drive, which holds the live VICARIUS root and every VEGA run; VEGA's project folder
+# and the VICARIUS root named once more on their own; the data home; tear; the
+# driver's staging; the old build area; the folder of the backend key.
+# No `live` section: the kit never reaches the production window on 5050, so no test
+# here is marked `live` and no --live run is ever made.
 module: reef_point_seg
 spec: blackbox/openapi.yaml
 tests: blackbox/tests
@@ -50,6 +73,7 @@ start:
   cwd: "{src}/scripts"
   env:
     TCRMP_CONFIG_PATH: "{run}/src/config/pipeline.yaml"
+    VICARIUS_ROOT: "{run}/root"
     VICARIUS_LOCKS_PATH: "{run}/root/_METADATA/module_locks.json"
     VEGA_BACKEND_TOKEN_PATH: "{run}/root/backend_token"
     OMP_NUM_THREADS: "1"
@@ -95,12 +119,18 @@ expose:
 production:
   guard:
     - {path: /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/inprocess, depth: 2}
+    - {path: /mnt/rip/vicarius_drive/vicarius/_logging/db, depth: 1}
+    - {path: /mnt/rip/vicarius_data/reef_point_seg, depth: 1}
     - {path: /mnt/rip/vicarius_drive/vicarius/_METADATA/module_locks.json, depth: 0}
   forbidden_roots:
     - /mnt/rip/vicarius_drive
+    - /mnt/rip/vicarius_drive/vicarius
+    - /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/inprocess
+    - /mnt/rip/vicarius_data
     - /mnt/tear
     - /mnt/rip/driver_staging
     - /mnt/rip/chain_build
+    - /home/bizon/.config/vicarius
   readonly_allow:
     - /mnt/rip/vicarius_drive/vicarius/modules/reef_point_seg/github_repo/env
     - /proc

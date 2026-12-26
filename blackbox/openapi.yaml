@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: VEGA (reef_point_seg orchestrator)
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     The subset of the reef_point_seg pipeline orchestrator's HTTP API this black-box
     kit covers: the project state and open routes, the Step 6 and Step 7 preset and
@@ -10,6 +10,10 @@ info:
     Manager). Every route answers JSON unless noted. A refusal is {error: one
     sentence} with a 4xx or 5xx status. The one write route (project open) is tested
     only against a project the test itself mints inside the throwaway run folder.
+    While the platform lock registry marks the module locked, every route answers
+    423 with {error: locked, message} before it runs, except a page a person opens
+    (Accept naming HTML, or no Accept at all), which gets the lock page instead;
+    the 423 is written out on the two project routes the kit's lock test calls.
 servers:
 - url: http://127.0.0.1:5050
   description: >-
@@ -51,6 +55,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProjectState'
+        '423':
+          $ref: '#/components/responses/Locked'
   /api/project/open:
     post:
       operationId: open_project
@@ -75,6 +81,8 @@ paths:
                   state: {type: object}
         '400':
           $ref: '#/components/responses/BadRequest'
+        '423':
+          $ref: '#/components/responses/Locked'
         '500':
           $ref: '#/components/responses/ServerError'
   /api/composites:
@@ -242,6 +250,12 @@ components:
       required: [error]
       properties:
         error: {type: string}
+    LockedError:
+      type: object
+      required: [error, message]
+      properties:
+        error: {type: string, enum: [locked]}
+        message: {type: string}
     ProjectOpenRequest:
       type: object
       required: [project_dir]
@@ -310,8 +324,19 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    Locked:
+      description: >-
+        423. The platform lock registry marks the module locked; the message is the
+        lock sentence. A request from this machine carrying the backend key passes.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LockedError'
     ServerError:
-      description: 500. The preset file exists but will not parse as the contract requires.
+      description: >-
+        500. The route could not finish, and the error sentence says why: a preset
+        file that will not parse as the contract requires, or a project folder with
+        no readable project.json.
       content:
         application/json:
           schema:

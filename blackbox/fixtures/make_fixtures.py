@@ -10,7 +10,7 @@ Purpose: Write the small synthetic inputs VEGA's black-box kit reads (two
 Inputs:  none (every value is a literal constant below).
 Outputs: presets/bb_happy.yaml, presets/bb_malformed.yaml,
     standalone/bb_source/{data.yaml, all_images/*.jpg, all_labels/*.txt},
-    expected.json.
+    expected.json (which also pins the module lock's answer).
 
 Run with the committed VEGA black-box interpreter:
     /home/bizon/anaconda3/envs/vicarius-blackbox/bin/python make_fixtures.py
@@ -94,6 +94,17 @@ def preset_files() -> dict[Path, str]:
 
 
 # ---------------------------------------------------------------------------
+# The module lock: the platform contract in /mnt/rip/vicarius_drive/CLAUDE.md
+# (Modules, Locks) names the exact sentence a locked page shows, the mailto it
+# carries, and the 423 status every locked API call answers.
+# ---------------------------------------------------------------------------
+LOCK_SENTENCE = "Under development. Please come back later. Email Lauren for questions."
+LOCK_PAGE_FIRST_PART = "Under development. Please come back later."
+LOCK_MAILTO = "mailto:lauren.olinger@uvi.edu"
+LOCKED_STATUS = 423
+
+
+# ---------------------------------------------------------------------------
 # expected.json: every value a smoke test asserts against, derived above.
 # ---------------------------------------------------------------------------
 
@@ -133,6 +144,13 @@ def expected() -> dict:
                 "params": {"epochs": 5, "imgsz": 320, "model": "yolo11n-seg.pt"},
             },
             "malformed_id": "__bb_malformed.yaml",
+        },
+        "lock": {
+            "status": LOCKED_STATUS,
+            "error": "locked",
+            "message": LOCK_SENTENCE,
+            "page_text": LOCK_PAGE_FIRST_PART,
+            "mailto": LOCK_MAILTO,
         },
     }
 
