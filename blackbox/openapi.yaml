@@ -29,6 +29,8 @@ tags:
   description: "Evaluate panel reads: presets."
 - name: pages
   description: The orchestrator's own page and the two dashboards it mounts natively.
+- name: matrix
+  description: "Training sets on the Coverage Matrix page: the rebuild of a set from its own recipe."
 paths:
   /:
     get:
@@ -263,6 +265,54 @@ paths:
             text/html:
               schema:
                 type: string
+
+  /matrix/api/composite/{name}/rebuild:
+    post:
+      operationId: rebuild_composite
+      tags: [matrix]
+      summary: Say what a rebuild of a training set under the current rules would change, or rebuild it.
+      description: >-
+        {"preview": true} returns the whole account (pictures now and after, outlined pictures
+        kept, dropped with reasons and added, negatives kept and dropped) and writes nothing.
+        {"by": "XX"} rebuilds the set under its own name from its own labels, mask sources and
+        source projects, and moves the set it replaces, whole and not deleted, to
+        _composite/_superseded in the projects folder.
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                preview: {type: boolean}
+                by: {type: string, description: "Two to four letters; needed to rebuild, not to preview."}
+      responses:
+        '200':
+          description: Success; the preview, or the rebuilt set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, account_lines]
+                properties:
+                  account: {type: object}
+                  account_lines: {type: array, items: {type: string}}
+                  preview_warnings: {type: array, items: {type: string}}
+                  preview_sentence: {type: string}
+                  rebuild_sentence: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '423':
+          $ref: '#/components/responses/Locked'
+        '500':
+          $ref: '#/components/responses/ServerError'
 
 components:
   schemas:
