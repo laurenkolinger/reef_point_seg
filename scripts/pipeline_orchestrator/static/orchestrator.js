@@ -5529,7 +5529,19 @@ let _s6CardTagsReq = 0;
 async function refreshStep6DataSummary() {
     const picEl = document.getElementById('s6-data-pictures');
     const splitEl = document.getElementById('s6-data-split');
+    const notesEl = document.getElementById('s6-data-notes');
     if (!picEl && !splitEl) return;
+    // The lines Train writes to its log about files the source leaves out or
+    // reads whole, one per line, the same words; empty when every file is named.
+    const showNotes = (lines) => {
+        if (!notesEl) return;
+        notesEl.textContent = '';
+        for (const line of lines || []) {
+            const div = document.createElement('div');
+            div.textContent = line;
+            notesEl.appendChild(div);
+        }
+    };
     const token = ++_s6DataSummaryReq;
     const query = step6DataSummaryQuery();
     try {
@@ -5538,15 +5550,18 @@ async function refreshStep6DataSummary() {
         if (data && data.error) {
             if (picEl) picEl.textContent = data.error;
             if (splitEl) splitEl.textContent = data.error;
+            showNotes([]);
             return;
         }
         if (picEl) picEl.textContent = (data && data.pictures_sentence) || '';
+        showNotes(data && data.source_notes);
         if (splitEl) splitEl.textContent = (data && data.split && data.split.sentence) || '';
     } catch (e) {
         if (token !== _s6DataSummaryReq) return;
         const msg = `Could not read the training data: ${e}`;
         if (picEl) picEl.textContent = msg;
         if (splitEl) splitEl.textContent = msg;
+        showNotes([]);
     }
 }
 

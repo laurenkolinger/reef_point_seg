@@ -1106,12 +1106,13 @@
                      writes, rewritten whenever the source, the ticked classes or
                      the two fractions change. -->
                 <div class="form-group">
-                    {%- set t = "VICARIUS counts images that carry at least one ticked class." -%}
+                    {%- set t = "VICARIUS counts images that carry at least one ticked class, and says how many files Train leaves out because the source does not name them, or that Train reads a source whole when it names no files." -%}
                     <div class="field-head">
                         <span class="field-label">Pictures</span>
                         {{ q(t, "the picture count") }}
                     </div>
                     <div id="s6-data-pictures" class="hint"></div>
+                    <div id="s6-data-notes" class="hint s6-data-notes"></div>
                 </div>
 
                 <!-- Model card tags: the two finding tags VEGA writes on the

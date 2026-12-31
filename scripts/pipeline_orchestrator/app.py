@@ -97,7 +97,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-yolo26-box-group"
+ASSET_VERSION = "20261231-a05-source-notes"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -4455,6 +4455,33 @@ def _step6_source_files(src_dir):
             return ps.build_image_index(src_dir)
     except (OSError, ValueError):
         return [], os.path.join(src_dir, "all_images"), os.path.join(src_dir, "all_labels")
+
+
+_PINNED_SPLIT_TAG = "[pinned_split] "
+
+
+def _step6_source_notes(src_dir):
+    """The lines Train writes to its log about a source's files, in the same
+    words, for the Train panel to show before Start Training: how many
+    pictures or label files the source's release (or older manifest) does
+    not name, which Train leaves out, and a source that names nothing, which
+    Train reads whole. The splitter's own reader prints them
+    (pinned_split.build_image_index); the log's tag is dropped.
+
+    Returns:
+        [str]: one entry per line, none when every file is named or the
+        source cannot be read (Start Training then refuses with the reason).
+    """
+    ps = _load_pinned_split()
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            ps.build_image_index(src_dir)
+    except (OSError, ValueError):
+        return []
+    lines = (line.strip() for line in buf.getvalue().splitlines())
+    return [line[len(_PINNED_SPLIT_TAG):] if line.startswith(_PINNED_SPLIT_TAG) else line
+            for line in lines if line]
 
 
 def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
@@ -9172,8 +9199,11 @@ def create_app():
         Returns 200 {ok, name, kind, path, n_images, n_labels, label_noun,
         n_classes, n_background, n_no_outline, outlines_only,
         pictures_sentence, split: {rule, sentence, n_train, n_valid, n_test,
-        approximate}, warnings}, kind one of "export", "composite",
-        "standalone", "bbox". n_background is always 0 for an outline
+        approximate}, warnings, source_notes}, kind one of "export",
+        "composite", "standalone", "bbox". source_notes are the lines Train
+        writes to its log about files the source does not name (left out)
+        or a source that names nothing (read whole), from
+        _step6_source_notes; always empty for a box source. n_background is always 0 for an outline
         source: the spec defines it only for a box source ("the number with
         no box"), where an image with no label file still counts toward
         n_images. n_no_outline is how many images under all_images/ carry
@@ -9216,6 +9246,7 @@ def create_app():
             return jsonify({"error": err}), HTTP_BAD_REQUEST
 
         warnings = []
+        source_notes = []
         if kind == "bbox":
             basenames, n_labels, n_background, n_classes = _step6_bbox_counts(path)
             n_images = len(basenames)
@@ -9234,6 +9265,7 @@ def create_app():
             if dropped_ids:
                 counted_without_drop = list(_step6_outline_counts(path, include_ids, outlines_only)[0])
             n_images, n_background, label_noun = len(counted), 0, "outlines"
+            source_notes = _step6_source_notes(path)
             step6_dir = current_project["steps"].get("6", {}).get("dir", "")
             rule, n_train, n_valid, n_test, warn = _step6_outline_split(
                 all_basenames, list(counted.keys()), pin_split, valid_ratio, test_ratio,
@@ -9258,6 +9290,7 @@ def create_app():
                 "approximate": approximate,
             },
             "warnings": warnings,
+            "source_notes": source_notes,
         })
 
     @app.route("/api/step/6/tags")

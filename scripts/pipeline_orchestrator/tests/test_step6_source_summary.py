@@ -456,14 +456,14 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
             json.dump({"schema_version": 1, "images": {"named_a.jpg": "named_a.txt",
                                                        "named_b.jpg": "named_b.txt"}}, f)
         want = (f"1 picture(s) in {os.path.join(src, 'all_images')} are not named by the export's "
-                f"release.json; they are not read.")
+                f"release; they are not read.")
         with _project_client() as client:
             status, data = _get_summary(client, source_dir=src)
             notes = data.get("source_notes") or []
             check(status == 200 and any(n.endswith(want) for n in notes),
                   f"the left-out line is on the panel, in the log's words: {notes}")
-            check(any(w.endswith(want) for w in data.get("warnings") or []),
-                  f"and among the summary's warnings: {data.get('warnings')}")
+            check(not any(w.endswith(want) for w in data.get("warnings") or []),
+                  f"and kept apart from the split's warnings: {data.get('warnings')}")
         whole = _make_outline_source(roots.composite, "set_whole", {"a.jpg": [0]})
         with _project_client() as client:
             status, data = _get_summary(client, source_dir=whole)
