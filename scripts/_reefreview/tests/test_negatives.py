@@ -271,6 +271,11 @@ def main():
     check(N.labels_confirmed_absent(frame(masks=[mask('pending', species='')]), ['PA']) is False,
           "a pending mask with no label: False")
     check(N.labels_confirmed_absent(frame(), []) is False, "an empty label list proves nothing: False")
+    september = frame(masks=[mask()], label_outcomes={'PA': absent()})
+    check(N.labels_confirmed_absent(september, ['PA']) is False,
+          "an accepted PA polygon and a PA absent answer on one frame (September): never a PA negative")
+    check(N.negative_status(september) == N.POSITIVE,
+          "the September frame exports with its PA polygon, not as a negative")
     check(N.labels_confirmed_absent(frame(masks='x'), ['PA']) is False, "unreadable: False")
     check(N.labels_confirmed_absent('x', ['PA']) is False, "not a record: False")
 
