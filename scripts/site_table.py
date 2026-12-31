@@ -394,31 +394,49 @@ def kept_names(table):
     return {'zip': f"{KEPT_FOLDER}/{table.zip_file}", 'reader': f"{KEPT_FOLDER}/{stem}{READER_SUFFIX}"}
 
 
+def _keep_one(target, data, digest, what, version, made):
+    """Keep one copy at target, read only, or reuse an equal one; append to made what this call wrote.
+
+    Raises SiteTableError when the name is held by other bytes (that file is left) or cannot be written.
+    """
+    try:
+        target.parent.mkdir(exist_ok=True)
+        if not os.path.lexists(target):
+            try:
+                _link_once(target, data)
+                made.append(str(target))
+                return
+            except FileExistsError:
+                pass  # written by another freeze a moment ago; compared below
+        if _sha(Path(target).read_bytes()) != digest:
+            raise SiteTableError(f"{target} holds other bytes than the {what} of {TABLE_WORDS} release {version} "
+                                 "it is named for, so it was left as it is.")
+    except OSError as e:
+        raise SiteTableError(f"The copy of {TABLE_WORDS} cannot be kept at {target} ({e}).") from e
+
+
+def take_back(paths):
+    """Remove kept copies this run wrote (read only as written), when what kept them is refused."""
+    for p in paths:
+        os.chmod(p, READ_ONLY | stat.S_IWUSR)
+        os.unlink(p)
+
+
 def keep(table, folder):
     """Write read-only copies of the release zip and its reader under folder/site_tables/.
 
-    Returns (kept_names(table), [paths this call wrote]). An equal copy already there is
-    reused. Raises SiteTableError when a file of that name holds other bytes; it is left.
+    The caller holds the freeze folder's lock. Returns (kept_names(table), [paths this call
+    wrote]). An equal copy already there is reused. Raises SiteTableError when a file of
+    that name holds other bytes: that file is left, and the copy this call wrote is taken back.
     """
     kept, made = kept_names(table), []
-    for key, data, digest in (('zip', table.zip_bytes, table.sha256), ('reader', table.reader_bytes,
-                                                                        table.reader_sha256)):
-        target = Path(folder) / kept[key]
-        try:
-            target.parent.mkdir(exist_ok=True)
-            if not os.path.lexists(target):
-                try:
-                    _link_once(target, data)
-                    made.append(str(target))
-                    continue
-                except FileExistsError:
-                    pass  # written by another freeze a moment ago; compared below
-            if _sha(Path(target).read_bytes()) != digest:
-                raise SiteTableError(f"{target} holds other bytes than the {TABLE_WORDS} release {table.version} "
-                                     f"{'reader' if key == 'reader' else 'zip'} it is named for, so it was left as "
-                                     "it is.")
-        except OSError as e:
-            raise SiteTableError(f"The copy of {TABLE_WORDS} cannot be kept at {target} ({e}).") from e
+    try:
+        for key, data, digest, what in (('zip', table.zip_bytes, table.sha256, 'zip'),
+                                        ('reader', table.reader_bytes, table.reader_sha256, 'reader')):
+            _keep_one(Path(folder) / kept[key], data, digest, what, table.version, made)
+    except SiteTableError:
+        take_back(made)
+        raise
     return kept, made
 
 
