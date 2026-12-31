@@ -316,9 +316,46 @@ def current_generation(export_dir):
     return gen
 
 
+def is_there(path):
+    """True when path can be read: a symbolic link counts only when the file
+    it points at is there (os.path.exists follows the link). Exports store
+    their images as links, so a link whose file has gone is a missing file."""
+    return os.path.exists(path)
+
+
+def present_names(folder, names):
+    """Split {image name: label file name} into (the entries whose image and
+    label file are both there in folder/all_images and folder/all_labels,
+    sorted names of the entries whose image or label file is not)."""
+    images = os.path.join(folder, 'all_images')
+    labels = os.path.join(folder, 'all_labels')
+    kept, gone = {}, []
+    for name, label in names.items():
+        if is_there(os.path.join(images, name)) and is_there(os.path.join(labels, label)):
+            kept[name] = label
+        else:
+            gone.append(name)
+    return kept, sorted(gone)
+
+
+def gone_links(folder, names):
+    """Sorted names of the entries of {image name: label file name} whose image
+    or label file in folder is a symbolic link to a file that has gone. An
+    entry with no file at all is not among them: that is the exporter's own
+    fault, and write_release refuses it."""
+    gone = []
+    for name, label in names.items():
+        for path in (os.path.join(folder, 'all_images', name), os.path.join(folder, 'all_labels', label)):
+            if os.path.islink(path) and not is_there(path):
+                gone.append(name)
+                break
+    return sorted(gone)
+
+
 def names_on_disk(folder):
     """{image name: label file name} for every image under folder/all_images
-    whose label file is under folder/all_labels."""
+    that is there (a link whose file has gone is not) and whose label file is
+    under folder/all_labels."""
     images = os.path.join(folder, 'all_images')
     labels = os.path.join(folder, 'all_labels')
     out = {}
@@ -326,7 +363,7 @@ def names_on_disk(folder):
         return out
     for name in sorted(os.listdir(images)):
         label = os.path.splitext(name)[0] + '.txt'
-        if os.path.isfile(os.path.join(labels, label)):
+        if is_there(os.path.join(images, name)) and os.path.isfile(os.path.join(labels, label)):
             out[name] = label
     return out
 
@@ -537,8 +574,11 @@ def training_view(src_dir):
         return view
     on_disk = set(os.listdir(view.image_dir))
     labels = set(os.listdir(view.label_dir))
-    missing_images = sorted(n for n in view.names if n not in on_disk)
-    missing_labels = sorted(lbl for n, lbl in view.names.items() if n in on_disk and lbl not in labels)
+    # Presence follows links: an image or label file stored as a link to a
+    # file that has gone is missing, though the folder still lists the link.
+    missing_images = sorted(n for n in view.names if not is_there(os.path.join(view.image_dir, n)))
+    missing_labels = sorted(lbl for n, lbl in view.names.items()
+                            if n not in missing_images and not is_there(os.path.join(view.label_dir, lbl)))
     if view.source == 'release' and (missing_images or missing_labels):
         raise ReleaseError(_missing_sentence(view, missing_images, missing_labels))
     # A file the record names is never also called unnamed, even when Train
@@ -563,7 +603,7 @@ def write_release(folder, names, extra=None):
     images = os.path.join(folder, 'all_images')
     labels = os.path.join(folder, 'all_labels')
     missing = [n for n, lbl in names.items()
-               if not os.path.lexists(os.path.join(images, n)) or not os.path.isfile(os.path.join(labels, lbl))]
+               if not is_there(os.path.join(images, n)) or not os.path.isfile(os.path.join(labels, lbl))]
     if missing:
         raise ReleaseError(f"{_count(len(missing), 'named image or label file', 'named images or label files')} "
                            f"{'is' if len(missing) == 1 else 'are'} not in {folder}, "
@@ -768,9 +808,7 @@ class ExportAttempt:
         names = names_from_export_manifest(gen)
         if names is None:
             names = names_on_disk(gen)
-        names = {n: lbl for n, lbl in names.items()
-                 if os.path.lexists(os.path.join(gen, 'all_images', n))
-                 and os.path.isfile(os.path.join(gen, 'all_labels', lbl))}
+        names, _gone = present_names(gen, names)
         write_release(gen, names, {'generation': os.path.basename(gen), 'previous': None,
                                    'moved_in_from': 'the export folder itself, written before generations'})
         _step('migrate_seeded')
@@ -815,6 +853,22 @@ class ExportAttempt:
             raise
         return self
 
+    def _log_left_out(self, gone):
+        """Say in the generation's export log which images the release leaves
+        out because their image or label file is gone (an earlier export's
+        link whose file has since moved or been removed)."""
+        first = gone[0]
+        line = (f"The release leaves out the image {first}, whose image or label file is gone."
+                if len(gone) == 1 else
+                f"The release leaves out {len(gone)} images whose image or label file is gone, "
+                f"the first {first}.")
+        try:
+            with open(os.path.join(self.gen_dir, 'export_log.txt'), 'a', encoding='utf-8') as fh:
+                fh.write(f"{ast_iso()} - {line}\n")
+        except OSError as e:
+            raise OSError(e.errno, f"VICARIUS could not write the export log in {self.gen_dir} "
+                                   f"({e.strerror})") from e
+
     def publish(self):
         """Name the finished generation's images in release.json and switch
         the pointer to it; then link the top names and move old generations aside.
@@ -822,13 +876,21 @@ class ExportAttempt:
         Returns:
             The release.json contents.
 
+        An image an earlier export linked whose file has since gone is left
+        out of the release and named in the generation's export log, so one
+        moved file never stops every later export.
+
         Raises:
-            ReleaseError: the generation names a file it does not hold; it is
-                left unpublished, and the next export moves it aside.
+            ReleaseError: the generation names a file it does not hold at
+                all; it is left unpublished, and the next export moves it aside.
         """
         names = names_from_export_manifest(self.gen_dir)
         if names is None:
             names = names_on_disk(self.gen_dir)
+        gone = gone_links(self.gen_dir, names)
+        if gone:
+            names = {n: lbl for n, lbl in names.items() if n not in gone}
+            self._log_left_out(gone)
         previous = os.path.basename(self._current) if self._current else None
         release = write_release(self.gen_dir, names, {'generation': os.path.basename(self.gen_dir),
                                                       'previous': previous})
