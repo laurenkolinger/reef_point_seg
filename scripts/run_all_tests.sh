@@ -625,6 +625,13 @@ SUITES=(
   "py TCRMPclip_editMasks/tests/test_explicit_negatives_edit.py"
   "py _matrix/tests/test_composite_explicit_negatives.py"
   "py _matrix/tests/test_matrix_explicit_negatives.py"
+  # An export is published only when complete (2026-12-31): a cut at every
+  # step leaves the last release as it was, the next export moves the pieces
+  # aside and says so, and Train reads only what a release names.
+  "py tests/test_export_release.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_export_cut.py"
+  "py TCRMPclip_editMasks/tests/test_export_cut.py"
+  "py _matrix/tests/test_composite_cut.py"
 )
 
 # Test files kept off the board on purpose: "<path relative to scripts/> <reason>".

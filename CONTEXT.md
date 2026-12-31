@@ -84,6 +84,14 @@ _Avoid_: password, admin mode (the desktop's admin mode never opens a lock), byp
 A cross-project YOLO-seg training set under `inprocess/_composite/<name>/`, assembled by the coverage matrix from preferred masks first and the strongest-outcome project otherwise.
 _Avoid_: export (unqualified), merged dataset, training set (a composite is one kind of training set).
 
+**Release**:
+The export Train reads: one finished generation of an annotator export, or one finished composite, named by its `release.json`, which lists every picture and its label file. Train reads only what a release names. An export or composite made before 2026-12-31 has no `release.json`; Train then reads the rows its `export_manifest.csv` marks exported, or the frames its `composite.json` and `composite_manifest.csv` name.
+_Avoid_: version, snapshot, bundle.
+
+**Generation**:
+One complete state of an annotator export, a folder `_export/g-<NNNN>-<YYYYMMDD-HHMMSS>/` inside the export folder. The link `_export/current` names the generation that is the release; the export's top-level `all_images`, `all_labels`, `data.yaml`, `export_manifest.csv`, `export_log.txt` and `eml.xml` are links into it. A new export builds the next generation from links to the current one and switches `current` only when it is complete; a cut one is moved to `_superseded/` by the next export.
+_Avoid_: batch (a batch is the frames one export writes), copy, backup.
+
 **Model lab**:
 A lab folder under `inprocess/_models/<lab>/` holding its frozen split, its runs and its ledger. Two tools write one: the project-free training page retired on 2026-09-05, which wrote every lab that predates that date, and, since 2026-09-15, the run importer (see Imported lab below). The All trained models disclosure on the Evaluate panel (`GET /api/step/6/all_runs`, built on `list_all_runs` in `scripts/_modellab/labruns.py`) lists every lab run, origin "lab", beside the project runs, and Evaluate, Promote and Continue from act on them.
 _Avoid_: lab (unqualified), experiment, project, the training page (it no longer exists).
