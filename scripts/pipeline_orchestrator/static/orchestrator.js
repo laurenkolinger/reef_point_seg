@@ -688,9 +688,9 @@ function renumberPanelHeading(key, num) {
 // minted from a prepared source starts further along, so it says so.
 const PIPELINE_LINES = {
     detection: {
-        text: 'Box dataset -> YOLO detector',
+        text: 'Box dataset -> YOLO11 detector',
         tip: 'The route this project takes: VEGA splits the staged box dataset it was '
-            + 'made from, then trains and runs a YOLO detector, which draws a box '
+            + 'made from, then trains and runs a YOLO11 detector, which draws a box '
             + 'around each object it finds.',
     },
     segmentation: {
