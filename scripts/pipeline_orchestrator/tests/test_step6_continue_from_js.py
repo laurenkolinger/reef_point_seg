@@ -638,7 +638,8 @@ return {
           f"the split sentence must render exactly as the server wrote it: {result}")
 
 
-def test_data_summary_writes_the_servers_error_into_both_lines():
+def test_data_summary_writes_the_servers_error_once():
+    """The server's error is one sentence on the image count row; the split row is cleared."""
     result = _drive(r"""
 api = async (url) => ({ error: 'That folder is outside the training roots VEGA reads.' });
 await refreshStep6DataSummary();
@@ -648,7 +649,7 @@ return {
 };
 """)
     check(result["pictures"] == "That folder is outside the training roots VEGA reads.", f"{result}")
-    check(result["split"] == "That folder is outside the training roots VEGA reads.", f"{result}")
+    check(result["split"] == "", f"{result}")
 
 
 def test_data_summary_a_slow_earlier_answer_never_overwrites_a_newer_one():
@@ -828,7 +829,7 @@ if __name__ == "__main__":
     run(test_data_summary_query_string_matches_the_documented_fields)
     run(test_data_summary_query_blank_source_and_unchecked_split)
     run(test_data_summary_writes_both_sentences_verbatim)
-    run(test_data_summary_writes_the_servers_error_into_both_lines)
+    run(test_data_summary_writes_the_servers_error_once)
     run(test_data_summary_a_slow_earlier_answer_never_overwrites_a_newer_one)
     run(test_schedule_data_summary_debounces_to_one_call)
     run(test_classes_count_reads_the_checkboxes_on_the_page)
