@@ -44,10 +44,14 @@ NODE_TIMEOUT_S = 120
 # the template's own values.
 TEMPLATE_CONSTANTS = ('CATEGORY_CODE_NAMES', 'DEFAULT_TARGET_CATEGORY', 'MASK_WRITE_FIELDS',
                       '_maskWritesInFlight', '_maskWriteState', '_maskWriteSeq',
-                      '_timedOutMaskIds', '_maskNotice', '_frameLoadSeq', '_frameLoading')
+                      '_timedOutMaskIds', '_maskNotice', '_frameLoadSeq', '_frameLoading',
+                      'decodedPicture', '_frameSendChain', 'IMAGE_HEADER', 'REVISION_HEADER')
 CONSTANT_FALLBACKS = {
     'CATEGORY_CODE_NAMES': "const CATEGORY_CODE_NAMES = {SPO: 'Sponge', MACA: 'Macroalgae', "
                            "GORG: 'Gorgonian', TURF: 'Turf'};",
+    # A page without save binding (editMasks) still runs the shared reset().
+    'decodedPicture': "let decodedPicture = null;",
+    '_frameSendChain': "const _frameSendChain = new Map();",
 }
 KEYDOWN_OPENER = "document.addEventListener('keydown', e => {"
 KEYDOWN_CLOSER = "});"
@@ -232,9 +236,35 @@ let windowClosed = false;
 const window = { location: { search: '', href: '' }, addEventListener() {},
                  close() { windowClosed = true; } };
 const localStorage = { getItem() { return null; }, setItem() {} };
+// A picture decodes as soon as the running code yields, as a cached one does,
+// unless its frame is held (holdPicture): it then waits for releasePicture,
+// the picture that arrives late. A frame in failedPictures fires onerror.
+let heldPictures = new Set();
+let failedPictures = new Set();
+let _waitingPictures = [];
+function _pictureFile(pic) {
+  const hit = String(pic._src).match(/^\/images\/([^?]+)/);
+  return hit ? decodeURIComponent(hit[1]) : '';
+}
+function _decodePicture(pic) {
+  if (failedPictures.has(_pictureFile(pic))) { if (pic.onerror) pic.onerror(); return; }
+  pic.complete = true;
+  if (pic.onload) pic.onload();
+}
+function holdPicture(file) { heldPictures.add(file); }
+function releasePicture(file) {
+  heldPictures.delete(file);
+  const due = _waitingPictures.filter(p => _pictureFile(p) === file);
+  _waitingPictures = _waitingPictures.filter(p => _pictureFile(p) !== file);
+  due.forEach(_decodePicture);
+}
 globalThis.Image = class {
-  constructor() { this.complete = false; this.onload = null; this._src = ''; }
-  set src(v) { this._src = v; }
+  constructor() { this.complete = false; this.onload = null; this.onerror = null; this._src = ''; }
+  set src(v) {
+    this._src = v;
+    if (heldPictures.has(_pictureFile(this))) _waitingPictures.push(this);
+    else queueMicrotask(() => _decodePicture(this));
+  }
   get src() { return this._src; }
 };
 
@@ -252,7 +282,9 @@ function _planIndex(url) {
                                   && (!p.match || String(url).includes(p.match)));
 }
 function _resp(spec) {
+  const heads = spec.headers || {};
   return { ok: spec.status >= 200 && spec.status < 300, status: spec.status,
+           headers: { get: (k) => (k in heads ? heads[k] : null) },
            json: async () => { if (spec.body === undefined) throw new SyntaxError('not JSON');
                                return JSON.parse(JSON.stringify(spec.body)); } };
 }
@@ -282,6 +314,34 @@ let serverHangPuts = 0;
 let serverWriteDelayMs = 0;
 let failGets = new Set();
 let hangGets = new Set();
+// With serverBinding on, the fake server keeps each frame's image_id and a
+// revision ('<frame>-r<n>'), refuses a /masks or merge write whose binding
+// headers differ (409, as app.py does) and answers the next revision.
+let serverBinding = false;
+const STALE_TEXT = 'Reopen the frame to see what it holds, then make the change again: '
+  + 'it changed after this window loaded it, so the change was not saved.';
+function _bindingRefusal(frame, o) {
+  if (!serverBinding) return null;
+  const h = o.headers || {};
+  const image = h['X-Annotator-Image'], revision = h['X-Annotator-Revision'];
+  if (!image || !revision) return {status: 428, body: {ok: false, binding: 'missing', error: 'Reload the page.'}};
+  if (image !== frame.image_id) return {status: 409, body: {ok: false, binding: 'image', error: 'Reopen the frame.'}};
+  if (revision !== frame.revision) return {status: 409, body: {ok: false, binding: 'frame', error: STALE_TEXT}};
+  return null;
+}
+// Apply one write under the binding rule, and answer the next revision.
+function _boundWrite(file, o, apply) {
+  const frame = serverFrames[file];
+  const refused = frame ? _bindingRefusal(frame, o) : null;
+  if (refused) return refused;
+  const out = apply();
+  if (serverBinding && frame && out.status < 300) {
+    const n = Number(String(frame.revision).split('-r').pop()) + 1;
+    frame.revision = file + '-r' + n;
+    out.headers = {'X-Annotator-Revision': frame.revision};
+  }
+  return out;
+}
 const getGates = {};
 function gate(file) { let open; const p = new Promise(r => { open = r; }); getGates[file] = {p, open}; }
 function openGate(file) { const g = getGates[file]; if (g) { delete getGates[file]; g.open(); } }
@@ -328,18 +388,20 @@ function _serverAnswer(url, o) {
     const file = decodeURIComponent(hit[1]);
     if (hit[2] === '/masks') {
       if (serverHangPuts > 0) { serverHangPuts -= 1; return _waitable({}, o); }
-      return _slowWrite(() => _serverPut(file, JSON.parse(o.body)), o);
+      return _slowWrite(() => _boundWrite(file, o, () => _serverPut(file, JSON.parse(o.body))), o);
     }
     // A merge answer the scenario queued itself wins over the fake server's.
     if (hit[2] && _planIndex(url) < 0) {
       const b = JSON.parse(o.body);
-      return _slowWrite(() => _serverMerge(file, b.mask_ids || [b.mask_id_a, b.mask_id_b]), o);
+      return _slowWrite(() => _boundWrite(file, o, () => _serverMerge(file, b.mask_ids || [b.mask_id_a, b.mask_id_b])), o);
     }
     if (hit[2]) return null;
     if (failGets.has(file)) return Promise.reject(new TypeError('Failed to fetch'));
     if (hangGets.has(file)) return _waitable({}, o);
+    // The real server's GET always gives the picture identity and revision.
     const snapshot = serverFrames[file]
-      ? {status: 200, body: JSON.parse(JSON.stringify(serverFrames[file]))}
+      ? {status: 200, body: Object.assign({image_id: 'img-' + file, revision: file + '-r0'},
+                                          JSON.parse(JSON.stringify(serverFrames[file])))}
       : {status: 404, body: {error: 'not found'}};
     const answer = () => _resp(snapshot);
     const g = getGates[file];
@@ -351,7 +413,8 @@ function _serverAnswer(url, o) {
 }
 globalThis.fetch = (url, opts) => {
   const o = opts || {};
-  fetchLog.push({ url, method: o.method || 'GET', body: o.body ? JSON.parse(o.body) : null });
+  fetchLog.push({ url, method: o.method || 'GET', body: o.body ? JSON.parse(o.body) : null,
+                  headers: Object.assign({}, o.headers || {}) });
   if (serverFrames) {
     const served = _serverAnswer(url, o);
     if (served) return served;
@@ -381,7 +444,7 @@ const TARGET_LABELS = [
 ];
 const _knownLabelNames = {PA: 'Porites astreoides', AT: 'Agaricia tenuifolia', LRN: 'Learned name'};
 const BINOMIAL_COMMON_WORDS = [];
-let images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
+let images = [{filename: 'F1.jpg', image_id: 'img-F1.jpg'}, {filename: 'F2.jpg', image_id: 'img-F2.jpg'}];
 let currentIdx = 0;
 let currentData = null;
 let img = null;
@@ -473,21 +536,31 @@ const statusEl = () => document.getElementById('status-text');
 function reset(masks, file) {
   fetchLog = []; fetchPlan = []; flushes = 0; serverFrames = null; serverBatch = null;
   serverHangPuts = 0; serverWriteDelayMs = 0; failGets = new Set(); hangGets = new Set();
+  serverBinding = false; heldPictures = new Set(); failedPictures = new Set(); _waitingPictures = [];
+  _frameSendChain.clear();
   windowClosed = false; exportConfirmOpened = 0;
   scanReviewIdx = -1; _committingCandidate = false;
   for (const k of Object.keys(_els)) delete _els[k];
-  images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
+  images = [{filename: 'F1.jpg', image_id: 'img-F1.jpg'}, {filename: 'F2.jpg', image_id: 'img-F2.jpg'}];
   const name = file || 'F1.jpg';
   currentIdx = images.findIndex(f => f.filename === name);
-  currentData = {masks, filename: name}; selectedMask = -1;
+  currentData = boundFrame(masks, name); selectedMask = -1;
   pendingAddMaskIdx = -1; pendingScanCandidateIdx = -1; scanCandidates = []; keptCandidates = [];
   recentlyDeletedIds = new Set(); checkedMaskIds = new Set(); unlabeledSet = new Set();
 }
+// A loaded frame whose picture has decoded, as selectImage leaves it: it
+// carries its picture's identity and revision, and the picture on screen is
+// its own (save binding).
+function boundFrame(masks, file) {
+  decodedPicture = {filename: file, imageId: 'img-' + file};
+  return {masks, filename: file, image_id: 'img-' + file, revision: file + '-r0',
+          decodedImageId: 'img-' + file};
+}
 // The page as it is after a switch to another frame has finished loading.
 function switchTo(file, masks) {
-  if (!images.some(f => f.filename === file)) images.push({filename: file});
+  if (!images.some(f => f.filename === file)) images.push({filename: file, image_id: 'img-' + file});
   currentIdx = images.findIndex(f => f.filename === file);
-  currentData = {masks, filename: file};
+  currentData = boundFrame(masks, file);
 }
 function pressKey(key, repeat) {
   for (const h of (_docHandlers.keydown || [])) {
