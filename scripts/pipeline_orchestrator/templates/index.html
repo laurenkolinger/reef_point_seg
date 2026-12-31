@@ -645,6 +645,7 @@
                         <div id="s3-label-chips" class="label-chips"><span class="muted">None selected yet.</span></div>
                     </div>
                     <!-- Hidden store read by collectConfig(); keeps the target_species wire format. -->
+                    <div id="saved-labels" class="hint" role="status" style="overflow-wrap:anywhere"></div>
                     <input type="hidden" id="s3-species">
                 </div>
 
@@ -1262,8 +1263,13 @@
                             <option value="yolo11m.pt">YOLO11 medium, boxes</option>
                             <option value="yolo11l.pt">YOLO11 large, boxes</option>
                             <option value="yolo11x.pt">YOLO11 x-large, boxes</option>
+                            <option value="yolo26n.pt">YOLO26 nano, boxes</option>
+                            <option value="yolo26s.pt">YOLO26 small, boxes</option>
+                            <option value="yolo26m.pt">YOLO26 medium, boxes</option>
+                            <option value="yolo26l.pt">YOLO26 large, boxes</option>
+                            <option value="yolo26x.pt">YOLO26 x-large, boxes</option>
                         </optgroup>
-                        <optgroup label="YOLO26, outlines (newer; export problems still open)" id="s6-model-seg26-optgroup">
+                        <optgroup label="YOLO26, outlines (verify deployment export)" id="s6-model-seg26-optgroup">
                             <option value="yolo26n-seg.pt">yolo26n-seg</option>
                             <option value="yolo26s-seg.pt">yolo26s-seg</option>
                             <option value="yolo26m-seg.pt">yolo26m-seg</option>
@@ -1279,7 +1285,7 @@
                 <details class="advanced" id="s6-starts-from-details">
                     <summary title="Open a plain explanation of what a base model, training from a base model and continuing from a VEGA model mean.">What the model starts from</summary>
                     <div style="font-size:13px;color:var(--text-dim);line-height:1.5">
-                        <strong>Base model.</strong> One of the YOLO11 checkpoints Ultralytics publishes, trained on COCO, a set of everyday photographs. It knows nothing about corals or fish. Every VEGA run starts from a base model unless Continue from a VEGA model is chosen.
+                        <strong>Base model.</strong> One of the YOLO26 or YOLO11 checkpoints Ultralytics publishes, trained on COCO, a set of everyday photographs. It knows nothing about corals or fish. Every VEGA run starts from a base model unless Continue from a VEGA model is chosen.
                         <br><br>
                         <strong>Train from a base model.</strong> What VEGA does by default: load the base model's weights, replace its class head with the classes in the training data, and train every layer on that data.
                         <br><br>

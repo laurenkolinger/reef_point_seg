@@ -42,6 +42,8 @@ _ORCH = os.path.dirname(_HERE)
 sys.path.insert(0, _ORCH)
 
 import app as appmod
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm
 
 _RESULTS = []

@@ -107,6 +107,9 @@ def _make_project(tmp):
         steps[s] = {"status": "pending", "name": pm.STEP_NAMES[s], "dir": d,
                     "config": {}, "outputs": {}}
 
+    # The annotator opens only on a project whose Choose Images saved its
+    # target labels (app._selection_problem), as every real project has.
+    steps["3"]["config"] = {"target_species": "MC"}
     sel = os.path.join(steps["3"]["dir"], "selected_frames.csv")
     with open(sel, "w") as f:
         f.write("basename,year\nTCRMP20180225_clip_BIX_T111,2018\n")

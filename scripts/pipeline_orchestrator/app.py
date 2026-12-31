@@ -7,12 +7,16 @@ import re
 import sys
 import csv
 import io
+import copy
 import contextlib
 import json
 import glob
 import time
 import shutil
 import threading
+import ast
+import hashlib
+import functools
 import traceback
 from datetime import datetime, timezone, timedelta
 from urllib.parse import unquote, urlencode
@@ -309,6 +313,171 @@ def _training_source_of(state):
     return _TRAINING_SOURCE_LABELS.get(ptype, "training source"), str(block.get("name") or "")
 
 
+_project_change = threading.RLock()
+
+
+def _serialized(view):
+    """Keep a project switch out of a config write or checked launch."""
+    @functools.wraps(view)
+    def guarded(*args, **kwargs):
+        """Run the view while holding the project change lock."""
+        with _project_change:
+            return view(*args, **kwargs)
+    return guarded
+
+
+def _config_revision(state):
+    """The revision a page must send back to save settings or press Start.
+
+    state: a project state dict. Returns the SHA-256 hex digest of the
+    project's id, folder and every step's settings, so any settings change
+    (in this window, another window, or another process) gives a new value.
+    """
+    identity = [state.get("id"), state.get("project_dir"),
+                {k: v.get("config") for k, v in state["steps"].items()}]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+# A step's settings are a few kilobytes; a body larger than this is refused
+# with 413 before it is parsed, so a hostile or broken client cannot make the
+# orchestrator hold or write megabytes of settings.
+CONFIG_BODY_MAX_BYTES = 256 * 1024
+HTTP_PAYLOAD_TOO_LARGE = 413
+OVERSIZED_CONFIG_MSG = (f"These settings are larger than {CONFIG_BODY_MAX_BYTES // 1024} KB "
+                        f"and were not saved.")
+# The label set freezes once annotation has produced an export: every class
+# id already names one code in class_map.json, data.yaml and the label files.
+# The ids follow the order codes were first exported (the map is append only),
+# not the order of target_species, so the code list is fixed as a whole: any
+# change of codes would change what saved annotations mean.
+LABEL_SET_FROZEN_MSG = ("Target labels are fixed: this project's export already assigns class "
+                        "ids ({classes}). Changing them would change what saved annotations "
+                        "mean. Start a new project for a different label set.")
+# Files in the 4.test export folder whose presence means class ids are assigned.
+_LABEL_SET_EXPORT_FILES = ("class_map.json", "data.yaml")
+_LABEL_SET_LABEL_DIR = "all_labels"
+_REVIEW_LABEL = "REVIEW"
+
+
+def _oversized_body():
+    """True when the request body exceeds CONFIG_BODY_MAX_BYTES.
+
+    Reads the declared length when the client sent one; otherwise reads the
+    body (cached for get_json) and measures it.
+    """
+    declared = request.content_length
+    if declared is not None:
+        return declared > CONFIG_BODY_MAX_BYTES
+    return len(request.get_data(cache=True)) > CONFIG_BODY_MAX_BYTES
+
+
+def _label_codes(raw):
+    """The ordered target label codes of a target_species value.
+
+    raw: the saved or requested target_species. Returns the list of stripped
+    codes (empty codes kept as "", so a caller can refuse them), or None when
+    raw is not a string.
+    """
+    if not isinstance(raw, str):
+        return None
+    return [c.strip() for c in raw.split(",")]
+
+
+def _export_class_ids(export_dir):
+    """What in the 4.test export already assigns class ids, or "" when nothing.
+
+    export_dir: the project's 4.test export folder. Returns a short
+    description such as "MC = 0" from class_map.json, or the name of the file
+    that assigns ids when the map cannot be read; "" when the export holds no
+    class map, no data.yaml and no label file.
+    """
+    if not export_dir or not os.path.isdir(export_dir):
+        return ""
+    cmap_path = os.path.join(export_dir, "class_map.json")
+    if os.path.isfile(cmap_path):
+        try:
+            with open(cmap_path, encoding="utf-8") as fh:
+                cmap = json.load(fh)
+            # Integer ids in numeric order, anything else after them by its text.
+            pairs = sorted(cmap.items(), key=lambda kv: (0, kv[1], "") if type(kv[1]) is int
+                           else (1, 0, str(kv[1])))
+            return ", ".join(f"{code} = {cid}" for code, cid in pairs) or "class_map.json"
+        except (OSError, ValueError, AttributeError, TypeError):
+            return "class_map.json"
+    for name in _LABEL_SET_EXPORT_FILES:
+        if os.path.isfile(os.path.join(export_dir, name)):
+            return name
+    label_dir = os.path.join(export_dir, _LABEL_SET_LABEL_DIR)
+    if os.path.isdir(label_dir) and glob.glob(os.path.join(glob.escape(label_dir), "*.txt")):
+        return f"{_LABEL_SET_LABEL_DIR}/"
+    return ""
+
+
+def label_set_freeze_message(export_dir, saved_raw, requested_raw):
+    """The refusal for a target label change once class ids exist, or None.
+
+    export_dir: the project's 4.test export folder. saved_raw: Step 3's saved
+    target_species. requested_raw: the requested target_species.
+    Returns None when the ordered codes are the same (spacing aside) or the
+    export assigns no class ids yet; otherwise LABEL_SET_FROZEN_MSG naming the
+    ids already assigned.
+    """
+    if _label_codes(saved_raw) == _label_codes(requested_raw):
+        return None
+    assigned = _export_class_ids(export_dir)
+    if not assigned:
+        return None
+    return LABEL_SET_FROZEN_MSG.format(classes=assigned)
+
+
+def _target_species_problem(raw):
+    """Why a requested target_species is unusable, or None.
+
+    raw: the requested value. Refuses a value that is not a string, an empty
+    list or an empty code, the reserved review tag, and a code given twice in
+    any letter case.
+    """
+    codes = _label_codes(raw)
+    if (not codes or not all(c and c.upper() != _REVIEW_LABEL for c in codes)
+            or len({c.upper() for c in codes}) != len(codes)):
+        return "Choose at least one distinct, valid target label."
+    return None
+
+
+def _include_classes_problem(ids):
+    """Why a requested include_classes list is unusable, or None.
+
+    ids: the requested value (None means every class and is accepted).
+    Refuses anything but a non-empty list of distinct non-negative integers
+    (true and false are not integers here).
+    """
+    if ids is None:
+        return None
+    if (not isinstance(ids, list) or not ids
+            or any(type(i) is not int or i < 0 for i in ids)
+            or len(set(ids)) != len(ids)):
+        return "Select one or more training classes, or select all."
+    return None
+
+
+def _selection_problem():
+    """Check a historical selection without re-running the image chooser."""
+    step = current_project["steps"]["3"]
+    codes = pm.species_from_config(step["config"].get("target_species", ""))
+    if not codes:
+        return "No saved target labels. Choose images before opening the annotator."
+    path = os.path.join(step["dir"], "config_snapshot.txt")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                row = next(line for line in f if line.startswith("species:"))
+            if set(ast.literal_eval(row.split(":", 1)[1].strip())) != set(codes):
+                return "Saved labels disagree with the selection. Check the project before annotating."
+        except (ValueError, TypeError, SyntaxError, OSError, StopIteration):
+            return "Cannot verify the selection snapshot. Check the project before annotating."
+    return None
+
+
 def _state_payload(state):
     """project.json as the SPA reads it, plus five DERIVED keys the browser
     would otherwise have to work out per project type:
@@ -331,6 +500,7 @@ def _state_payload(state):
     if not state:
         return state
     out = dict(state)
+    out["config_revision"] = _config_revision(state)
     label, name = _training_source_of(state)
     out["is_training_project"] = _is_composite_training(state)
     out["training_source_label"] = label
@@ -1433,7 +1603,8 @@ def count_annotated_frames(export_dir, include_step5=True):
         for name, entry in data.items():
             if entry.get("exported") is True:
                 exported.add(name)
-            if entry.get("reviewed") is True or entry.get("exported") is True:
+            if (entry.get("reviewed") is True or entry.get("exported") is True
+                    or any(m.get("status") in ("accepted", "rejected") for m in entry.get("masks", []))):
                 annotated.add(name)
     return {"annotated": len(annotated), "exported": len(exported)}
 
@@ -4842,7 +5013,90 @@ def _undo_refused_launch(step, refusal, prior):
             st.pop(key, None)
         else:
             st[key] = prior[key]
-    pm.save_project(current_project)
+    _save_step_entry(step)
+
+
+def _save_step_entry(step):
+    """Write the open project's entry for one step to project.json, and nothing else.
+
+    Every save on a launch or refusal path changes only its own step, and
+    another process may have changed project.json since this window read it
+    (a rename, the desktop's access stamp, the annotator's import record):
+    writing only this step keeps those changes, so a refused Start can put
+    the file back byte for byte.
+    A project with no project.json yet (made in memory) is saved whole.
+    step: the step key. Returns None. Raises OSError naming the file when
+    the write fails.
+    """
+    s = str(step)
+    entry = copy.deepcopy(current_project["steps"][s])
+
+    def put_entry(disk):
+        """Replace this step's entry on disk with the one in memory; rebuild an auto name."""
+        disk.setdefault("steps", {})[s] = entry
+        pm.refresh_auto_name(disk)
+    try:
+        saved = pm.update_project_file(current_project["project_dir"], put_entry)
+    except FileNotFoundError:
+        pm.save_project(current_project)
+        return
+    current_project["updated_at"] = saved["updated_at"]
+    current_project["name"] = saved.get("name", current_project.get("name", ""))
+
+
+def _folder_problem(path):
+    """Why a step folder can be neither found nor made, or "" when it can.
+
+    Checks without writing: the nearest existing folder on the path must be a
+    folder this process may write into. path: the step folder.
+    """
+    if not isinstance(path, str) or not path:
+        return "the step has no folder"
+    probe = os.path.abspath(path)
+    while not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not os.path.isdir(probe):
+        return f"{probe} is not a folder"
+    if not os.access(probe, os.W_OK | os.X_OK):
+        return f"{probe} cannot be written"
+    return ""
+
+
+def _missing_folders(path):
+    """The folders of path that do not exist yet, deepest first ([] when it exists)."""
+    missing = []
+    if not isinstance(path, str) or not path:
+        return missing
+    probe = os.path.abspath(path)
+    while not os.path.lexists(probe):
+        missing.append(probe)
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return missing
+
+
+def _remove_made_folders(folders):
+    """Remove the folders a refused Start made, with what the refused stage put in them.
+
+    folders: _missing_folders of the step folder taken before the Start, so
+    the last entry is the shallowest folder that did not exist then; every
+    file under it was written by this refused request (the stage's prepared
+    input), and nothing of the step's process exists, since it never
+    started. A failure is a note: the folder then stays.
+    """
+    if not folders:
+        return
+    top = folders[-1]
+    try:
+        if os.path.isdir(top) and not os.path.islink(top):
+            shutil.rmtree(top)
+    except OSError as exc:
+        vic.note(f"[orch] the folder a refused Start made could not be removed: {exc}")
 
 
 def _busy_refusal_for(step, result):
@@ -5374,6 +5628,7 @@ def create_app():
     # create path (removed 2026-08-14) used an incompatible YY-MM-DD_{name}
     # naming scheme and had no remaining caller.
     @app.route("/api/project/open", methods=["POST"])
+    @_serialized
     def project_open():
         global current_project
         data = request.get_json(force=True)
@@ -5408,19 +5663,99 @@ def create_app():
             return jsonify({"loaded": False})
         return jsonify({"loaded": True, "state": _state_payload(current_project)})
 
-    @app.route("/api/project/config/<int:step>", methods=["PUT"])
-    def project_config(step):
-        if current_project is None:
-            return jsonify({"error": "No project loaded"}), 400
-        data = request.get_json(force=True)
+    def _step_config_problem(step, data):
+        """Why a settings change for one step must be refused, or None.
+
+        Every check a settings change needs runs here, before anything is
+        written, for both the settings save and a Start press that carries
+        settings. Parameters: the integer step and the requested settings.
+        Returns (message, HTTP status) or None.
+        """
         s = str(step)
         if s not in current_project["steps"]:
-            return jsonify({"error": f"Invalid step {step}"}), 400
+            return f"Invalid step {step}", HTTP_BAD_REQUEST
+        if not isinstance(data, dict):
+            return "Expected a configuration object.", HTTP_BAD_REQUEST
+        if step in ANNOTATION_ANCHOR_STEPS:
+            if _running_step_refs():
+                return ("An active step is still using these settings. Finish it before "
+                        "changing labels."), HTTP_CONFLICT
+            blocked = step3_block_message(_step4test_export_dir(), step_ref(step),
+                RUN_CONSEQUENCE_IMAGES if step == 3 else RUN_CONSEQUENCE_POINTS)
+            if blocked:
+                return blocked, HTTP_CONFLICT
+        if step == 3 and "target_species" in data:
+            problem = _target_species_problem(data["target_species"])
+            if problem:
+                return problem, HTTP_BAD_REQUEST
+            frozen = label_set_freeze_message(
+                _step4test_export_dir(),
+                current_project["steps"]["3"]["config"].get("target_species", ""),
+                data["target_species"])
+            if frozen:
+                return frozen, HTTP_CONFLICT
+        if step == 6 and "include_classes" in data:
+            problem = _include_classes_problem(data["include_classes"])
+            if problem:
+                return problem, HTTP_BAD_REQUEST
+        return None
+
+    def _save_step_config(step, data, expected):
+        """Write one step's settings to project.json, then to memory.
+
+        The write happens only when the file on disk still carries the
+        revision the page read (another window or process may have changed
+        it), and memory changes only after the file is in place, so a failed
+        or refused save leaves both as they were.
+        Parameters: the integer step, the validated settings, the revision
+        the page sent. Returns None. Raises ValueError when the file moved on,
+        OSError or TypeError when the write fails.
+        """
+        s = str(step)
+
+        def apply_config(disk):
+            """Apply the settings to the file's state, refusing a stale revision."""
+            if _config_revision(disk) != expected:
+                raise ValueError("Another window changed the project. Reopen it before saving.")
+            disk["steps"][s]["config"].update(data)
+            pm.refresh_auto_name(disk)
+
+        saved = pm.update_project_file(current_project["project_dir"], apply_config)
         current_project["steps"][s]["config"].update(data)
-        pm.save_project(current_project)
-        # save_project may have rebuilt an auto project name (name_auto);
-        # hand the current name back so the UI can refresh the topbar.
-        return jsonify({"success": True, "name": current_project.get("name", "")})
+        current_project["name"] = saved.get("name", "")
+        current_project["updated_at"] = saved["updated_at"]
+
+    @app.route("/api/project/config/<int:step>", methods=["PUT"])
+    @_serialized
+    def project_config(step):
+        """Save one step's settings, or refuse with nothing written.
+
+        Body: the settings plus "_revision", the config_revision the page
+        last read. Answers 200 with the new config_revision; 400 for unusable
+        settings; 409 for a stale revision, a locked step, a frozen label set
+        or a failed write; 413 for a body over CONFIG_BODY_MAX_BYTES.
+        """
+        if current_project is None:
+            return jsonify({"error": "No project loaded"}), HTTP_BAD_REQUEST
+        if _oversized_body():
+            return jsonify(error=OVERSIZED_CONFIG_MSG), HTTP_PAYLOAD_TOO_LARGE
+        data = request.get_json(force=True, silent=True)
+        if str(step) not in current_project["steps"]:
+            return jsonify({"error": f"Invalid step {step}"}), HTTP_BAD_REQUEST
+        if not isinstance(data, dict):
+            return jsonify(error="Expected a configuration object."), HTTP_BAD_REQUEST
+        expected = data.pop("_revision", None)
+        if not expected or expected != _config_revision(current_project):
+            return jsonify(error="Project or settings changed. Reopen this project before saving."), HTTP_CONFLICT
+        problem = _step_config_problem(step, data)
+        if problem:
+            return jsonify(error=problem[0]), problem[1]
+        try:
+            _save_step_config(step, data, expected)
+        except (OSError, ValueError, TypeError) as exc:
+            return jsonify(error=str(exc)), HTTP_CONFLICT
+        return jsonify(success=True, name=current_project["name"],
+                       config_revision=_config_revision(current_project))
 
     @app.route("/api/project/name-preview")
     def project_name_preview():
@@ -5457,6 +5792,7 @@ def create_app():
         return jsonify({"auto": True, "name": name})
 
     @app.route("/api/project/quit", methods=["POST"])
+    @_serialized
     def project_quit():
         global current_project
         # The request body names only one thing: confirm. Anything other
@@ -5495,6 +5831,8 @@ def create_app():
                 if not _ok:
                     vic.note(f"[orch] annotator flush failed on port {_port} "
                              f"before quit: {_reason}")
+                    return jsonify(error=f"Save and close stopped. {_reason}. Save the open annotator and retry.",
+                                   running=[{"key": _annotator_key, "label": STEP_TITLES[_annotator_key]}]), 409
         # Annotate Images (review D3) is a standalone session with no
         # project of its own: Save and Close on THIS project still reaches
         # it, because the orchestrator tracks one process table regardless
@@ -5544,10 +5882,187 @@ def create_app():
             return jsonify({"error": COMPOSITE_REFUSAL}), 400
         return None
 
+    def _restore_memory(snapshot):
+        """Put the open project's in-memory state back to snapshot, in place.
+
+        In place, so every reference to current_project sees the old state.
+        snapshot: a deep copy of current_project taken before the request.
+        """
+        current_project.clear()
+        current_project.update(snapshot)
+
     @app.route("/api/step/<int:step>/run", methods=["POST"])
+    @_serialized
     def step_run(step):
+        """Press Start on a chain step, saving the panel's settings in the same request.
+
+        Body: "_revision", the config_revision the page last read, and
+        optionally "config", the step's panel settings. With "config" the
+        press is one transaction, in this order:
+          1. Every check that needs no write runs on the requested settings
+             in memory: the settings checks a save makes, the composite
+             refusal, the step's lock, the annotation lock, the step folder
+             and whether the step's process is still alive. A refusal here
+             writes nothing.
+          2. A rollback record with the exact earlier project.json is written
+             beside it (pm.begin_settings_change), then the settings.
+          3. The step is checked and launched with them. When it is refused
+             or raises, and no process for this step started, project.json is
+             put back byte for byte and the in-memory project with it. When
+             the orchestrator stops inside this step, the next load of the
+             project puts the earlier file back from the record.
+          4. The record is removed.
+        Without "config" the step starts on the saved settings, as before.
+        Answers what the step answers, plus config_revision and name on
+        success, and settings_saved on every refusal; 413 for a body over
+        CONFIG_BODY_MAX_BYTES; 409 for a stale revision or a failed write;
+        400 or 409 for refused settings; 500 with settings_saved false when
+        the launch raised.
+        """
         if current_project is None:
-            return jsonify({"error": "No project loaded"}), 400
+            return jsonify({"error": "No project loaded"}), HTTP_BAD_REQUEST
+        if _oversized_body():
+            return jsonify(error=OVERSIZED_CONFIG_MSG), HTTP_PAYLOAD_TOO_LARGE
+        if request.get_data(cache=True).strip():
+            payload = request.get_json(silent=True, force=True)
+            if not isinstance(payload, dict):
+                return jsonify(error="The request body must be a JSON object."), HTTP_BAD_REQUEST
+        else:
+            payload = {}
+        # A Start that carries settings must name the revision it read; a
+        # bare Start may omit it (older API clients), but a stale one is refused.
+        supplied = payload.get("_revision")
+        if ("config" in payload or supplied) and supplied != _config_revision(current_project):
+            return jsonify(error="Project changed before launch. Reopen the intended project."), HTTP_CONFLICT
+        if "config" not in payload:
+            return _launch_step(step)
+        data = payload["config"]
+        try:
+            refusal = _start_problem_in_memory(step, data)
+        except Exception as exc:  # noqa: BLE001 - nothing is written yet; answer it
+            vic.note(f"[orch] step {step} checks raised {type(exc).__name__}: {exc}")
+            refusal = {"error": f"Step {step} could not be checked: {exc}"}, HTTP_SERVER_ERROR
+        if refusal is not None:
+            body, status = refusal
+            body["settings_saved"] = False
+            return jsonify(body), status
+        settings = {k: v for k, v in data.items() if k != "_revision"}
+        project_dir = current_project["project_dir"]
+        memory = copy.deepcopy(current_project)
+        made_folders = _missing_folders(current_project["steps"][str(step)]["dir"])
+        try:
+            previous = pm.read_project_bytes(project_dir)
+            record = pm.begin_settings_change(project_dir, previous, str(step), settings)
+        except (OSError, ValueError, TypeError) as exc:
+            return jsonify(error=str(exc), settings_saved=False), HTTP_CONFLICT
+        refused = {"step": step, "project_dir": project_dir, "previous": previous,
+                   "record": record, "made_folders": made_folders, "written_name": None}
+        try:
+            _save_step_config(step, settings, supplied)
+        except (OSError, ValueError, TypeError) as exc:
+            _restore_memory(memory)
+            return _settle_refused_start(refused, {"error": str(exc)}, HTTP_CONFLICT)
+        refused["written_name"] = current_project.get("name", "")
+        try:
+            response = app.make_response(_launch_step(step))
+        except Exception as exc:  # noqa: BLE001 - any launch error is answered and put back
+            vic.note(f"[orch] step {step} launch raised {type(exc).__name__}: {exc}")
+            response = app.make_response((jsonify(error=f"Step {step} could not start: {exc}"),
+                                          HTTP_SERVER_ERROR))
+        if response.status_code < 300:
+            _settle_accepted_start(record)
+            body = response.get_json(silent=True)
+            if not isinstance(body, dict):
+                return response
+            body.update(config_revision=_config_revision(current_project),
+                        name=current_project.get("name", ""))
+            return jsonify(body), response.status_code
+        body = response.get_json(silent=True)
+        body = body if isinstance(body, dict) else {"error": f"Step {step} answered {response.status_code}."}
+        if runner.is_running(step):
+            # The step's process started in this request (the in-memory
+            # checks refused a live one before any write) and the error came
+            # after: keep the settings it runs with, the record of what it ran on.
+            _settle_accepted_start(record)
+            vic.note(f"[orch] step {step} answered {response.status_code} after its process "
+                     f"started; its settings stay saved.")
+            body["settings_saved"] = True
+            return jsonify(body), response.status_code
+        _restore_memory(memory)
+        return _settle_refused_start(refused, body, response.status_code)
+
+    def _start_problem_in_memory(step, data):
+        """Every reason to refuse a Start with settings that needs no write.
+
+        Parameters: the integer step and the requested settings.
+        Returns (body dict, HTTP status) or None. Checks, in order: the
+        composite refusal, the settings checks a save makes (the annotation
+        lock and the fixed label set among them), the step's lock, that the
+        step folder exists or can be made, and that the step's process is not
+        still alive (the busy refusal a launch would give).
+        """
+        if step in _COMPOSITE_REFUSED_STEPS and _is_composite_training(current_project):
+            return {"error": COMPOSITE_REFUSAL}, HTTP_BAD_REQUEST
+        problem = _step_config_problem(step, data)
+        if problem:
+            return {"error": problem[0]}, problem[1]
+        st = current_project["steps"][str(step)]
+        if st.get("status") == "locked":
+            return {"error": f"Step {step} is locked"}, HTTP_BAD_REQUEST
+        folder_problem = _folder_problem(st["dir"])
+        if folder_problem:
+            return {"error": f"The folder of {step_ref(step)} cannot be made: {folder_problem}"}, HTTP_CONFLICT
+        if runner.is_running(step):
+            return _busy_refusal_for(step, busy_result(step, label=step_ref(step))), HTTP_CONFLICT
+        return None
+
+    def _settle_accepted_start(record):
+        """Mark an accepted Start's rollback record accepted, then remove it.
+
+        A failure of either is a note: an accepted record left behind is
+        removed on the next load without undoing anything, and one that
+        could not even be marked is remembered by this process.
+        """
+        try:
+            pm.end_settings_change(pm.accept_settings_change(record))
+        except OSError as exc:
+            vic.note(f"[orch] accepted Start: {exc}")
+
+    def _settle_refused_start(refused, body, status):
+        """Put project.json back after a refused Start and answer the refusal.
+
+        refused: the step, project folder, earlier bytes, rollback record,
+        the step folders this Start would make, and the name the Start wrote
+        (None when it wrote nothing). body and status: the refusal. Memory has
+        already been restored. Step folders the Start made are removed with
+        what the refused stage prepared in them. The record is removed once the file is back; when the file
+        cannot be put back, the record stays, so the next load puts it back,
+        and the answer says so.
+        """
+        step = refused["step"]
+        _remove_made_folders(refused["made_folders"])
+        try:
+            pm.roll_back_project_file(refused["project_dir"], refused["previous"], str(step),
+                                      refused["written_name"])
+        except (OSError, ValueError, TypeError) as exc:
+            vic.note(f"[orch] step {step} refused, and its settings could not be put back yet: {exc}")
+            body["error"] = (f"{body.get('error', 'Start refused.')} The new settings could not be "
+                             f"put back yet ({exc}); they are put back when the project is next opened.")
+            body["settings_saved"] = True
+            return jsonify(body), status
+        try:
+            pm.end_settings_change(refused["record"])
+        except OSError as exc:
+            vic.note(f"[orch] refused Start: {exc}")
+        body["settings_saved"] = False
+        return jsonify(body), status
+
+    def _launch_step(step):
+        """Check and launch one chain step on the open project's saved settings.
+
+        Parameters: the integer step. Returns the Flask answer: the step's
+        launch result, or the refusal that stopped it.
+        """
         if step in _COMPOSITE_REFUSED_STEPS:
             refused = _refuse_for_composite()
             if refused is not None:
@@ -5595,7 +6110,7 @@ def create_app():
                                      notes="")
         if event_id is not None:
             st["_vic_event_id"] = event_id
-        pm.save_project(current_project)
+        _save_step_entry(step)
 
         try:
             if step == 1:
@@ -5632,7 +6147,7 @@ def create_app():
                 st["status"] = "error"
                 _vic_end_step(step, "failed",
                               notes=str(result.get("error", ""))[:_VIC_NOTE_MAX_CHARS])
-                pm.save_project(current_project)
+                _save_step_entry(step)
                 http_status = int(result.pop("http_status", HTTP_SERVER_ERROR) or HTTP_SERVER_ERROR)
                 return jsonify(result), http_status
 
@@ -5653,7 +6168,7 @@ def create_app():
         except Exception as e:
             st["status"] = "error"
             _vic_end_step(step, "failed", notes=str(e)[:_VIC_NOTE_MAX_CHARS])
-            pm.save_project(current_project)
+            _save_step_entry(step)
             return jsonify({"error": str(e), "traceback": traceback.format_exc()}), HTTP_SERVER_ERROR
 
     # Add Expert IDs is mounted natively via the _expertids blueprint registered
@@ -5680,7 +6195,7 @@ def create_app():
         # the one the live sub-app answers on and must not be saved.
         if "error" not in result:
             current_project["steps"]["2"]["config"]["port"] = port
-            pm.save_project(current_project)
+            _save_step_entry("2")
         return result
 
     def _resolve_max_site_frac(raw):
@@ -5881,7 +6396,7 @@ def create_app():
 
         result = runner.run_flask_stage(step, cmd, port, cwd=WORKING_DIRS[4], env_extra=env_extra)
         current_project["steps"]["4"]["config"]["port"] = port
-        pm.save_project(current_project)
+        _save_step_entry("4")
         return result
 
     def _run_step5(step, cfg, step_dir):
@@ -5951,7 +6466,7 @@ def create_app():
         if not (isinstance(result, dict) and result.get("error")):
             _push_reviewer_after_health(port, _reviewer_initials(), runner.health_check)
         current_project["steps"]["5"]["config"]["port"] = port
-        pm.save_project(current_project)
+        _save_step_entry("5")
 
         # Kick off the orchestrator-side driver so SAM3 configures and starts
         # segmentation without the user touching the sub-app UI.
@@ -6297,6 +6812,12 @@ def create_app():
                    warnings=[], dropped=[],
                    message="Launching routing sub-app (placePoints)...")
         cmd = [py, pp_entry, "--port", str(pp_port)]
+        # A frozen table/CPC selection never needs a letter detector.
+        with open(selected_frames, encoding="utf-8-sig", newline="") as f:
+            routes = {row.get("route") for row in csv.DictReader(f)}
+        if routes and routes <= {"table", "cpc"}:
+            cmd.append("--no-gpu")
+            routing_env["CUDA_VISIBLE_DEVICES"] = ""
 
         # No live driver thread got us here (the in-flight guard above returns
         # first), so any routing stage still holding this slot is STRANDED - a
@@ -6893,6 +7414,10 @@ def create_app():
             batch_int = int(batch_preview)
         except (TypeError, ValueError):
             batch_int = -1
+        if "," in device_preview and batch_int > 0:
+            devices = [d.strip() for d in device_preview.split(",")]
+            if not all(devices) or len(set(devices)) != len(devices) or batch_int % len(devices):
+                return {"error": "Choose distinct GPUs and a batch divisible by the GPU count."}
         if "," in device_preview and batch_int < 1:
             gpu_count = len([d for d in device_preview.split(",") if d.strip()])
             suggested = max(2, 8 * gpu_count)
@@ -7055,6 +7580,8 @@ def create_app():
         # trains. Anything a stale saved config still carries is dropped here
         # rather than forwarded against the wrong id space.
         include_classes = None if bbox_source is not None else cfg.get("include_classes")
+        if include_classes == []:
+            return {"error": "No classes selected. Select at least one class."}
 
         # H2 (2026-08-26): the picker's ids belong to the id space of the
         # source it was loaded from (cfg.include_classes_source; a legacy
@@ -7151,7 +7678,7 @@ def create_app():
             "device": device or None,
             "source_dir": source_dir or None,
         })
-        pm.save_project(current_project)
+        _save_step_entry("6")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[6], env_extra=env_extra)
         if isinstance(result, dict) and "error" not in result:
             result["task"] = task
@@ -7215,7 +7742,7 @@ def create_app():
                 the result dict step_run turns into the response.
             """
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
             return {"error": message, "http_status": http_status}
 
         if not raw_run_dir:
@@ -7250,7 +7777,7 @@ def create_app():
             # refused is forgotten here as well as by _refuse, which does the
             # same for a refused pick of one of this project's own runs.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
 
         if owned:
             # The project's own run: the gate stays what it was, so a run
@@ -7433,7 +7960,7 @@ def create_app():
         # really away.
         current_project["steps"]["7"]["config"]["imgsz"] = chosen_imgsz
         current_project["steps"]["7"]["config"]["iou_threshold"] = chosen_iou
-        pm.save_project(current_project)
+        _save_step_entry("7")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[7])
         if not isinstance(result, dict) or "error" in result:
             # The runner refused the launch, because the step's process from
@@ -7444,7 +7971,7 @@ def create_app():
             # reads its "busy" marker to answer 409 and to undo what it
             # stamped on the step.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
             return result
 
         # The evaluation is away. A run of the open project records both
@@ -7464,7 +7991,7 @@ def create_app():
             outputs["metrics_json"] = os.path.join(out_dir, "metrics.json")
             outputs["rounds_csv"] = os.path.join(rounds_dir, ROUNDS_CSV_NAME)
             outputs["champion_json"] = os.path.join(rounds_dir, _labruns.CHAMPION_FILE_NAME)
-            pm.save_project(current_project)
+            _save_step_entry("7")
 
         # Whose run this is decides, one status poll later, whether the open
         # project's own Evaluate step may be recorded as completed. Kept in
@@ -7574,7 +8101,7 @@ def create_app():
         current_project["steps"]["8"]["config"]["run_dir"] = run_dir
         current_project["steps"]["8"]["outputs"]["out_dir"] = out_dir
         current_project["steps"]["8"]["outputs"]["manifest"] = os.path.join(out_dir, MANIFEST_JSON_NAME)
-        pm.save_project(current_project)
+        _save_step_entry("8")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[8])
         if warnings and isinstance(result, dict) and "error" not in result:
             result["warnings"] = list(result.get("warnings") or []) + warnings
@@ -7961,7 +8488,7 @@ def create_app():
         output_dir = step2["dir"]
         try:
             step2["status"] = "running"
-            pm.save_project(current_project)
+            _save_step_entry("2")
 
             result = remap_loader.apply_remaps(ap, mc, remap_log_path, output_dir)
 
@@ -7971,7 +8498,7 @@ def create_app():
             return jsonify({"success": True, **result, "state": _state_payload(current_project)})
         except Exception as e:
             step2["status"] = "error"
-            pm.save_project(current_project)
+            _save_step_entry("2")
             return jsonify({"error": str(e), "traceback": traceback.format_exc()}), 500
 
     # ------------------------------------------------------------------
@@ -9170,17 +9697,17 @@ def create_app():
             os.makedirs(step_dir, exist_ok=True)
             s5["status"] = "running"
             s5["started_at"] = datetime.now().isoformat()
-            pm.save_project(current_project)
+            _save_step_entry("5")
             try:
                 result = _run_step5(5, cfg, step_dir)
                 if "error" in result:
                     s5["status"] = "error"
-                    pm.save_project(current_project)
+                    _save_step_entry("5")
                     return jsonify(result), 500
                 return jsonify({"launched": True, **result})
             except Exception as e:
                 s5["status"] = "error"
-                pm.save_project(current_project)
+                _save_step_entry("5")
                 return jsonify({"error": str(e)}), 500
 
         # Case 2: sub-app running, driver thread still active — nothing to do.
@@ -9213,6 +9740,7 @@ def create_app():
     # dedicated string routes.
     # ------------------------------------------------------------------
     @app.route("/api/step/step4test/run", methods=["POST"])
+    @_serialized
     def step4test_run():
         global step4test_cfg
         if current_project is None:
@@ -9220,11 +9748,35 @@ def create_app():
         refused = _refuse_for_composite()
         if refused is not None:
             return refused
+        supplied = (request.get_json(silent=True) or {}).get("_revision")
+        if supplied and supplied != _config_revision(current_project):
+            return jsonify(error="Project changed. Reopen the intended project."), 409
+        problem = _selection_problem()
+        if problem:
+            return jsonify(error=problem), 409
         # Capture the #panel-step4test settings (Combined Step-4+5 config). The
         # body may be empty (legacy callers) - then the launch inherits Step-5.
         body = request.get_json(silent=True) or {}
+        # The panel settings apply to this launch only once it is accepted: a
+        # refused launch leaves the annotator's settings as they were.
+        prior_cfg = step4test_cfg
         if isinstance(body.get("config"), dict):
             step4test_cfg = body["config"]
+        accepted = False
+        try:
+            response = app.make_response(_step4test_launch())
+            accepted = response.status_code < 300
+            return response
+        finally:
+            if not accepted:
+                step4test_cfg = prior_cfg
+
+    def _step4test_launch():
+        """Route and open the combined annotator with step4test_cfg.
+
+        Returns the Flask answer: the routing phase or ready port, or the
+        error that stopped the launch.
+        """
         try:
             result = _run_step4test(force_reroute=False)
             if isinstance(result, dict) and "error" in result:
@@ -9517,8 +10069,26 @@ def create_app():
 
         body = request.get_json(silent=True) or {}
         cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
+        # The seeding settings apply to the annotator only once this seeding
+        # is accepted: a refused one leaves the previous settings in force.
+        prior_cfg = step4loop_cfg
         step4loop_cfg = cfg
+        accepted = False
+        try:
+            response = app.make_response(_step4loop_seed(cfg))
+            accepted = response.status_code < 300
+            return response
+        finally:
+            if not accepted:
+                step4loop_cfg = prior_cfg
 
+    def _step4loop_seed(cfg):
+        """Check the chosen inference run, seed its predictions and open the annotator.
+
+        cfg: the Refine panel settings (predictions_dir, conf_min, max_frames,
+        skip_empty). Returns the Flask answer: the launch result, or the
+        refusal that stopped it.
+        """
         predictions_dir = (cfg.get("predictions_dir") or "").strip()
         if not predictions_dir or not os.path.isdir(predictions_dir):
             return jsonify({"success": False,

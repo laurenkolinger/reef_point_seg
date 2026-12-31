@@ -76,6 +76,8 @@ socket.socket = _NoLivePortSocket
 from PIL import Image  # noqa: E402
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm  # noqa: E402
 
 
@@ -163,6 +165,9 @@ def _project(images_in=("routed_input/raw",), stale=False, segs=None):
         os.makedirs(d, exist_ok=True)
         steps[s] = {"status": "pending", "name": pm.STEP_NAMES[s], "dir": d,
                     "config": {}, "outputs": {}}
+    # The annotator opens only on a project whose Choose Images saved its
+    # target labels (app._selection_problem), as every real project has.
+    steps["3"]["config"] = {"target_species": "MC"}
     sel = os.path.join(steps["3"]["dir"], "selected_frames.csv")
     with open(sel, "w") as fh:
         fh.write("basename,year\nTCRMP20180225_clip_BIX_T111,2018\n")

@@ -77,6 +77,8 @@ def _blocked_popen(*_a, **_k):
 subprocess.Popen = _blocked_popen
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 from _reefreview.training_projects import mint_training_project  # noqa: E402
 
 # Test isolation (2026-09-28 review): _kill_all_annotators' flush-before-kill

@@ -69,6 +69,8 @@ def _blocked_popen(*_a, **_k):
 subprocess.Popen = _blocked_popen
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm  # noqa: E402
 from _matrix.composite import create_training_project  # noqa: E402
 
@@ -395,8 +397,7 @@ def test_step6_preflight_follows_the_symlink():
     try:
         # Single GPU with an explicit batch: the multi-GPU/auto-batch preflight
         # is a separate guard and is not what this test is about.
-        appmod.current_project["steps"]["6"]["config"].update({"device": "0", "batch": 8})
-        r = client.post("/api/step/6/run", json={"config": {}})
+        r = client.post("/api/step/6/run", json={"config": {"device": "0", "batch": 8}})
         body = r.get_json() or {}
         check("error" not in body, f"step 6 refused a symlinked export: {body}")
         src = calls.get("cmd", [None, None, None])[2]

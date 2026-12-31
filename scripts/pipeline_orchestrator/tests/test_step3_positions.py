@@ -64,6 +64,8 @@ subprocess.Popen = lambda *a, **k: (_ for _ in ()).throw(
     RuntimeError("test_step3_positions: no process may be spawned"))
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm  # noqa: E402
 
 POSITIONS_SUFFIX = os.path.join("supporting_data", "point_positions_v1", "positions_v1.csv")

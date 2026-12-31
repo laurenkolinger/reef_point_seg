@@ -31,7 +31,7 @@ import pandas as pd
 from PIL import Image as PILImage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from detect import detect_annotations, get_ocr_reader
+from detect import detect_annotations
 from species import SpeciesLookup, ocr_date_to_lookup_date, parse_transect_frame
 from export import export_batch, REVIEW_TAGGING_ENABLED
 from summarize import write_summary
@@ -2267,9 +2267,7 @@ if __name__ == '__main__':
     if args.no_gpu:
         USE_GPU = False
 
-    print(f"Pre-loading EasyOCR model (GPU={USE_GPU})...")
-    get_ocr_reader(gpu=USE_GPU)
-    log("EasyOCR model loaded, server starting")
+    # detect_annotations loads the reader only for a legacy OCR request.
     print(f"Target species: {ALL_TARGET_SPECIES}")
     print(f"Server ready on http://localhost:{args.port}")
 
