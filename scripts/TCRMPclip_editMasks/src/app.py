@@ -38,7 +38,8 @@ from mask_ops import (
     build_mask_dict, update_mask_geometry, merge_overlapping_same_id,
     REVIEW_TAGGING_ENABLED, REVIEW_LOCKED_MSG, review_tag_requested,
 )
-from export_yolo import load_class_map, save_class_map, export_batch, update_data_yaml, NEG
+from export_yolo import (load_class_map, save_class_map, export_batch, update_data_yaml, NEG,  # noqa: E402
+                         join_polygons, mask_to_yolo_line)
 from _export_release import ExportAttempt, failure_sentence, gone_images, link_target  # noqa: E402
 from render_overlay import render_segmentation_overlays
 from provenance import (compute_label_outcomes, ast_now, frames_with_ledger_drift,
@@ -1338,12 +1339,55 @@ def _build_review_list():
     # after an export left it out, or one never exported) goes ahead of the
     # exported ones, behind the frames sent back, or it might never be in a
     # batch again.
+    # An exported frame edited since its export comes next, so the next
+    # export carries the edit into the release.
     if edit_mode:
+        rest = [fn for fn in unexported if fn not in sent_back]
+        edited = {fn for fn in rest if segs[fn].get('exported', False) and _edited_since_export(fn, segs[fn])}
         unexported = ([fn for fn in unexported if fn in sent_back]
-                      + [fn for fn in unexported if fn not in sent_back and not segs[fn].get('exported', False)]
-                      + [fn for fn in unexported if fn not in sent_back and segs[fn].get('exported', False)])
+                      + [fn for fn in rest if not segs[fn].get('exported', False)]
+                      + [fn for fn in rest if fn in edited]
+                      + [fn for fn in rest if segs[fn].get('exported', False) and fn not in edited])
     session['review_files'] = unexported
     session['review_offset'] = 0
+
+
+def _label_text_now(seg, class_map):
+    """The label text an export would write for this frame's outlines now,
+    or None when one of its labels has no class yet (export_batch's filter
+    and line format: accepted, labelled, not waiting for an expert, one
+    line per mask with its parts joined)."""
+    lines = []
+    for m in seg.get('masks') or []:
+        if not isinstance(m, dict) or m.get('status') != 'accepted' or m.get('review'):
+            continue
+        code = m.get('species') or ''
+        if not code or code == 'REVIEW':
+            continue
+        cid = (class_map or {}).get(code)
+        if cid is None:
+            return None
+        joined = join_polygons(m.get('polygon_norm', []))
+        if len(joined) >= 6:
+            lines.append(mask_to_yolo_line(joined, cid))
+    return '\n'.join(lines) + '\n' if lines else ''
+
+
+def _edited_since_export(filename, seg):
+    """True when an exported frame's saved outlines no longer give the label
+    file in the published export: it was edited after its export. A label
+    file that cannot be read counts as edited, so the frame is exported again."""
+    export_dir = session.get('export_dir')
+    if not export_dir:
+        return False
+    path = os.path.join(export_dir, 'all_labels', os.path.splitext(filename)[0] + '.txt')
+    try:
+        with open(path, encoding='utf-8') as fh:
+            on_disk = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return True
+    now = _label_text_now(seg, session.get('class_map'))
+    return now is None or now != on_disk
 
 
 def _find_segmentation(filename):
@@ -4433,6 +4477,11 @@ def _export_review_bundle(to_export, batch_files):
 @app.route('/api/export_batch', methods=['POST'])
 def do_export():
     """Export current batch to YOLO Segmentation format."""
+    # Edit mode exports the first batch of its list, so the list is rebuilt
+    # first: a frame edited since its export moves into that batch even when
+    # the edit came after the list was last built.
+    if getattr(cfg, 'SESSION_MODE', '') == 'edit':
+        _build_review_list()
     batch_size = session['review_batch_size']
     offset = session['review_offset']
     files = session['review_files']
