@@ -83,7 +83,7 @@ KINDS = {
     'test_project_in_set': ((KEEP, EXCLUDE), 'image'),
 }
 KIND_ORDER = list(KINDS)
-DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'evidence', 'model_hint', 'choices',
+DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'label_name', 'evidence', 'model_hint', 'choices',
                    'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note',
                    'content_key']
 # What a decision is about: the content key is a hash over these, written in
@@ -116,6 +116,10 @@ RELEASE_NAME = '{scope}_release_{stamp}'
 COMPOSITE_DIRNAME = '_composite'
 EXPORT_YOLO = os.path.join(SCRIPTS_DIR, 'TCRMPclip_editMasks', 'src', 'export_yolo.py')
 EXIT_UNDECIDED, EXIT_REFUSED = 1, 2
+# The platform species table: every code a person reads is written with its
+# full name from it, such as PA (Porites astreoides).
+SPECIES_TABLE = CPI.DEFAULT_VOCAB
+_SPECIES_NAMES = {}
 # Where the evaluation step keeps a model's predictions on a held-out split,
 # beside the metrics.json that names its classes.
 PREDICTION_GLOBS = (os.path.join('run_*', 'step7_evaluateModel', '*', 'val_run', 'predictions.json'),
@@ -137,6 +141,28 @@ def _load_export_yolo():
 
 
 EY = _load_export_yolo()
+
+
+# ---------------------------------------------------------------- names
+def species_names():
+    """{code: full name} from the platform species table, read once; {} when it cannot be read."""
+    if not _SPECIES_NAMES:
+        _header, rows, err = CPI.load_csv(SPECIES_TABLE)
+        if not err:
+            _SPECIES_NAMES.update({r['code'].strip(): r['name'].strip() for r in rows
+                                   if (r.get('code') or '').strip() and (r.get('name') or '').strip()})
+    return _SPECIES_NAMES
+
+
+def named(code):
+    """'PA (Porites astreoides)' for a code the species table names, else the code as it is."""
+    name = species_names().get(code)
+    return f"{code} ({name})" if name else code
+
+
+def named_list(codes, empty='none'):
+    """Codes with their names, comma separated, or empty when there are none."""
+    return ', '.join(named(c) for c in codes) or empty
 
 
 # ---------------------------------------------------------------- sources
@@ -330,7 +356,7 @@ class Hints:
         found = sorted(((per[c][0], c, per[c][1]) for c in codes if c in per), reverse=True)
         if not found:
             return -1.0, ''
-        return found[0][0], '; '.join(f"{c} {sc:.2f} ({run})" for sc, c, run in found)
+        return found[0][0], '; '.join(f"{named(c)} {sc:.2f} ({run})" for sc, c, run in found)
 
 
 def _read_predictions(path):
@@ -412,7 +438,8 @@ def make_row(src, kind, image, label, evidence, action, reason, key=''):
     seed = '\0'.join((src.scope, kind, image, label, key))
     row = {f: '' for f in DECISION_FIELDS}
     row.update({'record_id': 'Q-' + hashlib.sha1(seed.encode()).hexdigest()[:12], 'scope': src.scope,
-                'kind': kind, 'image': image, 'label': label, 'evidence': evidence,
+                'kind': kind, 'image': image, 'label': label, 'label_name': species_names().get(label, ''),
+                'evidence': evidence,
                 'choices': ', '.join(KINDS[kind][0]), 'proposed': PROPOSED_PREFIX + action, 'reason': reason})
     return row
 
@@ -434,9 +461,9 @@ def _answers(seg, labels):
     for code in labels:
         rec = outcomes.get(code) if isinstance(outcomes.get(code), dict) else {}
         if not rec:
-            parts.append(f"{code} not answered")
+            parts.append(f"{named(code)} not answered")
         else:
-            parts.append(f"{code} {rec.get('outcome') or 'no outcome'} by {rec.get('reviewer') or 'nobody'} "
+            parts.append(f"{named(code)} {rec.get('outcome') or 'no outcome'} by {rec.get('reviewer') or 'nobody'} "
                          f"at {rec.get('at') or 'no time'}")
     return '; '.join(parts) or 'no labels asked'
 
@@ -451,8 +478,8 @@ def source_row(src, sha):
     empty = sum(1 for lbl in names.values() if os.path.isfile(src.label_path(lbl))
                 and os.path.getsize(src.label_path(lbl)) == 0)
     evidence = (f"{src.kind} {src.folder}: {_plural(len(names), 'image')} ({empty} with an empty label file) "
-                f"read from its {src.view.source}; labels {', '.join(src.labels) or 'none'}; class map "
-                f"{', '.join(f'{c}={i}' for c, i in sorted(src.class_map.items(), key=lambda kv: kv[1]))}; "
+                f"read from its {src.view.source}; labels {named_list(src.labels)}; class map "
+                f"{', '.join(f'{named(c)} as class {i}' for c, i in sorted(src.class_map.items(), key=lambda kv: kv[1]))}; "
                 f"sha256 {sha}.")
     if src.is_test:
         return make_row(src, 'source', '', '', evidence, EXCLUDE,
@@ -490,13 +517,13 @@ def negative_row(src, name, lbl, frames):
     if not frames:
         return make_row(src, 'unrecorded_negative', name, '',
                         f"The label file {lbl} is empty, so {name} trains as a negative for "
-                        f"{', '.join(labels) or 'every class'}; no project holds a saved record of it.",
+                        f"{named_list(labels, 'every class')}; no project holds a saved record of it.",
                         EXCLUDE, 'Nobody recorded what is on this frame, so it cannot teach that the '
                                  'asked labels are absent.')
     said = '; '.join(f"{pid}: {NEG.export_status(seg, labels)}, reviewed {'yes' if seg.get('reviewed') else 'no'}, "
                      f"{_answers(seg, labels)}" for pid, seg in frames)
     evidence = (f"The label file {lbl} is empty, so {name} trains as a negative for "
-                f"{', '.join(labels) or 'every class'}, but no saved record confirms it ({said}).")
+                f"{named_list(labels, 'every class')}, but no saved record confirms it ({said}).")
     unflagged = [seg for _pid, seg in frames
                  if NEG.labels_confirmed_absent({**seg, 'reviewed': True}, labels)]
     if unflagged:
@@ -529,21 +556,22 @@ def label_rows(src, name, lines, seg):
             continue
         n, saved = counts[code], saved_codes[code]
         cid = src.class_map.get(code, 'none yet')
-        where = f"{name}'s label file trains {_plural(n, 'outline')} of {code} (class {cid})"
+        where = f"{name}'s label file trains {_plural(n, 'outline')} of {named(code)} (class {cid})"
         if code in POPUP_CATEGORY_CODES:
             rows.append(make_row(src, 'popup_class', name, code,
                                  f"{where}, a category of Step 5's popup, as a class of its own; the saved record "
-                                 f"holds {saved} accepted {code} outline(s).", EXCLUDE,
+                                 f"holds {saved} accepted {named(code)} outline(s).", EXCLUDE,
                                  "A popup category marks a region as none of the asked labels; trained as a class it "
-                                 "was never looked for on every frame. Excluding drops these lines and keeps the image."))
+                                 "was never looked for on every frame. Excluding drops these lines; an image left "
+                                 "with no other outline is excluded whole."))
         else:
             rows.append(make_row(src, 'unasked_label', name, code,
                                  f"{where}, a label this {src.kind} does not ask for (it asks for "
-                                 f"{', '.join(src.labels) or 'none'}); the saved record holds {saved} accepted "
-                                 f"{code} outline(s).", EXCLUDE,
-                                 f"Only {', '.join(src.labels) or 'the asked labels'} were looked for on every frame, "
-                                 f"so {code} on the frames where nobody outlined it would be background. Excluding "
-                                 "drops these lines and keeps the image."))
+                                 f"{named_list(src.labels)}); the saved record holds {saved} accepted "
+                                 f"{named(code)} outline(s).", EXCLUDE,
+                                 f"Only {named_list(src.labels, 'the asked labels')} were looked for on every frame, "
+                                 f"so {named(code)} on the frames where nobody outlined it would be background. "
+                                 "Excluding drops these lines; an image left with no other outline is excluded whole."))
     return rows
 
 
@@ -558,10 +586,11 @@ def frame_rows(src, name, lines, seg):
         if rec.get('outcome') == NEG.ABSENT_OUTCOME:
             n = sum(1 for cid, _c in lines if src.code_of(cid) == code)
             rows.append(make_row(src, 'conflict', name, code,
-                                 f"{name} trains {_plural(n, 'outline')} of {code} and its saved record also answers "
-                                 f"{code} absent (by {rec.get('reviewer') or 'nobody'} at {rec.get('at') or 'no time'}).",
-                                 EXCLUDE, f"The record says both that {code} is here and that it is absent; until a "
-                                          "person looks again the image teaches neither."))
+                                 f"{name} trains {_plural(n, 'outline')} of {named(code)} and its saved record also "
+                                 f"answers {named(code)} absent (by {rec.get('reviewer') or 'nobody'} at "
+                                 f"{rec.get('at') or 'no time'}).",
+                                 EXCLUDE, f"The record says both that {named(code)} is here and that it is absent; "
+                                          "until a person looks again the image teaches neither."))
     masks = [m for m in seg.get('masks') or [] if isinstance(m, dict)]
     open_ = [m for m in masks if m.get('status') not in (NEG.ACCEPTED, NEG.REJECTED) and not m.get('review')]
     expert = [m for m in masks if m.get('review') or m.get('species') == NEG.REVIEW_SPECIES]
@@ -803,7 +832,7 @@ def row_problem(row, known_codes=None):
     kind, decision = row['kind'], row['decision']
     if not decision:
         return None
-    where = f"{row['record_id']} ({row['kind']} {row['image'] or row['scope']} {row['label']})".replace('  ', ' ')
+    where = f"{row['record_id']} ({row['kind']} {row['image'] or row['scope']} {named(row['label'])})".replace(' )', ')')
     if kind not in KINDS:
         return f"{where} is of an unknown kind"
     allowed = KINDS[kind][0]
@@ -814,7 +843,8 @@ def row_problem(row, known_codes=None):
         if not target:
             return f"{where} reads relabel with no relabel_to"
         if known_codes is not None and target not in known_codes:
-            return f"{where} reads relabel to {target}, which is not one of its source's labels ({', '.join(sorted(known_codes))})"
+            return (f"{where} reads relabel to {named(target)}, which is not one of its source's labels "
+                    f"({named_list(sorted(known_codes))})")
     if not INITIALS_RE.match(row['decided_by']) or signed_time(row['decided_at']) is None:
         return (f"{where} is not signed: decided_by takes two to four capital letters and decided_at a real date "
                 "and time with its zone, such as 2027-01-01 10:00 AST")
@@ -917,7 +947,8 @@ def _check_decided(rows, src, path):
 
 def _row_name(row, number):
     """'row N (record Q-..., kind image label)' as a spreadsheet numbers it."""
-    what = ' '.join(p for p in (row.get('kind'), row.get('image') or row.get('scope'), row.get('label')) if p)
+    what = ' '.join(p for p in (row.get('kind'), row.get('image') or row.get('scope'), named(row.get('label') or ''))
+                    if p)
     return f"row {number} (record {row.get('record_id') or 'with no id'}, {what})"
 
 
@@ -971,7 +1002,7 @@ def _decisions_by_image(rows, scope):
 
 
 def _why(r):
-    return (f"{r['kind']}{' ' + r['label'] if r['label'] else ''}: {r['decision']} by {r['decided_by']} at "
+    return (f"{r['kind']}{' ' + named(r['label']) if r['label'] else ''}: {r['decision']} by {r['decided_by']} at "
             f"{r['decided_at']}{' (' + r['note'] + ')' if r['note'] else ''}")
 
 
@@ -1014,9 +1045,9 @@ def _emptied_by_absent_labels(src, name, absent, dropped):
     if not others or NEG.labels_confirmed_absent(seg, others):
         return [], ''
     unsigned = [c for c in others if not NEG.labels_confirmed_absent(seg, [c])]
-    return None, (f"recording {', '.join(absent)} absent leaves it with no outline, and "
-                  f"{', '.join(unsigned)} {'is' if len(unsigned) == 1 else 'are'} not recorded absent on it, so an "
-                  f"empty label file would teach {', '.join(unsigned)} absent: "
+    return None, (f"recording {named_list(absent)} absent leaves it with no outline, and "
+                  f"{named_list(unsigned)} {'is' if len(unsigned) == 1 else 'are'} not recorded absent on it, so an "
+                  f"empty label file would teach {named_list(unsigned)} absent: "
                   + '; '.join(sorted({_why(r) for r in dropped})))
 
 
