@@ -813,6 +813,59 @@ def test_a_freeze_that_is_not_the_one_cited_runs_no_byte_of_its_reader():
     check(not os.path.exists(marker), "the rewritten reader never ran through the command line")
 
 
+def _with_a_failing_second_read(events, fn):
+    """Run fn with the folder lock and the take back recording into events, and every second
+    read of a freeze failing; everything is put back afterwards."""
+    F = _tf()
+    real_lock, real_take_back, real_verify = F.R.LocalLock, F._take_back, F.verify_freeze
+
+    class Lock(real_lock):
+        def take(self):
+            events.append('take')
+            return super().take()
+
+        def release(self):
+            events.append('release')
+            return super().release()
+
+    def take_back(paths):
+        events.append('take back')
+        return real_take_back(paths)
+
+    def failing(path, expect=None):
+        return {'problems': ['stand-in: the second read failed'], 'images': 0, 'releases': 0}
+    F.R.LocalLock, F._take_back, F.verify_freeze = Lock, take_back, failing
+    try:
+        return fn()
+    finally:
+        F.R.LocalLock, F._take_back, F.verify_freeze = real_lock, real_take_back, real_verify
+
+
+def test_a_freeze_that_fails_its_second_read_is_taken_back_inside_the_lock():
+    """N20 (and N19, copies taken back): a freeze that fails its second read is taken back,
+    with the copies this run kept, before the folder lock is released; copies an earlier
+    freeze kept stay, and that freeze still verifies."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_n20_', pa_frames=MERI)
+    empty = QT.tmpdir('a07_n20_empty_')
+    events = []
+    _with_a_failing_second_read(events, lambda: refused(lambda: make([pa, mc], os.path.join(empty, 'freeze.json')),
+                                                        ['did not verify on its second read', 'taken back']))
+    check(events == ['take', 'take back', 'release'], f"taken back before the lock is released: {events}")
+    check(os.listdir(empty) == ['site_tables'] and os.listdir(os.path.join(empty, 'site_tables')) == [],
+          f"the freeze file and both copies it kept are gone: {os.listdir(empty)}")
+    shared = QT.tmpdir('a07_n20_shared_')
+    first = os.path.join(shared, 'freeze_thesis-v1.json')
+    make([pa, mc], first)
+    kept_before = sorted(os.listdir(os.path.join(shared, 'site_tables')))
+    second = os.path.join(shared, 'freeze_thesis-v2.json')
+    _with_a_failing_second_read([], lambda: refused(lambda: make([pa, mc], second, version='thesis-v2',
+                                                                 supersedes=first), ['taken back']))
+    check(not os.path.exists(second) and sorted(os.listdir(os.path.join(shared, 'site_tables'))) == kept_before,
+          "the copies an earlier freeze kept stay")
+    check(F.verify_freeze(first)['problems'] == [], "the earlier freeze still verifies")
+
+
 def test_an_image_name_with_no_site_code_refuses_the_freeze():
     """N12: an image whose name carries no site code cannot be shown to sit in one split."""
     frames = dict(PA_FRAMES)
