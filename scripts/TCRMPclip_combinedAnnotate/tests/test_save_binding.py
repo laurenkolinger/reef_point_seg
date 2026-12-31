@@ -405,5 +405,59 @@ with A.app.test_client() as c:
         check(r.status_code == 428, "%s %s without a binding is refused 428 (got %d)" % (method, url, r.status_code))
         check(frame_state('F1.jpg') == before, "%s left the frame unchanged" % url)
 
+# ── 15. End to end over a real socket on a port the system assigns ─────────
+# The headers travel through a real HTTP server and client, as from a browser.
+import urllib.error
+import urllib.request
+from werkzeug.serving import make_server
+
+fresh_session()
+server = make_server('127.0.0.1', 0, A.app, threaded=True)
+base = 'http://127.0.0.1:%d' % server.server_port
+runner = threading.Thread(target=server.serve_forever, daemon=True)
+runner.start()
+
+
+def http(method, path, body=None, headers=None):
+    """One real HTTP request; returns (status, headers, parsed JSON or bytes)."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method,
+                                 headers=dict({'Content-Type': 'application/json'}, **(headers or {})))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+            status, heads = resp.status, resp.headers
+    except urllib.error.HTTPError as err:
+        raw, status, heads = err.read(), err.code, err.headers
+    try:
+        return status, heads, json.loads(raw)
+    except ValueError:
+        return status, heads, raw
+
+
+try:
+    st, _, listing = http('GET', '/api/review_batch')
+    listed = {f['filename']: f['image_id'] for f in listing['images']}
+    st, _, frame = http('GET', '/api/image/F2.jpg')
+    check(st == 200 and frame['image_id'] == listed['F2.jpg'], "over HTTP the GET and the list agree on F2's picture")
+    st, heads, pic = http('GET', '/images/F2.jpg?image=' + frame['image_id'])
+    check(st == 200 and isinstance(pic, bytes) and pic[:2] == b'\xff\xd8', "over HTTP the picture is served under its identity")
+    bind = {IMAGE_HEADER: frame['image_id'], REVISION_HEADER: frame['revision']}
+    st, heads, body = http('PUT', '/api/image/F2.jpg/masks', {"updates": {"0": "accepted"}}, bind)
+    check(st == 200 and heads.get(REVISION_HEADER) not in (None, frame['revision']),
+          "over HTTP a bound save goes through and answers the next revision")
+    st, _, body = http('PUT', '/api/image/F2.jpg/masks', {"updates": {"0": "rejected"}}, bind)
+    check(st == 409 and body.get('binding') == 'frame', "over HTTP the same save sent again is refused")
+    st, _, body = http('PUT', '/api/image/F2.jpg/masks', {"updates": {"0": "rejected"}})
+    check(st == 428 and body.get('binding') == 'missing', "over HTTP a save with no binding is refused")
+    st, _, f1 = http('GET', '/api/image/F1.jpg')
+    st, _, body = http('PUT', '/api/image/F2.jpg/masks', {"updates": {"0": "rejected"}},
+                       {IMAGE_HEADER: f1['image_id'], REVISION_HEADER: heads.get(REVISION_HEADER) or ''})
+    check(st == 409 and body.get('binding') == 'image', "over HTTP F1's picture cannot save to F2")
+    check(A.session['segmentations']['F2.jpg']['masks'][0]['status'] == 'accepted',
+          "over HTTP F2 holds only the one bound save")
+finally:
+    server.shutdown()
+
 print("PASS" if _fail == 0 else "%d FAILED" % _fail)
 sys.exit(1 if _fail else 0)
