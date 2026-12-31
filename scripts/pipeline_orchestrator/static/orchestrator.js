@@ -2396,6 +2396,19 @@ function annotatorLaunchFailed(key, win, msg, tip, paintable) {
     setAnnotatorOpenError(ui.btnId, ui.errId, msg, tip);
 }
 
+// The service row of an annotator an Open refused for its label set: it is
+// running, on the labels it was started with, so the row says so beside
+// Stop Service, the action the refusal names. `prefix` is the row's id
+// prefix (s4test, s4loop, s4em).
+function showRunningOnStartLabels(prefix) {
+    const svc = document.getElementById(prefix + '-service');
+    if (svc) svc.style.display = 'block';
+    const dot = document.getElementById(prefix + '-health');
+    if (dot) dot.className = 'health-dot healthy';
+    const text = document.getElementById(prefix + '-health-text');
+    if (text) text.textContent = 'Running on the labels it was started with';
+}
+
 async function openStep4test() {
     clearAnnotatorOpenError('s4test-open-error');
     // Open the annotator popup NOW - synchronously, inside this click handler -
@@ -2429,8 +2442,7 @@ async function openStep4test() {
         // The running annotator has another label set: the sentence names
         // the one safe action, so it shows as it is, beside Stop Service.
         annotatorLaunchFailed('step4test', win, r.error, null, paintable);
-        const svc = document.getElementById('s4test-service');
-        if (svc) svc.style.display = 'block';
+        showRunningOnStartLabels('s4test');
         return;
     }
     if (r && r.error && !/already running/i.test(r.error)) {
@@ -2915,6 +2927,7 @@ async function openStep4loop() {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
+        if (r.label_set_changed) showRunningOnStartLabels('s4loop');
         if (resultEl) resultEl.innerHTML = `<div class="badge badge-error" style="margin-top:8px">${escHtmlNav(msg)}</div>`;
         return;
     }
@@ -3250,6 +3263,7 @@ async function openEditMasks() {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
+        if (r && r.label_set_changed) showRunningOnStartLabels('s4em');
         return;
     }
     await finishEditMasksOpen(r, win);
