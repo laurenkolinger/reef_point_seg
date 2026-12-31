@@ -194,9 +194,14 @@ want(sponge && sponge.body.relabel && sponge.body.relabel['2'].species === 'SPO'
 
 // 7. a refused label puts the mask back as it was and says why.
 await startWithNew();
+// The fake server applies every masks PUT; with it set aside, the queued
+// refusal is the answer.
+const heldServer = serverFrames;
+serverFrames = null;
 respondWith({url: '/api/image/F1.jpg/masks', status: 400,
              body: {ok: false, error: 'ZZ is not one of this project’s labels, so mask C was not saved.'}});
-assignNewMaskSpecies('ZZ'); await quiet();
+assignNewMaskSpecies('ZZ'); await settle(); await settle();
+serverFrames = heldServer;
 const back = currentData.masks.find(m => m.id === 2);
 want(back.status === 'pending' && back.species === '', 'the refused mask is back to pending with no label: '
      + back.status + ' ' + JSON.stringify(back.species));
