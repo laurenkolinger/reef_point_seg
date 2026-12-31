@@ -280,12 +280,14 @@ def test_js_round_trip():
           "changing the task must re-apply the model picker for that task")
     picker = js[js.index("function applyStep6TaskToModelPicker"):]
     picker = picker[:picker.index("\n}") + 2]
-    check("STEP6_DETECT_OPTGROUP" in picker or "s6-model-detect-optgroup" in picker,
+    check("STEP6_DETECT_OPTGROUPS" in picker or "s6-model-detect-optgroup" in picker,
           "the detection model group is shown only for a detector run")
     check("hidden" in picker,
           "the non-matching catalog is hidden rather than left pickable")
     check("s6-model-detect-optgroup" in js,
           "orchestrator.js must know the detection optgroup id")
+    check("s6-model-detect26-optgroup" in js,
+          "orchestrator.js must know the YOLO26 detection optgroup id, so a segmentation run hides it")
 
 
 # ---------------------------------------------------------------------------

@@ -5056,11 +5056,11 @@ function syncStep6ClassesToSource(sel) {
 // the wrong model. The server refuses that pairing outright; showing only the
 // matching catalog is what keeps anyone from reaching it by accident.
 const STEP6_SEG_OPTGROUPS = ['s6-model-seg-optgroup', 's6-model-seg26-optgroup'];
-const STEP6_DETECT_OPTGROUP = 's6-model-detect-optgroup';
+const STEP6_DETECT_OPTGROUPS = ['s6-model-detect-optgroup', 's6-model-detect26-optgroup'];
 
 /**
  * Show only the starting-model catalog for the training task now: the two
- * segmentation optgroups (YOLO11 and YOLO26) or the one detection optgroup.
+ * segmentation optgroups or the two detection optgroups (YOLO11 and YOLO26 each).
  * "Continue from a VEGA model" is a separate disclosure now and follows the
  * task through its own filter, applyStep6ContinueTaskFilter().
  * @param {'detect'|'segment'} task
@@ -5071,8 +5071,10 @@ function applyStep6TaskToModelPicker(task) {
         const g = document.getElementById(id);
         if (g) g.hidden = detect;
     });
-    const dg = document.getElementById(STEP6_DETECT_OPTGROUP);
-    if (dg) dg.hidden = !detect;
+    STEP6_DETECT_OPTGROUPS.forEach(id => {
+        const g = document.getElementById(id);
+        if (g) g.hidden = !detect;
+    });
 }
 
 // Preserve generation and size across stock detection and segmentation weights.
@@ -5107,8 +5109,9 @@ function onStep6TaskChange() {
     applyStep6TaskToModelPicker(task);
     if (sel) {
         const sibling = step6SiblingWeights(sel.value, task);
-        // Carry the chosen SIZE across the task change; a YOLO26 pick has no
-        // sibling and falls through to the catalog fallback below.
+        // Carry the chosen generation and SIZE across the task change: every
+        // YOLO11 and YOLO26 weight has a sibling of the other task in the
+        // picker. A value with no sibling falls through to the fallback below.
         if (sibling && Array.from(sel.options).some(o => o.value === sibling)) {
             sel.value = sibling;
         }

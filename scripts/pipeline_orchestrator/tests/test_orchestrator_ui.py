@@ -806,7 +806,7 @@ def test_step6_preset_reconciliation_behavioral():
     m = re.search(r"\nconst STEP6_PRESET_APPLIERS = \{[\s\S]*?\n};\n", "\n" + src + "\n")
     check(m is not None, "could not extract STEP6_PRESET_APPLIERS from orchestrator.js")
     wanted.append(m.group(0))
-    for name in ("STEP6_SEG_OPTGROUPS", "STEP6_DETECT_OPTGROUP"):
+    for name in ("STEP6_SEG_OPTGROUPS", "STEP6_DETECT_OPTGROUPS"):
         m = re.search(r"\nconst %s = .*;\n" % re.escape(name), "\n" + src + "\n")
         check(m is not None, f"could not extract const {name} from orchestrator.js")
         wanted.append(m.group(0))
@@ -1001,7 +1001,7 @@ def test_cache_bust_is_single_bump_point():
     check("orchestrator.js?v={{ asset_version }}" in tpl, "JS tag must read asset_version")
     check("style.css?v={{ asset_version }}" in tpl, "CSS tag must read asset_version")
     import app as appmod
-    check(appmod.ASSET_VERSION == "20261231-label-set-guard",
+    check(appmod.ASSET_VERSION == "20261231-yolo26-box-group",
           f"ASSET_VERSION is {appmod.ASSET_VERSION}")
 
 
@@ -1151,11 +1151,11 @@ def test_matrix_registration_passes_open_folder_fn():
 
 def test_restart_script_markers():
     sh = open(os.path.join(os.path.dirname(_ORCH), "restart_reef_point_seg.sh")).read()
-    check("orchestrator.js?v=20261231-label-set-guard" in sh, "restart script must fetch the fresh JS")
+    check("orchestrator.js?v=20261231-yolo26-box-group" in sh, "restart script must fetch the fresh JS")
     check("20260826-auto-project-name" not in sh and "20260826-annotator-notes" not in sh
           and "20260902-uniform-training" not in sh and "20260902-final-polish" not in sh,
           "stale cache-bust markers left in the restart script")
-    check("assert_html_present '20261231-label-set-guard'" in sh, "restart self-test must pin the new cache-bust")
+    check("assert_html_present '20261231-yolo26-box-group'" in sh, "restart self-test must pin the new cache-bust")
     check("assert_html_present 'Refine (model loop)'" in sh, "restart self-test must pin the renamed Refine tile label")
     check("id=\"s6-source\"" in sh, "restart self-test must check the Step 6 source select")
     check("function refreshStep6Sources" in sh, "restart self-test must check the JS refresher")
