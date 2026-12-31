@@ -220,6 +220,37 @@ def can_record_absent(seg, code):
     return True
 
 
+def labels_confirmed_absent(seg, labels):
+    """Whether a person recorded every one of these labels absent on the frame.
+
+    Used where an export covers a chosen label set (the composite): a frame
+    holding only other labels is a negative for the set when each label of
+    the set carries a signed absent answer and no mask on the frame is, or
+    could be, one of them.
+
+    Args:
+        seg: one frame record from segmentations.json.
+        labels: the label codes of the export, e.g. ['PA'].
+
+    Returns:
+        True only when labels is not empty, the frame is readable, and for
+        each label can_record_absent() holds and label_outcomes holds a
+        signed not_found answer.
+    """
+    if not isinstance(seg, dict) or not labels:
+        return False
+    outcomes = _outcomes(seg)
+    if outcomes is None or _masks(seg) is None:
+        return False
+    for code in labels:
+        record = outcomes.get(code)
+        if not isinstance(record, dict) or record.get('outcome') != ABSENT_OUTCOME:
+            return False
+        if not _is_signed(record) or not can_record_absent(seg, code):
+            return False
+    return True
+
+
 def count_left_out(statuses):
     """Count the left-out reasons among frame states, in the fixed order.
 

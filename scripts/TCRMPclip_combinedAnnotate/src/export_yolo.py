@@ -15,6 +15,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# scripts/ holds the shared _reefreview package; this file sits at
+# scripts/<app>/src/export_yolo.py in every app that copies it.
+_SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _reefreview import negatives as NEG  # noqa: E402
+
 log = logging.getLogger(__name__)
 
 
@@ -181,6 +189,8 @@ def _write_export_eml(export_dir, stats):
                 stats.get('total_classes', 0),
             )
         )
+        if stats.get('left_out_text'):
+            description += ' ' + stats['left_out_text']
         write_eml(export_dir, dataset_name, description)
     except Exception as e:
         log.warning("EML write failed for %s (non-fatal): %s", export_dir, e)
@@ -220,8 +230,16 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                   accepted mask that has no 'reviewer' yet and carried into
                   the registry rows (blank leaves masks untouched)
 
+    A frame with no mask to export is written as a negative (picture plus an
+    empty label file) only when _reefreview.negatives calls it a confirmed
+    negative: a person reviewed it and recorded every label on record absent
+    with initials and a time. Every other frame without a mask to export is
+    left out and counted by reason; its record is never rewritten here.
+
     Returns:
-        dict with export stats
+        dict with export stats; 'left_out' is {reason: count} in the fixed
+        reason order, 'left_out_total' their sum and 'left_out_text' one
+        plain sentence ('' when nothing was left out).
     """
     reviewer = str(reviewer or '').strip().upper()[:8]
     images_dir = os.path.join(export_dir, 'all_images')
@@ -235,8 +253,16 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     review_only_skipped = 0
     blocked_unlabeled = 0
     new_classes = 0
+    left_out = []
 
     for filename, seg in segmentations.items():
+        # A record that cannot be read is never exported and never reaches
+        # the registry: counted, and the export carries on.
+        status = NEG.negative_status(seg) if isinstance(seg, dict) else NEG.UNREADABLE
+        if status == NEG.UNREADABLE:
+            log.warning("Leaving out %s: its record cannot be read", filename)
+            left_out.append(status)
+            continue
         # Feed the cross-project canonical mask registry: every mask of this
         # frame (accepted AND rejected) gets a census row, keyed on its
         # content-stable uid. Runs before any skip guard below (scrapped,
@@ -290,21 +316,16 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                              for m in all_masks)
             if has_review:
                 review_only_skipped += 1
+                left_out.append(NEG.AWAITING_EXPERT)
                 continue
-            # Genuine negative: nothing found here. Export image + empty label.
+            # A negative only when a person recorded it absent; a pending,
+            # unanswered, unsigned or conflicting frame stays out.
+            if status != NEG.CONFIRMED_NEGATIVE:
+                left_out.append(status)
+                continue
 
-        # Image file (symlink or copy)
-        stem = Path(filename).stem
-        suffix = Path(filename).suffix
-        img_dest = os.path.join(images_dir, filename)
-        if not os.path.exists(img_dest):
-            if symlink:
-                os.symlink(os.path.abspath(image_path), img_dest)
-            else:
-                import shutil
-                shutil.copy2(image_path, img_dest)
-
-        # Label file
+        # Label lines first: a frame whose accepted masks give no outline
+        # must not reach the training set as an empty label file.
         label_lines = []
         for mask in accepted:
             species = mask.get('species', 'UNK')
@@ -319,6 +340,20 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
             if len(joined) >= 6:  # at least 3 points
                 label_lines.append(mask_to_yolo_line(joined, cid))
                 exported_masks += 1
+        if accepted and not label_lines:
+            log.warning("Leaving out %s: its accepted masks give no outline", filename)
+            left_out.append(NEG.UNREADABLE)
+            continue
+
+        # Image file (symlink or copy)
+        stem = Path(filename).stem
+        img_dest = os.path.join(images_dir, filename)
+        if not os.path.exists(img_dest):
+            if symlink:
+                os.symlink(os.path.abspath(image_path), img_dest)
+            else:
+                import shutil
+                shutil.copy2(image_path, img_dest)
 
         label_path = os.path.join(labels_dir, stem + '.txt')
         with open(label_path, 'w') as f:
@@ -334,13 +369,18 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     save_class_map(export_dir, class_map)
     update_data_yaml(export_dir, class_map)
 
+    left_counts = NEG.count_left_out(left_out)
+    left_total = sum(left_counts.values())
+    left_detail = ', '.join(f'{r} {n}' for r, n in left_counts.items())
+
     # Log export
     log_path = os.path.join(export_dir, 'export_log.txt')
     with open(log_path, 'a') as f:
         f.write(f'{datetime.now().isoformat()} — exported {exported_images} images, '
                 f'{exported_masks} masks, {exported_empty} negatives, '
                 f'{blocked_unlabeled} blocked-unlabeled, '
-                f'{new_classes} new classes\n')
+                f'{new_classes} new classes, '
+                f'{left_total} left out' + (f' ({left_detail})' if left_detail else '') + '\n')
 
     stats = {
         'exported_images': exported_images,
@@ -350,6 +390,9 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'blocked_unlabeled': blocked_unlabeled,
         'new_classes': new_classes,
         'total_classes': len(class_map),
+        'left_out': left_counts,
+        'left_out_total': left_total,
+        'left_out_text': NEG.left_out_sentence(left_counts),
     }
     log.info("Export complete: %s", stats)
     _write_export_eml(export_dir, stats)
