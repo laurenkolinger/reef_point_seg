@@ -16,6 +16,10 @@ Inputs:  list   --root     the inprocess folder (default: the module's own)
                 --out      the decisions file to write (never overwritten)
                 --carry    an earlier decisions file whose decisions are kept
                            for records whose evidence has not changed
+                --predictions  an evaluation's predictions.json (repeatable;
+                           default: every one under --root); the strongest
+                           prediction of a row's labels orders the review and
+                           fills model_hint, never a proposal
          status --decisions  a decisions file
          apply  --decisions  an edited decisions file
                 --source   a project folder (run_*), its export folder, or a
@@ -41,6 +45,8 @@ states the frame holds none of the asked labels).
 """
 import argparse
 import csv
+import glob
+import json
 import hashlib
 import importlib.util
 import io
@@ -75,7 +81,7 @@ KINDS = {
     'test_project_in_set': ((KEEP, EXCLUDE), 'image'),
 }
 KIND_ORDER = list(KINDS)
-DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'evidence', 'choices',
+DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'evidence', 'model_hint', 'choices',
                    'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note']
 PERSON_FIELDS = ('decision', 'relabel_to', 'decided_by', 'decided_at', 'note')
 PROPOSED_PREFIX = 'proposed: '
@@ -92,6 +98,11 @@ DECISIONS_COPY = 'decisions.csv'
 COMPOSITE_DIRNAME = '_composite'
 EXPORT_YOLO = os.path.join(SCRIPTS_DIR, 'TCRMPclip_editMasks', 'src', 'export_yolo.py')
 EXIT_UNDECIDED, EXIT_REFUSED = 1, 2
+# Where the evaluation step keeps a model's predictions on a held-out split,
+# beside the metrics.json that names its classes.
+PREDICTION_GLOBS = (os.path.join('run_*', 'step7_evaluateModel', '*', 'val_run', 'predictions.json'),
+                    os.path.join('_models', '_eval', '*', 'val_run', 'predictions.json'))
+MAX_PREDICTION_BYTES = 512 * 1024 * 1024
 
 
 class DecisionError(ValueError):
@@ -261,6 +272,83 @@ def _sha_file(path):
         for chunk in iter(lambda: fh.read(1 << 20), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+# ---------------------------------------------------------------- model predictions
+class Hints:
+    """The strongest prediction of each label on each image, over the
+    evaluation predictions read: it orders the review and never decides it.
+
+    Attributes:
+        best: {image stem: {label code: (score, model run name)}}.
+        read: the prediction files read; skipped: [(file, why)] for files left out.
+    """
+
+    def __init__(self):
+        self.best, self.read, self.skipped = {}, [], []
+
+    def add_file(self, path):
+        """Read one predictions.json and the class names in ../metrics.json; a file
+        that cannot be read is recorded in skipped and nothing of it is used."""
+        try:
+            names, detections = _read_predictions(path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.skipped.append((path, str(e)))
+            return
+        run = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        offset = 1 if max((d['category_id'] for d in detections), default=0) == len(names) else 0
+        for d in detections:
+            code = names.get(d['category_id'] - offset)
+            if code is None:
+                continue
+            per = self.best.setdefault(str(d['image_id']), {})
+            if d['score'] > per.get(code, (-1.0, ''))[0]:
+                per[code] = (d['score'], run)
+        self.read.append(path)
+
+    def for_row(self, image, codes):
+        """(strongest score over codes or -1, the hint in words) for one image."""
+        per = self.best.get(os.path.splitext(image)[0], {})
+        found = sorted(((per[c][0], c, per[c][1]) for c in codes if c in per), reverse=True)
+        if not found:
+            return -1.0, ''
+        return found[0][0], '; '.join(f"{c} {sc:.2f} ({run})" for sc, c, run in found)
+
+
+def _read_predictions(path):
+    """({class index: code}, [detections]) of an evaluation predictions file.
+
+    Raises:
+        ValueError: too large, not a list of detections, or no class names beside it.
+    """
+    if os.path.getsize(path) > MAX_PREDICTION_BYTES:
+        raise ValueError(f"larger than {MAX_PREDICTION_BYTES} bytes")
+    metrics = os.path.join(os.path.dirname(os.path.dirname(path)), 'metrics.json')
+    with open(metrics, encoding='utf-8') as fh:
+        raw = json.load(fh)['metrics']['class_names']
+    names = {int(k): str(v) for k, v in (raw.items() if isinstance(raw, dict) else enumerate(raw))}
+    with open(path, encoding='utf-8') as fh:
+        data = json.load(fh)
+    if not isinstance(data, list):
+        raise ValueError('not a list of detections')
+    out = [d for d in data if isinstance(d, dict) and isinstance(d.get('category_id'), int)
+           and isinstance(d.get('score'), (int, float)) and d.get('image_id') is not None]
+    if max((d['category_id'] for d in out), default=0) > len(names):
+        raise ValueError('a category beyond the class names of its metrics.json')
+    return names, out
+
+
+def find_predictions(root):
+    """Every evaluation predictions.json under root, sorted."""
+    return sorted(p for pattern in PREDICTION_GLOBS for p in glob.glob(os.path.join(root, pattern)))
+
+
+def read_hints(paths):
+    """Hints over the given prediction files."""
+    hints = Hints()
+    for path in paths:
+        hints.add_file(path)
+    return hints
 
 
 # ---------------------------------------------------------------- label lines
@@ -528,7 +616,7 @@ def run_integrity(root):
     return CPI.run_checks(CPI.Config(root=root)).findings
 
 
-def list_records(root, owner=None, only=None, findings=None):
+def list_records(root, owner=None, only=None, findings=None, hints=None):
     """Every questionable record of the owner's projects and of every training set.
 
     Args:
@@ -536,9 +624,15 @@ def list_records(root, owner=None, only=None, findings=None):
         owner: the annotator's initials (two to four letters); ignored with only.
         only: list this one scope (a project id or a set name) and nothing else.
         findings: the integrity checker's findings, or None to run it.
+        hints: Hints from model predictions, or None to read every evaluation's
+            predictions under root (find_predictions).
 
     Returns:
-        Rows (dicts with DECISION_FIELDS), sorted by scope, kind, image, label.
+        Rows (dicts with DECISION_FIELDS), sorted by scope and kind, then by the
+        strongest prediction of the row's labels on its image (highest first, so
+        a likely missed colony is looked at first), then image and label. The
+        prediction orders the review and fills model_hint; it never changes a
+        proposal or the evidence.
 
     Raises:
         DecisionError: root is not a folder, or owner is not initials.
@@ -549,15 +643,19 @@ def list_records(root, owner=None, only=None, findings=None):
         raise DecisionError(f"The owner {owner!r} is not two to four letters, so nothing was listed.")
     sources, index = gather_sources(root, owner, only)
     findings = run_integrity(root) if findings is None else findings
-    rows, seen = [], Counter()
+    hints = read_hints(find_predictions(root)) if hints is None else hints
+    rows, seen, order = [], Counter(), {}
     for src in sources:
         for row in source_records(src, index, findings):
             seen[row['record_id']] += 1
             if seen[row['record_id']] > 1:
                 row['record_id'] += f"-{seen[row['record_id']]}"
+            codes = [row['label']] if row['label'] else src.labels
+            score, row['model_hint'] = hints.for_row(row['image'], codes) if row['image'] else (-1.0, '')
+            order[row['record_id']] = -score
             rows.append(row)
-    return sorted(rows, key=lambda r: (r['scope'], KIND_ORDER.index(r['kind']), r['image'], r['label'],
-                                       r['record_id']))
+    return sorted(rows, key=lambda r: (r['scope'], KIND_ORDER.index(r['kind']), order[r['record_id']],
+                                       r['image'], r['label'], r['record_id']))
 
 
 def carry_decisions(new_rows, old_rows):
@@ -746,7 +844,7 @@ def _check_decided(rows, src, path):
 
 def _check_unchanged(rows, src, root):
     """Refuse when the source's records today differ from those the file decided."""
-    now = {r['record_id']: r['evidence'] for r in list_records(root, only=src.scope)}
+    now = {r['record_id']: r['evidence'] for r in list_records(root, only=src.scope, hints=Hints())}
     then = {r['record_id']: r['evidence'] for r in rows if r['scope'] == src.scope}
     new = sorted(set(now) - set(then))
     gone = sorted(set(then) - set(now))
@@ -909,13 +1007,16 @@ def _step(n, text):
 
 
 def cmd_list(args):
-    rows = list_records(args.root, owner=args.owner)
-    _step(1, f"{_plural(len({r['scope'] for r in rows}), 'source')} read under {args.root}")
+    hints = read_hints(args.predictions if args.predictions else find_predictions(args.root))
+    _step(1, f"{_plural(len(hints.read), 'prediction file')} read to order the review"
+             + ''.join(f"; left out {path}: {why}" for path, why in hints.skipped))
+    rows = list_records(args.root, owner=args.owner, hints=hints)
+    _step(2, f"{_plural(len({r['scope'] for r in rows}), 'source')} read under {args.root}")
     if args.carry:
         rows = carry_decisions(rows, read_decisions(args.carry))
     path = write_decisions(args.out, rows)
     by_kind = Counter(r['kind'] for r in rows)
-    _step(2, f"{_plural(len(rows), 'record')} listed: "
+    _step(3, f"{_plural(len(rows), 'record')} listed: "
              + ', '.join(f"{k} {by_kind[k]}" for k in KIND_ORDER if by_kind[k]))
     decided = sum(1 for r in rows if r['decision'])
     print(f"{path}: {_plural(len(rows), 'record')}, {decided} carried with a decision, "
@@ -951,6 +1052,8 @@ def main(argv=None):
     p.add_argument('--owner', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--carry')
+    p.add_argument('--predictions', action='append',
+                   help='An evaluation predictions.json to order the review by (default: every one under --root).')
     p = sub.add_parser('status', help='Count the decided and undecided records of a decisions file.')
     p.add_argument('--decisions', required=True)
     p = sub.add_parser('apply', help='Apply a decisions file to a new release folder.')

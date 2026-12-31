@@ -392,6 +392,44 @@ def test_command_line_end_to_end():
           f"apply of the undecided list refuses with exit 2: {bad.stderr[-300:]}")
 
 
+def _eval(root, name, detections, names=('PA',), raw=None):
+    """A stand-in evaluation folder under _models/_eval with its predictions and metrics."""
+    d = os.path.join(root, '_models', '_eval', name, 'val_run')
+    os.makedirs(d)
+    with open(os.path.join(d, 'predictions.json'), 'w') as fh:
+        fh.write(raw if raw is not None else json.dumps(detections))
+    with open(os.path.join(os.path.dirname(d), 'metrics.json'), 'w') as fh:
+        json.dump({'metrics': {'class_names': {str(i): c for i, c in enumerate(names)}}}, fh)
+
+
+def test_model_predictions_order_the_review_and_never_decide_it():
+    Q = _qr()
+    root = tmpdir('a06_pred_')
+    unsigned = {'masks': [], 'reviewed': True}
+    make_project(root, 'run_26-12-02_AT', {f'{n}.jpg': (dict(unsigned), '') for n in ('A', 'B', 'C')},
+                 class_map={'PA': 0})
+    plain = listed(root)
+    _eval(root, 'eval_one', [{'image_id': 'B', 'category_id': 1, 'score': 0.95},
+                             {'image_id': 'C', 'category_id': 1, 'score': 0.40},
+                             {'image_id': 'C', 'category_id': 1, 'score': 0.10}])
+    _eval(root, 'eval_broken', [], raw='{not json')
+    rows = listed(root)
+    negs = [r['image'] for r in rows if r['kind'] == 'unrecorded_negative']
+    check(negs == ['B.jpg', 'C.jpg', 'A.jpg'], f"the strongest prediction comes first, unpredicted last: {negs}")
+    b = [r for r in rows if r['image'] == 'B.jpg'][0]
+    check('PA 0.95' in b['model_hint'] and 'eval_one' in b['model_hint'], f"the hint names the score and the model: {b}")
+    strip = lambda rs: sorted((r['record_id'], r['evidence'], r['proposed'], r['reason']) for r in rs)  # noqa: E731
+    check(strip(rows) == strip(plain), "predictions change neither the evidence nor any proposal")
+    hints = Q.read_hints(Q.find_predictions(root))
+    check(len(hints.read) == 1 and len(hints.skipped) == 1 and 'eval_broken' in hints.skipped[0][0],
+          f"a broken predictions file is left out and named: {hints.read} {hints.skipped}")
+    out = os.path.join(tmpdir('a06_pred_out_'), 'd.csv')
+    r = subprocess.run([PY, '-B', SCRIPT, 'list', '--root', root, '--owner', 'AT', '--out', out],
+                       capture_output=True, text=True)
+    check(r.returncode == 0 and 'left out' in r.stderr and 'eval_broken' in r.stderr,
+          f"the command line says which prediction file it left out: {r.stderr[-400:]}")
+
+
 # ---------------------------------------------------------------- apply refusals
 def _write(rows, d, name='decisions.csv'):
     Q = _qr()
