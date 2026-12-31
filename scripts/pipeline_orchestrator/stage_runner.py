@@ -253,6 +253,10 @@ class StageRunner:
         # It answers None to spawn, or a refusal dict to spawn nothing (the
         # orchestrator writes a Start's settings here, see _accept_spawn).
         self.before_spawn = None
+        # The owner's spawn hook: called with the runner key and the child's
+        # pid right after Popen returns, so the owner can mark the launch
+        # accepted the moment the process exists (see _spawned).
+        self.after_spawn = None
 
         # GPU right-of-way: which runner keys touch a graphics card, and at
         # what tier, read once from module.yaml's gpu.stages block (see
@@ -473,6 +477,21 @@ class StageRunner:
             self._gpu_apply_override.pop(step, None)
         return refusal
 
+    def _spawned(self, step, pid):
+        """Tell the owner's spawn hook that `step`'s process now exists.
+
+        A hook that raises is reported on stderr and changes nothing: the
+        process already runs.
+        """
+        hook = self.after_spawn
+        if hook is None:
+            return
+        try:
+            hook(step, pid)
+        except Exception as exc:  # noqa: BLE001 - the process exists either way
+            print(f"[stage_runner] warning: the spawn hook for step {step} (pid {pid}) "
+                  f"raised: {exc}", file=sys.stderr)
+
     def _signal_handler(self, signum, frame):
         self.kill_all()
         sys.exit(0)
@@ -532,6 +551,7 @@ class StageRunner:
             text=True,
             start_new_session=True,
         )
+        self._spawned(step, proc.pid)
         self._gpu_claim_after_spawn(step, proc.pid)
 
         with self._lock:
@@ -578,6 +598,7 @@ class StageRunner:
             text=True,
             start_new_session=True,
         )
+        self._spawned(step, proc.pid)
         if not cpu_route:
             self._gpu_claim_after_spawn(step, proc.pid)
 

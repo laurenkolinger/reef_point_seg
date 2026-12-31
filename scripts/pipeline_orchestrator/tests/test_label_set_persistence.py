@@ -1909,6 +1909,31 @@ def test_dataset_swap_undo_whose_build_removal_fails_keeps_the_dataset():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_spawn_marks_the_record_accepted_at_once():
+    """The moment the process exists, the Start's record is marked accepted, so a stop then undoes nothing."""
+    client, project_dir = make_project()
+    seen = {}
+    real_claim = appmod.runner._gpu_claim_after_spawn
+
+    def after_spawn(step, pid):
+        """Read the records right after the spawn, as a stop there would leave them."""
+        seen["records"] = [os.path.basename(p) for p in pm.rollback_record_paths(project_dir)]
+        return real_claim(step, pid)
+    try:
+        appmod.runner._gpu_claim_after_spawn = after_spawn
+        r = _with_screening(lambda: _with_popen(lambda *a, **k: _FakeProcess(),
+                                                lambda: _start_with_new_labels(client)))
+        check(r.status_code == 200, f"accepted (got {r.status_code} {r.get_json()})")
+        records = seen.get("records") or []
+        check(len(records) == 1 and records[0].endswith(pm.ROLLBACK_ACCEPTED_SUFFIX),
+              f"the record was marked accepted at the spawn ({records})")
+        check(not pm.rollback_record_paths(project_dir), "and removed once the Start was answered")
+    finally:
+        appmod.runner._gpu_claim_after_spawn = real_claim
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
 def main():
     """Run every test, print a summary and return the process exit code."""
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]

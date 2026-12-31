@@ -683,11 +683,15 @@ KILL_MID_SWAP = "mid-swap"
 
 
 def _killed_train(run_dir, mode):
-    """Child process: open the project, press Train with new settings, die as mode says."""
+    """Child process: hold the project open as saved, press Train with new settings, die as mode says.
+
+    The project is read as saved, not reconciled by an open (which rewrites
+    the file), so the bytes before the press are the parent's.
+    """
+    state = appmod.pm.read_project_file(run_dir)
+    state["project_dir"] = os.path.abspath(run_dir)
+    appmod.current_project = state
     client = appmod.create_app().test_client()
-    r = client.post("/api/project/open", json={"project_dir": run_dir})
-    if r.status_code != 200:
-        os._exit(2)
 
     def accept_then_die(step, *args, **kwargs):
         """Pass the acceptance the runner asks for, then die before the spawn."""

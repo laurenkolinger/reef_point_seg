@@ -70,6 +70,7 @@ import random
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -435,22 +436,39 @@ def _swap_into_place(tmp_dir: str, final: str) -> None:
     retire_previous_dataset(swap_in_staged_dataset(tmp_dir, final), final)
 
 
-def swap_in_staged_dataset(tmp_dir: str, final: str) -> str:
+def aside_folder_for(final: str) -> str:
+    """A fresh, unused path beside ``final`` for its previous dataset during a swap.
+
+    Named with _OLD_DIR_PREFIX, the time in nanoseconds and the process id,
+    so a caller can record where the previous dataset will go before the
+    swap moves it there. Nothing is made.
+    """
+    parent = os.path.dirname(os.path.abspath(final)) or "."
+    return os.path.join(parent, f"{_OLD_DIR_PREFIX}{time.time_ns()}_{os.getpid()}")
+
+
+def swap_in_staged_dataset(tmp_dir: str, final: str, aside: str = "") -> str:
     """Move a staged build into ``final``, keeping the previous dataset whole aside.
 
     The first half of a swap: the previous dataset at ``final`` (if any) is
-    renamed into a fresh .dataset_old_ folder beside it, then the build is
-    renamed into ``final``. Nothing is copied or removed, so
-    restore_previous_dataset can put the earlier folder back exactly (the
-    same files, the same inodes) and retire_previous_dataset can retire it.
+    renamed into a .dataset_old_ folder beside it (``aside`` when given, made
+    here; a fresh one otherwise), then the build is renamed into ``final``.
+    Nothing is copied or removed, so the earlier folder can be put back
+    exactly (the same files, the same inodes; project_manager's
+    undo_prepared_changes does) and retire_previous_dataset can retire it.
     Parameters: tmp_dir, the staged build (stage_detect_dataset); final, the
-    dataset folder. Returns the .dataset_old_ folder holding the previous
-    dataset, or "" when there was none. Raises OSError naming the paths when
-    a rename fails; the previous dataset is then put back.
+    dataset folder; aside, the folder for the previous dataset
+    (aside_folder_for). Returns the folder holding the previous dataset, or
+    "" when there was none. Raises OSError naming the paths when a rename
+    fails; the previous dataset is then put back.
     """
     old_dir = ""
     if os.path.isdir(final):
-        old_dir = _make_build_dir(final, _OLD_DIR_PREFIX)
+        if aside:
+            os.mkdir(aside)
+            old_dir = aside
+        else:
+            old_dir = _make_build_dir(final, _OLD_DIR_PREFIX)
         try:
             os.rename(final, os.path.join(old_dir, "dataset"))
         except OSError as e:
@@ -484,27 +502,6 @@ def retire_previous_dataset(old_dir: str, final: str) -> None:
         raise type(e)(f"the new dataset is in place at {final}, but its previous copy could "
                       f"not be removed from {old_dir}: {e.strerror or e}; delete that folder "
                       "by hand") from e
-
-
-def restore_previous_dataset(final: str, old_dir: str) -> None:
-    """Undo swap_in_staged_dataset: the build leaves ``final``, the previous dataset returns.
-
-    For a launch refused after the swap (its process never started). The
-    build moved into ``final`` was made by that launch and never used, so it
-    is removed, as a build that fails is removed; the previous dataset is
-    renamed back, the same files with the same inodes, and ``old_dir`` is
-    removed. Parameters: final, the dataset folder; old_dir, what
-    swap_in_staged_dataset returned ("" when there was no previous dataset).
-    Returns None. Raises OSError naming the paths when a step fails.
-    """
-    if os.path.isdir(final) and not os.path.islink(final):
-        discard = _make_build_dir(final, _BUILD_DIR_PREFIX)
-        os.rename(final, os.path.join(discard, "dataset"))
-        shutil.rmtree(discard)
-    if not old_dir:
-        return
-    os.rename(os.path.join(old_dir, "dataset"), final)
-    os.rmdir(old_dir)
 
 
 def discard_staged_dataset(tmp_dir: str) -> None:
