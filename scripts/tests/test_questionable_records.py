@@ -549,6 +549,52 @@ def test_a_decision_is_bound_to_its_image_label_and_kind():
           "a sheet sorted with every column together builds the same release")
 
 
+SS_POLY = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+SS = '1 0.500000 0.500000 0.800000 0.500000 0.800000 0.800000'
+
+
+def _two_label_project(prefix):
+    """A project asking PA and SS: three frames with a PA conflict and one clean."""
+    def masks(*codes):
+        return [{**_mask(c, poly=SS_POLY if c == 'SS' else None), 'id': n + 1} for n, c in enumerate(codes)]
+    frames = {
+        'C2.jpg': ({'masks': masks('PA'), 'reviewed': True, 'label_outcomes': _absent('PA')}, PA + '\n'),
+        'C3.jpg': ({'masks': masks('PA'), 'reviewed': True,
+                    'label_outcomes': {**_absent('PA'), **_absent('SS')}}, PA + '\n'),
+        'C4.jpg': ({'masks': masks('PA', 'SS'), 'reviewed': True, 'label_outcomes': _absent('PA')},
+                   PA + '\n' + SS + '\n'),
+        'K2.jpg': ({'masks': masks('PA', 'SS'), 'reviewed': True}, PA + '\n' + SS + '\n'),
+    }
+    root = tmpdir(prefix)
+    proj = make_project(root, 'run_26-12-01_AT', frames, labels=('PA', 'SS'), class_map={'PA': 0, 'SS': 1})
+    return root, os.path.join(proj, 'step4test_combinedAnnotate')
+
+
+def test_a_label_recorded_absent_changes_only_that_label():
+    """D2: record_as_negative on one label of a conflict drops only that
+    label's outlines; a frame it would leave empty stays a negative only when
+    every other asked label is signed absent, and is excluded otherwise."""
+    Q = _qr()
+    import _export_release as R
+    root, src = _two_label_project('a06_two_')
+    rows = decide_to_build(Q.list_records(root, owner='AT'),
+                           {('conflict', f, 'PA'): 'record_as_negative' for f in ('C2.jpg', 'C3.jpg', 'C4.jpg')})
+    check(len(by(rows, 'conflict')) == 3, f"three conflicts are listed: {[r['image'] for r in by(rows, 'conflict')]}")
+    d = tmpdir('a06_two_out_')
+    out = os.path.join(d, 'release')
+    Q.apply_decisions(_write(rows, d), src, out)
+    rel = R.read_release(out)
+    why = rel.get('excluded', {}).get('C2.jpg', '')
+    check('C2.jpg' not in rel['images'] and 'SS' in why and 'absent' in why,
+          f"C2 (SS never answered) is excluded, saying SS was not recorded absent: {rel.get('excluded')}")
+    with open(os.path.join(out, 'all_labels', 'C3.txt')) as fh:
+        check(fh.read() == '', "C3 (SS signed absent) stays as a negative")
+    with open(os.path.join(out, 'all_labels', 'C4.txt')) as fh:
+        check(fh.read() == SS + '\n', "C4 loses only its PA outline and keeps its SS outline as recorded")
+    with open(os.path.join(out, 'all_labels', 'K2.txt')) as fh:
+        check(fh.read() == PA + '\n' + SS + '\n', "K2, with no record, is unchanged")
+
+
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
     root, proj = stand_in('a06_hostile_')
     src = os.path.join(proj, 'step4test_combinedAnnotate')
