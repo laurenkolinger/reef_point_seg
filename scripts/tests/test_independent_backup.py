@@ -798,6 +798,22 @@ def test_restore_rewrites_paths_and_vega_opens_it():
         make_writable(bk)
 
 
+def test_restore_rewrites_a_named_outside_file():
+    with fixture() as (tmp, inprocess, target):
+        outside = tmp / 'drive' / 'hopper' / 'all_points.csv'
+        write(inprocess / 'run_A_AT' / 'step3_chooseImages' / 'reserve_frames.csv', f'frame,path\nf9,{outside}\n')
+        run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
+        bk = only_backup(target)
+        into = tmp / 'elsewhere'
+        code, text = run(['restore-check', str(bk), '--into', str(into)])
+        result = json.loads((into / 'RESTORE_CHECK.json').read_text())
+        csv_text = (into / 'inprocess' / 'run_A_AT' / 'step3_chooseImages' / 'reserve_frames.csv').read_text()
+        check(f'{into}/_external{outside}' in csv_text, 'a file copied under _external is named at its restored copy')
+        check(code == B.EXIT_OK and result['text_files_naming_sources_after'] == 0,
+              f'the restored copy of an outside file is not counted as naming the original (exit {code})')
+        make_writable(bk)
+
+
 def test_restore_refusals():
     with fixture() as (tmp, inprocess, target):
         run(backup_args(inprocess, target, tmp, '--run'))

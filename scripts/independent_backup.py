@@ -1573,16 +1573,23 @@ def rewrite_paths(into: Path, pairs: list) -> tuple[int, int, list]:
     return files, paths, findings
 
 
-def text_references(folder: Path, needles: list) -> int:
-    """Count the record files (REWRITE_SUFFIXES) under folder whose text names one of needles."""
+def text_references(folder: Path, needles: list, restored: list = ()) -> int:
+    """Count the record files (REWRITE_SUFFIXES) under folder whose text names one of needles.
+
+    restored: folders of the restored copy (bytes); they are struck out first,
+    because a copy under _external/<original path> ends with its original path.
+    """
     encoded = [os.fsencode(n) for n in needles if n]
     if not encoded:
         return 0
+    strike = re.compile(b'|'.join(re.escape(r) for r in sorted(set(restored), key=len, reverse=True))) if restored else None
     hits = 0
     for full in text_files(folder):
         if full.stat().st_size > REWRITE_MAX_BYTES:
             continue
         data = full.read_bytes()
+        if strike is not None:
+            data = strike.sub(b'', data)
         hits += any(n in data for n in encoded)
     return hits
 
@@ -1711,10 +1718,11 @@ def run_restore_check(args) -> int:
                     outside.append(str(path.relative_to(into)))
             except (OSError, RuntimeError):
                 outside.append(str(path.relative_to(into)))
-    drive_after = text_references(into, [str(VICARIUS_DRIVE)])
+    drive_after = text_references(into, [str(VICARIUS_DRIVE)], [new for _, new in done['pairs']])
     vega = open_with_vega(into, meta)
     mismatches += [f'VEGA\'s reader: {e}' for e in vega['errors']]
-    sources_after = text_references(into, [os.fsdecode(old) for old, _ in done['pairs']])
+    sources_after = text_references(into, [os.fsdecode(old) for old, _ in done['pairs']],
+                                    [new for _, new in done['pairs']])
     if sources_after:
         mismatches.append(f'{sources_after} restored record file(s) still name an original folder')
     result = {'backup': str(backup), 'restored_into': str(into), 'checked': now_ast().strftime(TEXT_TIME),
