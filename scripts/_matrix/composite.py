@@ -52,7 +52,7 @@ if _PKG_SCRIPTS not in sys.path:
     sys.path.insert(0, _PKG_SCRIPTS)
 
 from _reefreview import negatives as NEG  # noqa: E402
-from _export_release import LocalLock, exchange, names_on_disk, training_view, write_release  # noqa: E402
+from _export_release import LocalLock, exchange, names_on_disk, recorded_stems, write_release  # noqa: E402
 from _superseded import SUPERSEDED_DIR_NAME, stamp_now, supersede  # noqa: E402
 from _reefreview.clock import now_ast  # noqa: E402
 from _reefreview.eml_writer import write_eml  # noqa: E402
@@ -1155,12 +1155,11 @@ def _ranked(counts):
 
 
 def _set_before(out_dir, old_negatives):
-    """(every stem the set holds now, its negatives among them) for the account."""
-    try:
-        names = training_view(out_dir).names
-    except (OSError, ValueError):
-        names = names_on_disk(out_dir)
-    stems = {os.path.splitext(n)[0] for n in names}
+    """(every stem the set holds now, its negatives among them) for the account,
+    counted as the set's record lists them with no test that each file is
+    still there: an image whose file has gone since the build is one of the
+    set's images now, and the account drops it for its missing file."""
+    stems = recorded_stems(out_dir)
     return stems, {x for x in old_negatives if x in stems}
 
 

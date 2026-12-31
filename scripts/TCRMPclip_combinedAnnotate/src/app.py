@@ -39,7 +39,7 @@ from mask_ops import (
     strip_review_tag,
 )
 from export_yolo import load_class_map, save_class_map, export_batch, update_data_yaml, NEG
-from _export_release import ExportAttempt, failure_sentence  # noqa: E402
+from _export_release import ExportAttempt, failure_sentence, gone_images  # noqa: E402
 from render_overlay import render_segmentation_overlays
 from provenance import (compute_label_outcomes, ast_now, frames_with_ledger_drift,
                         read_prior_screening, write_provenance_frames)
@@ -1200,10 +1200,16 @@ def reconcile_export(export_dir, manifest_entries):
     on_disk = _read_export_manifest(export_dir)
     rows = list(on_disk.values()) if on_disk else list(manifest_entries)
 
-    imgs = os.listdir(os.path.join(export_dir, 'all_images')) \
+    # An earlier export's link whose file has gone is no image on disk: the
+    # publish leaves it out of the release, names it on the page and sets its
+    # row to image_missing, so it is counted neither among the images nor
+    # among the exported rows here.
+    gone = set(gone_images(export_dir))
+    imgs = [n for n in os.listdir(os.path.join(export_dir, 'all_images')) if n not in gone] \
         if os.path.isdir(os.path.join(export_dir, 'all_images')) else []
     exported = [e for e in rows
-                if e['outcome'] in ('exported_with_masks', 'exported_empty')]
+                if e['outcome'] in ('exported_with_masks', 'exported_empty')
+                and e.get('image_file') not in gone]
     for e in exported:
         lp = os.path.join(export_dir, 'all_labels', e['label_file'])
         assert os.path.exists(lp), f"routed frame {e['basename']} missing label file {lp}"
@@ -4826,6 +4832,16 @@ def do_export():
             seg.pop('image_missing_at', None)
             _stamp_provenance(seg, fn)
             _mark_dirty(filename=fn)
+        # An earlier export's image whose file has gone is out of the release:
+        # its exported mark is cleared and the dated mark says since when, so
+        # it returns to the queue once its file is back.
+        for fn in attempt.files_gone:
+            seg = _find_segmentation(fn)
+            if not seg:
+                continue
+            seg['exported'] = False
+            seg['image_missing_at'] = seg.get('image_missing_at') or ast_now()
+            _mark_dirty(filename=fn)
 
     # Marked here, before this route's own flush_all(), not left to
     # @_dirty_on_success: that decorator fires AFTER the route returns, which
@@ -4872,6 +4888,8 @@ def do_export():
 
     out = {'ok': True, **stats,
            'recovered': attempt.notice,
+           'files_gone': attempt.files_gone,
+           'files_gone_sentence': attempt.files_gone_sentence,
            'image_missing': sum(1 for e in manifest_entries if e['outcome'] == 'image_missing'),
            'image_missing_total': _count_image_missing(session['segmentations'])}
     if review_stats:

@@ -6878,17 +6878,36 @@ async function doExport() {
   const res = await fetch('/api/export_batch', { method: 'POST' });
   const data = await res.json();
 
-  if (!data.ok) { setStatus('Export failed'); return; }
+  // A stopped export answers one sentence: what stopped it and what to do.
+  if (!data.ok) { setStatus(data.error || 'Export failed'); return; }
 
+  // Images an earlier export linked whose files are gone are said once, in
+  // their own sentence below; this line counts only the other missing images.
+  const otherMissing = Math.max(0, (data.image_missing_total || 0) - (data.files_gone || []).length);
   document.getElementById('export-summary').innerHTML = `
     Images: ${data.exported_images}<br>
     Masks: ${data.exported_masks}<br>
     New classes: ${data.new_classes}<br>
     Total classes: ${data.total_classes}
     ${data.blocked_unlabeled ? `<br><span style="color:var(--error)">Blocked (no species): ${data.blocked_unlabeled}, nothing was dropped silently, label and re-export.</span>` : ''}
-    ${data.image_missing_total ? `<br><span style="color:var(--error)">Image file missing: ${data.image_missing_total} frame(s) not exported. They return to the queue when the file is back.</span>` : ''}
+    ${otherMissing ? `<br><span style="color:var(--error)">Image file missing: ${otherMissing} frame(s) not exported. They return to the queue when the file is back.</span>` : ''}
     ${data.left_out_total ? `<br><span style="color:var(--error)">${data.left_out_heading}<br>${(data.left_out_lines || []).join('<br>')}<br>${(data.left_out || {}).awaiting_expert ? 'Frames waiting for an expert ID go to the expert; the others stay in the queue.' : 'They stay in the queue.'}</span>` : ''}
   `;
+  // An earlier export's image whose file is gone: one sentence with the count,
+  // the first name, where it was and what to do. Set as text, since it carries
+  // a path, with a break opportunity after each slash of that path.
+  if (data.files_gone_sentence) {
+    const gone = document.createElement('span');
+    gone.id = 'export-files-gone';
+    gone.style.color = 'var(--error)';
+    data.files_gone_sentence.split(/(?<=\/)/).forEach(part => {
+      gone.appendChild(document.createTextNode(part));
+      if (part.endsWith('/')) gone.appendChild(document.createElement('wbr'));
+    });
+    const summary = document.getElementById('export-summary');
+    summary.appendChild(document.createElement('br'));
+    summary.appendChild(gone);
+  }
 
   // Last-batch detection: ask the backend whether any review batches remain
   // (export_batch already rebuilt the review list). batches_remaining > 0 means

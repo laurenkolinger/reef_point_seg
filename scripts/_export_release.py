@@ -68,6 +68,12 @@ EXPORTED_OUTCOMES = ('exported_with_masks', 'exported_empty')
 COMPOSITE_MANIFEST = 'composite_manifest.csv'
 COMPOSITE_JSON = 'composite.json'
 EXPORT_MANIFEST = 'export_manifest.csv'
+# The reason release.json gives for an image it leaves out because the file
+# an earlier export linked has gone, in the form of the export manifest's
+# left_out_<reason> outcomes.
+LEFT_OUT_FILE_GONE = 'left_out_file_gone'
+# The outcome an export manifest row takes once its image file is gone.
+IMAGE_MISSING = 'image_missing'
 
 LOCK_HOME = os.path.join('~', '.local', 'state', 'vicarius', 'reef_point_seg', 'export_locks')
 
@@ -88,6 +94,11 @@ class HardLinkRefused(ReleaseError):
     """The disk holding an export refuses the hard links every export uses."""
 
 
+class ImageFolderGone(ReleaseError):
+    """Every image an export would publish is a link to a file that has gone,
+    where the last release held images; the message names the folder to put back."""
+
+
 # Errors link() gives on a disk, or across disks, that cannot hold a hard link.
 _NO_HARD_LINK_ERRNOS = frozenset({errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
 
@@ -101,7 +112,7 @@ def failure_sentence(e):
         HardLinkRefused's own plain sentence, or for any other error the
         sentence that the last complete export is unchanged, then the error.
     """
-    if isinstance(e, HardLinkRefused):
+    if isinstance(e, (HardLinkRefused, ImageFolderGone)):
         return str(e)
     return ("The export stopped before it was published, so the last complete export is unchanged "
             f"and no frame was marked exported: {e}")
@@ -352,6 +363,80 @@ def gone_links(folder, names):
     return sorted(gone)
 
 
+def gone_images(folder):
+    """Sorted names in folder/all_images that are symbolic links to a file that
+    has gone (an earlier export's image whose file was moved or removed)."""
+    images = os.path.join(folder, 'all_images')
+    if not os.path.isdir(images):
+        return []
+    return sorted(n for n in os.listdir(images)
+                  if os.path.islink(os.path.join(images, n)) and not is_there(os.path.join(images, n)))
+
+
+def link_target(path):
+    """The absolute path a symbolic link at path points at, or path itself
+    when it is not a link."""
+    if not os.path.islink(path):
+        return path
+    return os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
+
+
+def files_gone_sentence(folder, gone):
+    """The one sentence an annotator page shows for images an export left out
+    because their files are gone: the count, the first name, where it was,
+    and what to do."""
+    first = gone[0]
+    where = link_target(os.path.join(folder, 'all_images', first))
+    if len(gone) == 1:
+        return (f"1 image is left out of this export because its file is gone: {first}, which was at "
+                f"{where}; put the file back there and it returns to the review queue for the next export.")
+    return (f"{len(gone)} images are left out of this export because their files are gone, the first "
+            f"{first}, which was at {where}; put the files back where they were and they return to the "
+            f"review queue for the next export.")
+
+
+def _folder_gone_sentence(folder, gone):
+    """The refusal when every image an export would publish has gone."""
+    where = link_target(os.path.join(folder, 'all_images', gone[0]))
+    return (f"The export stopped because the image folder cannot be found: every image it would publish "
+            f"is a link to a file that is gone ({_count(len(gone), 'image')}, the first {gone[0]}, which was "
+            f"at {where}), so nothing changed: the last complete export is unchanged and no image was "
+            f"marked exported; put the image folder back at {os.path.dirname(where)} and export again.")
+
+
+def mark_manifest_missing(folder, gone):
+    """Rewrite folder/export_manifest.csv so each exported row whose image is
+    in gone reads image_missing, with no image or label file; written by
+    rename, so a reader sees the old file or the new one, never half of it.
+
+    Raises:
+        OSError: the manifest cannot be read or written, with the path.
+    """
+    path = os.path.join(folder, EXPORT_MANIFEST)
+    if not gone or not os.path.isfile(path):
+        return
+    stems = {os.path.splitext(n)[0] for n in gone}
+    try:
+        with open(path, newline='', encoding='utf-8') as fh:
+            reader = csv.DictReader(fh)
+            fields = list(reader.fieldnames or [])
+            rows = list(reader)
+        for row in rows:
+            if row.get('outcome') in EXPORTED_OUTCOMES and (row.get('image_file') in gone
+                                                             or row.get('basename') in stems):
+                row.update({'outcome': IMAGE_MISSING, 'image_file': '', 'label_file': '', 'preview_file': ''})
+        tmp = f"{path}.tmp-{os.getpid()}"
+        with open(tmp, 'w', newline='', encoding='utf-8') as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        raise OSError(e.errno, f"VICARIUS could not rewrite the export manifest {path} ({e.strerror})") from e
+
+
 def names_on_disk(folder):
     """{image name: label file name} for every image under folder/all_images
     that is there (a link whose file has gone is not) and whose label file is
@@ -442,6 +527,26 @@ def _read_composite(folder):
     names = {n: os.path.splitext(n)[0] + '.txt' for n in present if os.path.splitext(n)[0] in stems}
     found = {os.path.splitext(n)[0] for n in names}
     return names, sorted(stems - found)
+
+
+def recorded_stems(folder):
+    """Stems of the images folder's record lists, with no test that each file
+    is still there: its release.json, else its export manifest's exported
+    rows, else its composite.json; with no record that can be read, every
+    entry of all_images, a link whose file has gone included."""
+    try:
+        if os.path.isfile(os.path.join(folder, RELEASE_FILE)):
+            return {os.path.splitext(n)[0] for n in read_release(folder)['images']}
+        names = names_from_export_manifest(folder)
+        if names is not None:
+            return {os.path.splitext(n)[0] for n in names}
+        stems = _composite_stems(folder)
+        if stems is not None:
+            return set(stems)
+    except (OSError, ValueError):
+        pass
+    images = os.path.join(folder, 'all_images')
+    return {os.path.splitext(n)[0] for n in os.listdir(images)} if os.path.isdir(images) else set()
 
 
 class TrainingView:
@@ -679,6 +784,10 @@ class ExportAttempt:
         self.gen_dir = None
         self.notice = ''
         self.published = False
+        # Images publish() left out because the file an earlier export linked
+        # has gone, and the sentence the annotator page shows for them.
+        self.files_gone = []
+        self.files_gone_sentence = None
         self.stamp = stamp_now()
         self._lock = LocalLock(self.export_dir)
         self._current = None
@@ -853,15 +962,20 @@ class ExportAttempt:
             raise
         return self
 
+    def _last_release_size(self):
+        """How many images the release this export replaces names; 0 when
+        there is none or it cannot be read."""
+        if self._current is None:
+            return 0
+        try:
+            return len(read_release(self._current)['images'])
+        except (OSError, ValueError):
+            return 0
+
     def _log_left_out(self, gone):
-        """Say in the generation's export log which images the release leaves
-        out because their image or label file is gone (an earlier export's
-        link whose file has since moved or been removed)."""
-        first = gone[0]
-        line = (f"The release leaves out the image {first}, whose image or label file is gone."
-                if len(gone) == 1 else
-                f"The release leaves out {len(gone)} images whose image or label file is gone, "
-                f"the first {first}.")
+        """Write in the generation's export log the sentence the page shows for
+        images the release leaves out because their files are gone."""
+        line = files_gone_sentence(self.gen_dir, gone)
         try:
             with open(os.path.join(self.gen_dir, 'export_log.txt'), 'a', encoding='utf-8') as fh:
                 fh.write(f"{ast_iso()} - {line}\n")
@@ -877,23 +991,36 @@ class ExportAttempt:
             The release.json contents.
 
         An image an earlier export linked whose file has since gone is left
-        out of the release and named in the generation's export log, so one
-        moved file never stops every later export.
+        out of the release, recorded in it as left out with reason
+        left_out_file_gone, its manifest row set to image_missing and named in
+        the generation's export log and in files_gone_sentence for the page,
+        so one moved file never stops every later export. When every image
+        would be left out so and the last release held some, the publish is
+        refused (ImageFolderGone) and nothing changes.
 
         Raises:
             ReleaseError: the generation names a file it does not hold at
                 all; it is left unpublished, and the next export moves it aside.
+            ImageFolderGone: every image is a link to a file that has gone,
+                where the last release held images; left unpublished likewise.
         """
         names = names_from_export_manifest(self.gen_dir)
         if names is None:
             names = names_on_disk(self.gen_dir)
-        gone = gone_links(self.gen_dir, names)
+        gone = sorted(set(gone_links(self.gen_dir, names)) | set(gone_images(self.gen_dir)))
+        names = {n: lbl for n, lbl in names.items() if n not in gone}
+        if gone and not names and self._last_release_size() > 0:
+            raise ImageFolderGone(_folder_gone_sentence(self.gen_dir, gone))
+        extra = {'generation': os.path.basename(self.gen_dir),
+                 'previous': os.path.basename(self._current) if self._current else None}
         if gone:
-            names = {n: lbl for n, lbl in names.items() if n not in gone}
+            mark_manifest_missing(self.gen_dir, gone)
             self._log_left_out(gone)
-        previous = os.path.basename(self._current) if self._current else None
-        release = write_release(self.gen_dir, names, {'generation': os.path.basename(self.gen_dir),
-                                                      'previous': previous})
+            extra['left_out'] = {n: LEFT_OUT_FILE_GONE for n in gone}
+            self.files_gone = gone
+            self.files_gone_sentence = files_gone_sentence(self.gen_dir, gone)
+        previous = extra['previous']
+        release = write_release(self.gen_dir, names, extra)
         _step('release_written')
         self._switch_to(self.gen_dir)
         self.published = True

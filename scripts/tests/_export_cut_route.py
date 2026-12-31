@@ -208,9 +208,30 @@ def _rows(d):
         return {row['basename']: row for row in csv.DictReader(fh)}
 
 
-def _one_sentence(text):
-    return bool(text) and text[0].isupper() and text.endswith('.') and '\n' not in text \
-        and 'picture' not in text.lower() and 'frame' not in text.lower()
+def _link_view(d):
+    """Like _view, but a link is read as where it points, so a link whose file
+    has gone can be compared before and after."""
+    out = {}
+    for sub in ('all_images', 'all_labels'):
+        p = os.path.join(d, sub)
+        for n in sorted(os.listdir(p)):
+            path = os.path.join(p, n)
+            if os.path.islink(path):
+                out[sub + '/' + n] = 'link:' + os.readlink(path)
+                continue
+            with open(path, 'rb') as fh:
+                out[sub + '/' + n] = hashlib.sha256(fh.read()).hexdigest()
+    with open(os.path.join(d, 'export_manifest.csv'), 'rb') as fh:
+        out['export_manifest.csv'] = hashlib.sha256(fh.read()).hexdigest()
+    import _export_release as R
+    out['current'] = os.readlink(os.path.join(d, R.RELEASE_DIR, R.CURRENT))
+    return out
+
+
+def _one_sentence(text, path=''):
+    words = text.replace(path, '') if path else text
+    return bool(text) and (text[0].isupper() or text[0].isdigit()) and text.endswith('.') and '\n' not in text \
+        and 'picture' not in words.lower() and 'frame' not in words.lower()
 
 
 def run_gone_cases(A, check, prefix):
@@ -237,7 +258,7 @@ def run_gone_cases(A, check, prefix):
         data = r.get_json() or {}
         said = data.get('files_gone_sentence') or ''
         check(r.status_code == 200 and data.get('ok'), f"gone: the next export answers 200: {r.status_code} {data.get('error')}")
-        check(_one_sentence(said) and said.startswith('1 image') and 'POS2.jpg' in said
+        check(_one_sentence(said, os.path.join(d, 'pictures', 'POS2.jpg')) and said.startswith('1 image') and 'POS2.jpg' in said
               and os.path.join(d, 'pictures', 'POS2.jpg') in said and 'back' in said,
               f"gone: the page is told the count, the first name, where it was and what to do: {said!r}")
         rel = _release(d)
@@ -265,7 +286,7 @@ def run_gone_cases(A, check, prefix):
         check(A.session['segmentations']['POS2.jpg'].get('exported'), "gone: and marks it exported again")
 
         # The whole image folder moved: no image would be left.
-        before = _view(d)
+        before = _link_view(d)
         _add(A, d, ['POS6.jpg'])
         os.rename(os.path.join(d, 'pictures'), os.path.join(d, 'pictures_moved'))
         marked = {fn for fn, s in A.session['segmentations'].items() if s.get('exported')}
@@ -275,13 +296,24 @@ def run_gone_cases(A, check, prefix):
         check(r.status_code == 500 and 'image folder cannot be found' in err
               and os.path.join(d, 'pictures') in err and 'back' in err and 'unchanged' in err,
               f"folder gone: a publish that would leave no image is refused, naming the cause and the fix: {r.status_code} {err!r}")
-        check(_view(d) == before, "folder gone: the last release is exactly as it was")
+        check(_link_view(d) == before, "folder gone: the last release is exactly as it was")
         check({fn for fn, s in A.session['segmentations'].items() if s.get('exported')} == marked,
               "folder gone: and no exported mark changes")
         os.rename(os.path.join(d, 'pictures_moved'), os.path.join(d, 'pictures'))
         r = client.post('/api/export_batch')
         check(r.status_code == 200 and len(_release(d)['images']) == 6,
               f"folder gone: with the folder back the next export publishes all six: {r.status_code} {(r.get_json() or {}).get('error')}")
+        tpl_path = os.path.join(os.path.dirname(os.path.abspath(A.__file__)), 'templates', 'index.html')
+        with open(tpl_path, encoding='utf-8') as fh:
+            tpl = fh.read()
+        at = tpl.find('async function doExport()')
+        body = tpl[at:tpl.find('\n}\n', at)]
+        check("setStatus(data.error || 'Export failed')" in body,
+              "page: a stopped export shows its sentence, not only 'Export failed'")
+        check('data.files_gone_sentence' in body and 'gone.appendChild(document.createTextNode(part))' in body,
+              "page: the gone-image sentence is shown on the export result, set as text")
+        check('(data.files_gone || []).length' in body,
+              "page: and the generic missing-image line counts only the other missing images")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "gone: fixture removed")
