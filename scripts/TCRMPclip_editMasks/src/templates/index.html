@@ -5670,13 +5670,14 @@ async function doExport() {
   // Images an earlier export linked whose files are gone are said once, in
   // their own sentence below; this line counts only the other missing images.
   const otherMissing = Math.max(0, (data.image_missing_total || 0) - (data.files_gone || []).length);
+  const imageCount = n => (n === 1 ? '1 image' : `${n} images`);
   document.getElementById('export-summary').innerHTML = `
     Images: ${data.exported_images}<br>
     Masks: ${data.exported_masks}<br>
     New classes: ${data.new_classes}<br>
     Total classes: ${data.total_classes}
     ${data.blocked_unlabeled ? `<br><span style="color:var(--error)">Blocked (no species): ${data.blocked_unlabeled}, nothing was dropped silently, label and re-export.</span>` : ''}
-    ${otherMissing ? `<br><span style="color:var(--error)">Image file missing: ${otherMissing} frame(s) not exported. They return to the queue when the file is back.</span>` : ''}
+    ${otherMissing ? `<br><span style="color:var(--error)">Image file missing: ${imageCount(otherMissing)} not exported. They return to the queue when the file is back.</span>` : ''}
     ${data.left_out_total ? `<br><span style="color:var(--error)">${data.left_out_heading}<br>${(data.left_out_lines || []).join('<br>')}<br>${(data.left_out || {}).awaiting_expert ? 'Frames waiting for an expert ID go to the expert; the others stay in the queue.' : 'They stay in the queue.'}</span>` : ''}
   `;
   // An earlier export's image whose file is gone: one sentence with the count,
@@ -5713,7 +5714,7 @@ async function doExport() {
     document.getElementById('export-title').textContent = 'Batch Exported';
   } else {
     remEl.textContent = data.image_missing_total
-      ? `All images with a file exported; ${data.image_missing_total} frame(s) are waiting for a missing image.`
+      ? `All images with a file exported; ${imageCount(data.image_missing_total)} ${data.image_missing_total === 1 ? 'is' : 'are'} waiting for a missing file.`
       : 'All images exported!';
     document.getElementById('export-title').textContent = 'All Done!';
   }

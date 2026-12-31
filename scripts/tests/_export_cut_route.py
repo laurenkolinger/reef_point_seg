@@ -314,6 +314,7 @@ def run_gone_cases(A, check, prefix):
               "page: the gone-image sentence is shown on the export result, set as text")
         check('(data.files_gone || []).length' in body,
               "page: and the generic missing-image line counts only the other missing images")
+        check('frame(s)' not in body, "page: the export result says image, never frame(s)")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "gone: fixture removed")
