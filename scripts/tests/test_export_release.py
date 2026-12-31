@@ -374,8 +374,47 @@ def test_kill_while_moving_an_existing_export():
         check({k: v for k, v in mid.items() if k.startswith(('img:', 'lbl:'))}
               == {k: v for k, v in before.items() if k.startswith(('img:', 'lbl:'))},
               f"{step}: the old export reads the same at every instant")
-        export(exp, pics[4:5], [''])
+        a = export(exp, pics[4:5], [''])
         check(len(os.listdir(os.path.join(exp, 'all_images'))) == 5, f"{step}: the next export finishes the move and publishes")
+        if step in ('migrate_switched', 'migrate_linked_all_images'):
+            check('nothing to move' not in a.notice and 'finished moving the old export in' in a.notice
+                  and '_superseded/' in a.notice,
+                  f"{step}: the next export says it finished the move and where the old flat files are: {a.notice!r}")
+
+
+def test_a_disk_without_hard_links_is_said_plainly():
+    """N2: an export folder whose disk refuses hard links stops every export
+    with one plain sentence saying why and that nothing changed."""
+    R = _rel()
+    d, exp, pics = first_release('a05_nolink_')
+    before = view_of(exp)
+    real_link = os.link
+
+    def refuse(src, dst, *a, **k):
+        raise OSError(errno.EXDEV, 'Invalid cross-device link', dst)
+
+    os.link = refuse
+    try:
+        try:
+            export(exp, pics[6:7], [''])
+            check(False, "an export with no hard links stops")
+        except Exception as e:  # noqa: BLE001
+            check(isinstance(e, R.ReleaseError), f"it stops with a release error: {type(e).__name__}")
+            msg = R.failure_sentence(e)
+            check(msg.startswith("The export stopped because the disk holding ") and "hard links" in msg
+                  and "nothing changed" in msg and msg.endswith(".") and "[Errno" not in msg,
+                  f"one plain sentence says why and that nothing changed: {msg!r}")
+    finally:
+        os.link = real_link
+    check(view_of(exp) == before, "the last release is exactly as it was")
+    other = R.failure_sentence(RuntimeError("boom"))
+    check(other.startswith("The export stopped before it was published") and other.endswith("boom"),
+          f"any other cut keeps its sentence: {other!r}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for sub in ('TCRMPclip_combinedAnnotate', 'TCRMPclip_editMasks'):
+        with open(os.path.join(here, '..', sub, 'src', 'app.py'), encoding='utf-8') as fh:
+            src = fh.read()
+        check("failure_sentence(e)" in src, f"{sub} answers a cut export with that sentence")
 
 
 def _child_plain(export_dir, pictures, labels, go):

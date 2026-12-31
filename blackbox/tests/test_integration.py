@@ -79,3 +79,36 @@ def test_open_project_refusals(client, run_dir):
     assert missing.status_code == 500
     assert json.loads(missing.content)["error"]
     assert not Path(no_project_json).exists(), "a refused open must not create the folder it was given"
+
+
+def _tree(folder: Path) -> dict:
+    """Every file under folder with its size and modification time."""
+    out = {}
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() or path.is_symlink():
+            st = path.lstat()
+            out[str(path.relative_to(folder))] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def test_rebuild_preview_writes_nothing(client, new_project, projects_dir):
+    """POST /matrix/api/composite/{name}/rebuild with {"preview": true} answers with the
+    whole account and leaves the projects folder exactly as it was; an unknown set is 404."""
+    project_id = json.loads((Path(new_project) / "project.json").read_text())["id"]
+    set_dir = Path(projects_dir) / "_composite" / "bb_rebuild_set"
+    (set_dir / "all_images").mkdir(parents=True)
+    (set_dir / "all_labels").mkdir()
+    (set_dir / "composite.json").write_text(json.dumps({
+        "name": "bb_rebuild_set", "labels": ["PA"], "source_types": None,
+        "projects": [project_id], "negatives": ["TCRMP20161003_clip_BPT_T101"]}))
+    before = _tree(Path(projects_dir))
+    http = client.get_httpx_client()
+    reply = http.post("/matrix/api/composite/bb_rebuild_set/rebuild", json={"preview": True})
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["account"]["negatives_before"] == 1 and body["account_lines"], body
+    assert _tree(Path(projects_dir)) == before
+    missing = http.post("/matrix/api/composite/bb_no_such_set/rebuild", json={"preview": True})
+    assert missing.status_code == 404, missing.text
+    assert _tree(Path(projects_dir)) == before
+

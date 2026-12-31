@@ -445,6 +445,52 @@ def test_outline_counts_only_what_the_release_names():
                   f"an older export is counted by the rows its manifest marks exported: {data}")
 
 
+def test_left_out_and_read_whole_lines_reach_the_panel():
+    """A05: the lines Train writes to its log about files it leaves out, or a
+    source it reads whole, show on the Train panel before Start Training, in
+    the same words."""
+    with _Roots() as roots:
+        images = {"named_a.jpg": [0], "named_b.jpg": [0], "stray.jpg": [0]}
+        src = _make_outline_source(roots.composite, "set_rel", images)
+        with open(os.path.join(src, "release.json"), "w") as f:
+            json.dump({"schema_version": 1, "images": {"named_a.jpg": "named_a.txt",
+                                                       "named_b.jpg": "named_b.txt"}}, f)
+        want = (f"1 picture(s) in {os.path.join(src, 'all_images')} are not named by the export's "
+                f"release.json; they are not read.")
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=src)
+            notes = data.get("source_notes") or []
+            check(status == 200 and any(n.endswith(want) for n in notes),
+                  f"the left-out line is on the panel, in the log's words: {notes}")
+            check(any(w.endswith(want) for w in data.get("warnings") or []),
+                  f"and among the summary's warnings: {data.get('warnings')}")
+        whole = _make_outline_source(roots.composite, "set_whole", {"a.jpg": [0]})
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=whole)
+            notes = data.get("source_notes") or []
+            check(status == 200 and any("names no files" in n and "is read" in n and whole in n for n in notes),
+                  f"a source that names nothing says it is read whole, naming the source: {notes}")
+        os.unlink(os.path.join(src, "release.json"))
+        with open(os.path.join(src, "export_manifest.csv"), "w") as f:
+            f.write("basename,n_masks,label_file,image_file,outcome,preview_file,batch_name,image_path\n"
+                    "named_a,1,named_a.txt,named_a.jpg,exported_with_masks,,b,\n"
+                    "named_b,1,named_b.txt,named_b.jpg,exported_with_masks,,b,\n"
+                    "stray,1,stray.txt,stray.jpg,exported_with_masks,,b,\n")
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=src)
+            check(status == 200 and data.get("source_notes") == [],
+                  f"a source whose files are all named carries no line: {data.get('source_notes')}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "static", "orchestrator.js"), encoding="utf-8") as f:
+        js = f.read()
+    with open(os.path.join(here, "..", "templates", "index.html"), encoding="utf-8") as f:
+        tpl = f.read()
+    check(tpl.count('id="s6-data-notes"') == 1 and "data.source_notes" in js and "s6-data-notes" in js,
+          "the Train panel draws the lines under the picture count")
+    check("Train leaves out because the source does not name them" in tpl,
+          "and the Pictures tooltip says what the line means")
+
+
 def test_outline_hostile_basenames():
     """Spaces, a quote, an apostrophe and a control character in the file
     name must not crash the route."""
@@ -711,6 +757,7 @@ if __name__ == "__main__":
     run(test_outline_include_classes_filtering)
     run(test_outline_image_with_no_label_is_excluded)
     run(test_outline_counts_only_what_the_release_names)
+    run(test_left_out_and_read_whole_lines_reach_the_panel)
     run(test_outline_hostile_basenames)
     run(test_outline_1500_image_timing_sanity)
     run(test_outline_default_source_is_the_project_export)
