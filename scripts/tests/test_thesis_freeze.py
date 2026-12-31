@@ -19,7 +19,13 @@ folder), each turned into a release by the decisions step of A06
 - verify passes on an untouched freeze and fails, naming what, when a
   picture, a label file, a release record or the freeze file itself
   changed, or a picture is gone;
-- a new version records what it supersedes; nothing it reads is changed.
+- a new version records what it supersedes; nothing it reads is changed;
+- every site code in an image name is read through the TCRMP site table
+  (TCRMP_site_metadata, the release the temperature module pins), its
+  aliases first, so one site under two codes (MRS and MSR, Meri Shoal) is
+  one site in the holdout count and in the rule against a transect in two
+  splits; a code the table cannot read refuses the freeze; the freeze names
+  the table's version and hash, and verify checks them.
 
 Run: env/bin/python scripts/tests/test_thesis_freeze.py   (CUDA_VISIBLE_DEVICES="")
 """
@@ -30,6 +36,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,11 +47,26 @@ sys.dont_write_bytecode = True
 import _isolation  # noqa: E402
 _isolation.install()
 import test_questionable_records as QT  # noqa: E402
+import run_snapshots_home as RSH  # noqa: E402
 
 _R = []
 SCRIPT = os.path.join(SCRIPTS, 'thesis_freeze.py')
 PY = sys.executable
 LINE = '0 0.100000 0.100000 0.400000 0.100000 0.400000 0.400000'
+# The TCRMP site package release the temperature module pins, read only; every
+# make in this file reads its site codes from it through the run-time setting.
+SITE_ENV = 'VEGA_SITE_METADATA'
+
+
+def _pinned_site_zip():
+    """The pinned TCRMP_site_metadata 0.1.0 release under the platform tree the settings name."""
+    root = RSH._read_settings(RSH.settings_file())['paths']['vicarius_root']
+    return os.path.join(root, 'modules', 'tcrmp_temperature', 'github_repo', 'seed', 'reference',
+                        'TCRMP_site_metadata_v0.1.0.zip')
+
+
+PINNED_SITES = _pinned_site_zip()
+os.environ[SITE_ENV] = PINNED_SITES
 
 
 def _tf():
@@ -349,21 +371,44 @@ def test_command_line_end_to_end():
     check(r.returncode == 2 and 'already' in r.stderr, f"make refuses an existing file with exit 2: {r.stderr[-300:]}")
 
 
+def _make_cmd(pa, mc, out):
+    return [PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC',
+            '--version', 'thesis-v1', '--by', 'AT', '--out', out]
+
+
 def test_three_makes_at_once_write_one_freeze():
+    """N8: three makes of one version into three file names of one folder. The test
+    holds the folder lock first, so a make that skipped the lock would finish while
+    it is held; once it is let go, exactly one make writes a freeze."""
+    F = _tf()
     root, (pa, mc) = two_releases('a07_race_')
+    t0 = time.monotonic()
+    solo = subprocess.run(_make_cmd(pa, mc, os.path.join(QT.tmpdir('a07_race_solo_'), 'freeze.json')),
+                          capture_output=True, text=True, timeout=300)
+    took = time.monotonic() - t0
+    check(solo.returncode == 0, f"one make alone succeeds: {solo.stderr[-300:]}")
     d = QT.tmpdir('a07_race_out_')
-    out = os.path.join(d, 'freeze.json')
-    cmd = [PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC',
-           '--version', 'thesis-v1', '--by', 'AT', '--out', out]
-    procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+    lock = F.R.LocalLock(d)
+    lock.take()
+    try:
+        procs = [subprocess.Popen(_make_cmd(pa, mc, os.path.join(d, f'freeze_{n}.json')), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for n in range(3)]
+        deadline = time.monotonic() + max(3 * took, 5.0)
+        while time.monotonic() < deadline and all(p.poll() is None for p in procs) and not os.listdir(d):
+            time.sleep(0.2)
+        while_held = ([p.poll() for p in procs], sorted(os.listdir(d)))
+    finally:
+        lock.release()
     results = [(p.wait(timeout=300), p.stderr.read()) for p in procs]
     for p in procs:
         p.stdout.close()
         p.stderr.close()
+    check(while_held == ([None, None, None], []), f"no make writes while the folder lock is held: {while_held}")
     codes = sorted(c for c, _e in results)
-    check(codes == [0, 2, 2] and all('already' in e for c, e in results if c), f"one make wins: {codes} {results}")
-    check(_tf().verify_freeze(out)['problems'] == [], "the one written verifies")
-    check(os.listdir(d) == ['freeze.json'], f"no temporary file is left beside it: {os.listdir(d)}")
+    check(codes == [0, 2, 2] and all('thesis-v1' in e for c, e in results if c), f"one make wins: {codes} {results}")
+    written = os.listdir(d)
+    check(len(written) == 1, f"one freeze and no temporary file beside it: {written}")
+    check(F.verify_freeze(os.path.join(d, written[0]))['problems'] == [], "the one written verifies")
 
 
 def _load(path):
@@ -457,9 +502,10 @@ def test_only_a_split_by_transect_is_frozen():
         with open(path, 'w') as fh:
             fh.write(text)
         return path
-    for mode in ('pinned-random', 'adopted-random', 'transect-degraded'):
+    for mode in ('pinned-random', 'adopted-random', 'transect-degraded', 'staged', 'lab-random'):
         m = manifest(mode + '.json', json.dumps({'holdout_mode': mode, 'pinned': {}}))
-        refused(lambda m=m: make([pa, mc], out, split_manifest=m), ['transect', mode])
+        msg = refused(lambda m=m: make([pa, mc], out, split_manifest=m), ['transect', mode, 'thesis freeze'])
+        check('holdout_mode' not in msg and 'rebuilding' not in msg, f"N10: the freeze's own words for {mode}: {msg}")
     twice = manifest('twice.json', '{"holdout_mode": "transect", "pinned": {"TCRMP20141208_clip_CRB_T512.jpeg": '
                                    '"valid", "TCRMP20141208_clip_CRB_T512.jpeg": "train"}}')
     refused(lambda: make([pa, mc], out, split_manifest=twice), ['twice', 'TCRMP20141208_clip_CRB_T512.jpeg'])
@@ -467,12 +513,14 @@ def test_only_a_split_by_transect_is_frozen():
                                                'pinned': {'TCRMP20141208_clip_CRB_T512.jpeg': 'train'}}))
     refused(lambda: make([pa, mc], out, split_manifest=split), ['CRB', 'transect 5', 'train', 'valid'])
     check(not os.path.exists(out), "nothing was written")
-    stray = manifest('stray.json', json.dumps({'holdout_mode': 'transect', 'pinned': {'TCRMP20990101_clip_XXX_T101.jpeg': 'train'}}))
+    strays = {f'TCRMP2099{n:04d}_clip_XXX_T101.jpeg': 'train' for n in range(1200)}
+    stray = manifest('stray.json', json.dumps({'holdout_mode': 'transect', 'pinned': strays}))
     make([pa, mc], out, split_manifest=stray)
     fz = _load(out)
-    check(fz['split'].get('pins_not_frozen') == ['TCRMP20990101_clip_XXX_T101.jpeg']
-          and fz['split'].get('mode') == 'transect' and '1 pin' in fz['holdout']['statement'],
-          f"a pin naming no frozen image is listed and counted: {fz['split']} {fz['holdout']['statement']!r}")
+    check(fz['split'].get('pins_not_frozen') == sorted(strays)
+          and fz['split'].get('mode') == 'transect' and '1,200 pins name no frozen image' in fz['holdout']['statement'],
+          f"pins naming no frozen image are listed and counted, N11 one number format: "
+          f"{len(fz['split'].get('pins_not_frozen') or [])} {fz['holdout']['statement']!r}")
     with open(stray, 'a') as fh:
         fh.write(' ')
     check(any('split manifest' in p for p in F.verify_freeze(out)['problems']), "verify names a changed manifest")
@@ -499,6 +547,111 @@ def test_names_beside_codes_capital_initials_and_a_safe_version():
     check('cannot' in fz['holdout']['statement'], "a holdout sharing sites with training says it cannot show generalization")
     check(F.verify_freeze(out, expect=summary['freeze_sha256'])['problems'] == []
           and F.verify_freeze(out, expect='0' * 64)['problems'], "verify checks the hash the thesis cites")
+
+
+MERI = {'TCRMP20141208_clip_CRB_T108.jpeg': _pos('PA'),  # the picture the MC project shares
+        'TCRMP20160301_clip_MRS_T512.jpeg': _pos('PA'),
+        'TCRMP20160301_clip_MSR_T601.jpeg': _neg('PA'),
+        'TCRMP20160301_clip_MSR_T108.jpeg': _pos('PA')}
+
+
+def test_one_site_under_two_codes_is_one_site():
+    """G1: MSR is the short code of MRS (Meri Shoal) in the TCRMP site table, so
+    the holdout counts Meri Shoal once, under MRS, named."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_meri_', pa_frames=MERI)
+    out = os.path.join(QT.tmpdir('a07_meri_out_'), 'freeze.json')
+    make([pa, mc], out)
+    fz = _load(out)
+    st = fz['holdout']['statement']
+    check('2 of the 2 holdout sites' in st, f"Meri Shoal is one holdout site, not two: {st!r}")
+    check('MRS (Meri Shoal)' in st and 'GKT (Grammanik Tiger FSA)' in st and 'MSR' in st,
+          f"sites are written with their names, and the code read as another is said: {st!r}")
+    check(all('MSR' not in v for v in fz['holdout']['sites'].values()), f"no site under its alias: {fz['holdout']['sites']}")
+    by = {i['name']: i.get('site') for i in fz['images']}
+    check(by.get('TCRMP20160301_clip_MSR_T601.jpeg') == 'MRS' and by.get('TCRMP20141208_clip_CRB_T108.jpeg') == 'CRB',
+          f"each image carries its resolved site: {by}")
+    table = fz.get('site_table') or {}
+    check(table.get('version') == '0.1.0' and table.get('sha256') == sha(PINNED_SITES)
+          and table.get('source') == PINNED_SITES and (table.get('codes_read') or {}).get('MSR') == 'MRS',
+          f"the freeze names the site table it read, its version and hash: {table}")
+    check(F.verify_freeze(out)['problems'] == [], "the freeze verifies")
+
+
+def test_one_transect_under_two_codes_sits_in_one_split():
+    """G1: a pin that puts Meri Shoal transect 5 in training under MSR while its
+    MRS images stay in validation splits one transect, and is refused."""
+    frames = dict(PA_FRAMES)
+    frames['TCRMP20160301_clip_MRS_T512.jpeg'] = _pos('PA')
+    frames['TCRMP20160301_clip_MSR_T507.jpeg'] = _pos('PA')
+    root, (pa, mc) = two_releases('a07_meri_t_', pa_frames=frames)
+    d = QT.tmpdir('a07_meri_t_m_')
+    out = os.path.join(QT.tmpdir('a07_meri_t_out_'), 'freeze.json')
+    split = os.path.join(d, 'split.json')
+    with open(split, 'w') as fh:
+        json.dump({'holdout_mode': 'transect', 'pinned': {'TCRMP20160301_clip_MSR_T507.jpeg': 'train'}}, fh)
+    refused(lambda: make([pa, mc], out, split_manifest=split), ['MRS (Meri Shoal)', 'transect 5', 'train', 'valid'])
+    check(not os.path.exists(out), "nothing was written")
+    whole = os.path.join(d, 'whole.json')
+    with open(whole, 'w') as fh:
+        json.dump({'holdout_mode': 'transect', 'pinned': {'TCRMP20160301_clip_MSR_T507.jpeg': 'train',
+                                                          'TCRMP20160301_clip_MRS_T512.jpeg': 'train'}}, fh)
+    make([pa, mc], out, split_manifest=whole)
+    check(_tf().verify_freeze(out)['problems'] == [], "a pin of the whole transect is frozen and verifies")
+
+
+def test_a_site_code_the_site_table_cannot_read_refuses_the_freeze():
+    """G1: a site code the table does not hold is never frozen as a bare code."""
+    frames = dict(PA_FRAMES)
+    frames['TCRMP20141208_clip_ZQX_T108.jpeg'] = _pos('PA')
+    root, (pa, mc) = two_releases('a07_nosite_', pa_frames=frames)
+    out = os.path.join(QT.tmpdir('a07_nosite_out_'), 'freeze.json')
+    msg = refused(lambda: make([pa, mc], out), ['ZQX', 'TCRMP20141208_clip_ZQX_T108.jpeg', 'site table', '0.1.0'])
+    check('--' not in msg and '.py' not in msg, f"no command in the refusal: {msg}")
+    check(not os.path.exists(out), "nothing was written")
+
+
+def test_verify_checks_the_site_table_the_freeze_names():
+    """G1: the freeze names its site table by version and hash; a changed or
+    missing table, and an image whose site was edited, are named by verify."""
+    F = _tf()
+    d = QT.tmpdir('a07_sitetab_')
+    copy = os.path.join(d, 'TCRMP_site_metadata_v0.1.0.zip')
+    shutil.copyfile(PINNED_SITES, copy)
+    root, (pa, mc) = two_releases('a07_sitev_', pa_frames=MERI)
+    out = os.path.join(QT.tmpdir('a07_sitev_out_'), 'freeze.json')
+    make([pa, mc], out, site_table=copy)
+    check(_load(out)['site_table']['source'] == copy and F.verify_freeze(out)['problems'] == [], "made from the copy")
+    with open(copy, 'ab') as fh:
+        fh.write(b'\0')
+    check(any('site table' in p for p in F.verify_freeze(out)['problems']), "verify names a changed site table")
+    os.unlink(copy)
+    check(any('site table' in p for p in F.verify_freeze(out)['problems']), "verify names a missing site table")
+    refused(lambda: make([pa, mc], os.path.join(QT.tmpdir('a07_sitev_gone_'), 'f.json'), site_table=copy),
+            ['site table', copy])
+    shutil.copyfile(PINNED_SITES, copy)
+    fz = _load(out)
+    for i in fz['images']:
+        if i['name'] == 'TCRMP20160301_clip_MSR_T601.jpeg':
+            i['site'] = 'MSR'
+    fz['freeze_sha256'] = F.content_sha(fz)
+    edited = os.path.join(QT.tmpdir('a07_sitev_edit_'), 'freeze.json')
+    with open(edited, 'w') as fh:
+        json.dump(fz, fh)
+    check(any('TCRMP20160301_clip_MSR_T601.jpeg' in p and 'site' in p for p in F.verify_freeze(edited)['problems']),
+          f"verify names an image whose site was edited: {F.verify_freeze(edited)['problems']}")
+    folder = QT.tmpdir('a07_sitev_folder_')
+    import zipfile
+    with zipfile.ZipFile(PINNED_SITES) as z:
+        for n in z.namelist():
+            if n.count('/') == 1 and not n.endswith('/'):
+                with open(os.path.join(folder, n.split('/', 1)[1]), 'wb') as fh:
+                    fh.write(z.read(n))
+    out2 = os.path.join(QT.tmpdir('a07_sitev_out2_'), 'freeze.json')
+    make([pa, mc], out2, site_table=folder)
+    t = _load(out2)['site_table']
+    check(t['version'] == '0.1.0' and t['form'] == 'folder' and F.verify_freeze(out2)['problems'] == [],
+          f"an extracted package folder serves the same: {t}")
 
 
 if __name__ == "__main__":
