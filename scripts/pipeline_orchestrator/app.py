@@ -320,6 +320,7 @@ def _serialized(view):
     """Keep a project switch out of a config write or checked launch."""
     @functools.wraps(view)
     def guarded(*args, **kwargs):
+        """Run the view while holding the project change lock."""
         with _project_change:
             return view(*args, **kwargs)
     return guarded
@@ -5709,6 +5710,7 @@ def create_app():
         s = str(step)
 
         def apply_config(disk):
+            """Apply the settings to the file's state, refusing a stale revision."""
             if _config_revision(disk) != expected:
                 raise ValueError("Another window changed the project. Reopen it before saving.")
             disk["steps"][s]["config"].update(data)
