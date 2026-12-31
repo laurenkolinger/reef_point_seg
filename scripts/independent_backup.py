@@ -69,34 +69,24 @@ Repeat runs. A file whose source path, size, modification time and SHA-256
 equal the newest finished backup in the same target is a hard link to it, so
 a second backup costs only what changed. Backups that share a hard link hold
 one physical copy of that file: its mode and bytes belong to every name it
-has. Never chmod -R or edit a backup; remove and clean-partial remove one by
-unlinking names only, so the others keep every file as it was.
+has. Never chmod -R or edit a backup; clean-partial removes an unfinished
+copy by unlinking names only, so the backups keep every file as it was.
+
+Removal. Nothing removes a finished backup: this tool has no command for it,
+and a removal tool is a later build. The backups grow until the margin
+(see Room) refuses a run, which the status file says.
 
 Order. The clock never decides order. Each backup records in BACKUP.json a
 sequence number one above the highest already recorded in the target, and
 every decision orders backups by it; backups made before tool version 1.2.0
-carry none and count, by name, as older than every backup that has one. A run
-whose clock gives a stamp not after the previous backup's is still written;
-the fault is a sentence in BACKUP.json (clock_fault), in the log and in the
-status file. prune shows a folder stamped more than CLOCK_TOLERANCE (1 day)
-ahead of the clock as a clock fault; it blocks no later night.
+carry none and count, by name, as older than every backup that has one. The
+order decides which backup new files are hard-linked to and which backup the
+status names as last good. A run whose clock gives a stamp not after the
+previous backup's is still written; the fault is a sentence in BACKUP.json
+(clock_fault), in the log and in the status file, and it blocks no later
+night.
 
-Removal. Nothing removes a backup unattended. prune only lists the backups
-that may go, with paths and sizes, and saves that list in the status folder;
-remove takes exact paths from one saved list, once, and refuses any other.
-Coverage is read from the files, never from BACKUP.json's claims: a backup's
-content is its own verified SHA256SUMS, agreeing with its SOURCES.tsv. A
-backup may go only when a newer kept backup that verifies holds every one of
-its files: an image copy (under raw/) or an _external file with the same
-SHA-256 (at any path), any other file (a record people edit) at the same
-path. So a removal can lose older versions of record files: the listing
-names, under each backup, every record whose version no kept backup holds,
-with its size, and warns when the newest copy is smaller or empty. A folder
-whose manifest is not the tool's own verified output covers nothing, and a
-malformed BACKUP.json is a finding in words. Each list has its SHA-256 beside
-it; an edited list, or a copy under another name, is refused.
-
-Lock. Every run that writes (backup, remove, clean-partial --run) records its
+Lock. Every run that writes (backup, clean-partial --run) records its
 command, process and start in the lock file while it holds it; a refused run
 names that holder.
 
@@ -106,8 +96,7 @@ files that are not hard links, plus their manifest rows and folders) and
 before the copy and again before every file; a disk that falls under the
 margin stops the run, which leaves its marked .partial for clean-partial.
 
-Status. Every real backup run writes independent_backup_status.json (and every
-remove run independent_backup_removal_status.json) in the
+Status. Every real backup run writes independent_backup_status.json in the
 location reef_point_seg/independent_backup_status (kind state, declared in
 module.yaml: /home/bizon/.local/state/vicarius/reef_point_seg by default,
 VEGA_INDEPENDENT_BACKUP_STATE_DIR moves it): running when it starts, with a
@@ -175,33 +164,6 @@ clean-partial  [--target DIR] [--run]
                with --run removes those that hold this tool's marker.
 status         Prints the status file, marking a running status stale first
                when it is; exit 1 when the last run did not finish cleanly.
-prune          [--target DIR] [--keep-newest N] [--keep-months M]
-               Lists, with exact paths, sizes and the bytes removal would
-               free, the backups decide_prune lets go, and saves that list as
-               removal_lists/<stamp>-<pid>.tsv in the status folder. Removes
-               nothing. Never listed: the newest N (default KEEP_NEWEST 14, or
-               VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST); the oldest full-scope
-               backup of each of the M most recent months (default KEEP_MONTHS
-               12, or VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS); the newest backup
-               that verifies and anything newer; a backup that does not verify
-               or whose manifest is not the tool's own (a finding); a backup
-               holding a file no newer kept verified backup holds (see
-               Removal); a folder whose BACKUP.json does not name this tool.
-               Under each listed backup, every record file whose version would
-               be lost, with its size, and a warning when the newest copy is
-               smaller or empty. A folder stamped ahead of the clock is a
-               clock-fault finding. When two backups share a sequence number,
-               nothing is listed. A run holding the lock refuses it.
-remove --list LIST BACKUP [BACKUP ...]
-               Removes exactly the named backups, each of which must be on
-               LIST, a list prune saved; a list serves one run
-               (removal_lists/used-<its SHA-256> records it). Refused before
-               anything is removed: a list whose SHA-256 does not match the one
-               saved beside it, a path not on the list, a backup whose
-               SHA256SUMS changed since the listing,
-               and a backup the decision made now, under the keep rule the list
-               records, would keep. Writes independent_backup_removal_status.json.
-
 Outputs of a backup
 -------------------
 inprocess/, archive/, former/<folder>/, standalone/ (the copied projects and
@@ -245,7 +207,7 @@ MODULE_ROOT = REPO_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 TOOL_VERSION = '1.3.0'
-TOOL_PATH = 'scripts/independent_backup.py'  # written in BACKUP.json; prune removes only backups naming it
+TOOL_PATH = 'scripts/independent_backup.py'  # written in BACKUP.json; own_backups counts only backups naming it
 AST = timezone(timedelta(hours=-4))  # Atlantic Standard Time, no daylight saving
 STAMP_FORMAT = '%Y%m%d-%H%M%S'
 STAMP_PATTERN = re.compile(r'\d{8}-\d{6}')
@@ -298,26 +260,12 @@ MIN_MARGIN_GIB = 10  # the floor: a smaller --margin-gib is refused, so the home
 MANIFEST_BYTES_PER_FILE = 1024  # SHA256SUMS, SOURCES.tsv and LINKS.tsv rows per file, rounded up
 FOLDER_BYTES = 4096  # one directory entry block per folder
 
-# The keep rule of prune, the same shape as the nightly copy's: the newest KEEP_NEWEST
-# backups and the oldest backup of each of the KEEP_MONTHS most recent calendar months.
-KEEP_NEWEST, KEEP_MONTHS = 14, 12
-KEEP_NEWEST_ENV, KEEP_MONTHS_ENV = 'VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST', 'VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS'
-
 # The status file: the outcome of the last real run, in the module's state folder, the declared
 # location reef_point_seg/independent_backup_status (kind state) of module.yaml.
 STATE_LOCATION_KEY = 'independent_backup_status'
 STATE_ENV = 'VEGA_INDEPENDENT_BACKUP_STATE_DIR'
 DEFAULT_STATE_DIR = Path('/home/bizon/.local/state/vicarius/reef_point_seg')
 STATUS_NAME = 'independent_backup_status.json'
-REMOVAL_STATUS_NAME = 'independent_backup_removal_status.json'
-REMOVAL_LISTS_DIR = 'removal_lists'  # inside the status folder: one file per prune listing, used by one remove run
-REMOVAL_LIST_MARKER = '# scripts/independent_backup.py removal list'
-REMOVAL_HEADER = ('path', 'bytes_in_files', 'bytes_freed', 'sums_sha256')
-REMOVAL_HASH_SUFFIX = '.sha256'  # beside each list: the list's own SHA-256, so an edited list is refused
-REMOVAL_USED_PREFIX = 'used-'  # removal_lists/used-<list sha256>: that list served its run
-CLOCK_TOLERANCE = timedelta(days=1)  # prune shows a folder stamped further ahead than this as a clock fault
-EMPTY_RECORD_MAX_BYTES = 4  # a record of this size or less ({}, [], {}\n) holds no annotations
-MANIFEST_NAMES = frozenset({'SOURCES.tsv', 'LINKS.tsv', 'BACKUP.json'})  # listed in SHA256SUMS, not data
 RUNNING_STALE_AFTER_HOURS = 6  # a whole run takes minutes; a running status older than this is stale
 MARGIN_BYTES = DEFAULT_MARGIN_GIB * GIB
 DEFAULT_MAX_ROUNDS = 3
@@ -343,8 +291,6 @@ COUNT_KEYS = ('segmentation_files', 'frame_records', 'exported', 'reviewed', 'ac
               'accepted_outlines_on_exported', 'accepted_frames', 'accepted_frames_with_image', 'label_files',
               'label_lines', 'image_links', 'image_links_resolving_inside', 'raw_images', 'class_map_sha256')
 KIND_ORDER = (KIND_LIVE, KIND_STANDALONE, KIND_ARCHIVE, KIND_FORMER, KIND_SHARED)
-TEXT_SCAN_SUFFIXES = REWRITE_SUFFIXES
-TEXT_SCAN_MAX_BYTES = 64 << 20
 
 
 class BackupError(Exception):
@@ -1403,7 +1349,7 @@ def lock_holder(target: Path) -> str:
     parts = text.split('\t')
     if len(parts) == 3 and parts[1].isdigit() and pid_alive(int(parts[1])):
         return f'a {parts[0]} run (process {parts[1]}, since {parts[2]})'
-    return 'another run that records nothing about itself (a prune or clean-partial listing)'
+    return 'another run that records nothing about itself (a clean-partial listing)'
 
 
 def lock_refusal(target: Path, waits: str) -> Refused:
@@ -1513,18 +1459,7 @@ def tree_bytes(folder: Path) -> int:
     return total
 
 
-def tree_inodes(folder: Path) -> dict:
-    """{(device, inode): size} of every regular file under folder."""
-    out = {}
-    for root, dirs, files in os.walk(folder, followlinks=False):
-        for name in files:
-            st = os.lstat(os.path.join(root, name))
-            if stat.S_ISREG(st.st_mode):
-                out[(st.st_dev, st.st_ino)] = st.st_size
-    return out
-
-
-# ---------------------------------------------------------------- retention
+# ---------------------------------------------------------------- this tool's backups
 def own_backups(target: Path) -> tuple[list, list]:
     """(this tool's finished backups oldest first by sequence, other stamp-named folders) in target.
 
@@ -1548,489 +1483,6 @@ def own_backups(target: Path) -> tuple[list, list]:
         else:
             others.append(p)
     return by_sequence(ours), others
-
-
-@dataclass(frozen=True)
-class BackupInfo:
-    """What prune needs of one backup.
-
-    name: its stamp folder name. seq: its recorded sequence number (order of
-    writing). full: made without --project. files: {path: sha256} of its data
-    files, read from its own verified manifest, or None when it does not
-    verify or its manifest is not this tool's own output; why says which.
-    sizes: {path: bytes} of the same files (None when unknown).
-    """
-    name: str
-    seq: int
-    full: bool
-    files: Optional[dict]
-    why: str = ''
-    sizes: Optional[dict] = None
-
-
-@dataclass
-class PruneDecision:
-    """The backups that may be removed, why each kept backup outside the rule is kept, and the findings.
-
-    lost: {listed name: [(path, bytes, newest copy's backup, its bytes, other listed backups holding the same
-    version)]}, one row per record file whose version this backup holds and no kept backup does.
-    """
-    remove: list = field(default_factory=list)
-    lost: dict = field(default_factory=dict)
-    kept: dict = field(default_factory=dict)
-    findings: list = field(default_factory=list)
-    newest_verified: str = ''
-
-
-def infer_legacy_full(legacy: list) -> dict:
-    """{name: full} for backups whose BACKUP.json records no scope (made before tool version 1.1.0).
-
-    Such a backup counts as full-scope when it holds every root of every other
-    backup without a recorded scope; the set of those backups never grows, so
-    the answer never changes. On this machine that makes 20261231-063657 full
-    and 20261231-060417 (made with --project) not. Only the monthly pick uses
-    it; coverage is read from the files themselves.
-    """
-    roots = {row['name']: set(row['roots']) for row in legacy}
-    return {name: all(other <= mine for o, other in roots.items() if o != name) for name, mine in roots.items()}
-
-
-def fixed_content(path: str) -> bool:
-    """True for a file whose content never changes in a project: an image copy (under raw/) or a file under _external/."""
-    parts = path.split('/')
-    return IMAGE_DIR_NAME in parts[:-1] or parts[0] == EXTERNAL_DIR
-
-
-def check_meta(meta) -> str:
-    """'' when a BACKUP.json has the shape prune reads, else what is wrong with it."""
-    if not isinstance(meta, dict):
-        return f'it holds a JSON {type(meta).__name__}, not an object'
-    roots = meta.get('roots')
-    if not isinstance(roots, list) or not all(isinstance(r, dict) and isinstance(r.get('backup_prefix'), str)
-                                               for r in roots):
-        return 'its roots are not a list of folders with a backup_prefix'
-    if meta.get('scope') not in (None, 'all', 'selected'):
-        return f'its scope {meta.get("scope")!r} is neither all nor selected'
-    seq = meta.get('sequence')
-    if seq is not None and (not isinstance(seq, int) or isinstance(seq, bool) or seq < 0):
-        return f'its sequence {seq!r} is not a whole number of 0 or more'
-    return ''
-
-
-def own_manifest(backup: Path, cache: Optional[dict]) -> tuple[Optional[dict], str, Optional[dict]]:
-    """({path: sha256}, '', {path: bytes}) of the data files when the backup verifies and its manifest is the tool's own.
-
-    Own output means SHA256SUMS and SOURCES.tsv name the same data files, with
-    the same hash for every plain file (a database's copy is not its source's
-    bytes). Otherwise (None, why, None).
-    """
-    try:
-        problems = verify_backup(backup, cache)
-    except (Refused, OSError) as exc:
-        return None, f'it cannot be checked ({exc}), so it is kept and covers nothing', None
-    if problems:
-        return None, f'it does not verify ({problems[0]}), so it is kept for a person to look at and covers nothing', None
-    try:
-        listed_files = {os.fsdecode(rel): digest for rel, digest in parse_sums((backup / SUMS_NAME).read_bytes())
-                        if os.fsdecode(rel) not in MANIFEST_NAMES}
-        rows = read_tsv(backup / SOURCES_NAME, SOURCES_HEADER)
-    except (BackupError, OSError) as exc:
-        return None, f'its manifest is not this tool\'s own output ({exc}), so it is kept and covers nothing', None
-    sources = {r['backup_path']: r for r in rows}
-    if set(sources) != set(listed_files) or any(r['kind'] == 'file' and r['sha256'] != listed_files[p]
-                                                 for p, r in sources.items()):
-        return None, ('its SOURCES.tsv and SHA256SUMS do not name the same files, so its manifest is not this tool\'s '
-                      'own output; it is kept and covers nothing'), None
-    sizes = {}
-    for rel in listed_files:
-        try:
-            sizes[rel] = os.lstat(backup / rel).st_size
-        except OSError as exc:
-            return None, f'{rel} cannot be read ({exc}), so it is kept and covers nothing', None
-    return listed_files, '', sizes
-
-
-def backup_infos(backups: list, cache: Optional[dict] = None) -> list:
-    """BackupInfo for each backup folder: sequence and scope from BACKUP.json, files from its verified manifest.
-
-    A backup without a recorded sequence (made before tool version 1.2.0) is
-    ordered by name before every backup that has one; a backup whose
-    BACKUP.json is malformed is ordered before both and covers nothing.
-    """
-    metas, bad = {}, {}
-    for b in backups:
-        try:
-            meta = json.loads((b / META_NAME).read_text(encoding='utf-8'))
-            problem = check_meta(meta)
-        except (OSError, ValueError) as exc:
-            meta, problem = None, f'it cannot be read ({exc})'
-        if problem:
-            bad[b.name] = f'its BACKUP.json is malformed: {problem}; it is kept and covers nothing'
-        else:
-            metas[b.name] = meta
-    legacy_names = sorted(n for n, m in metas.items() if m.get('sequence') is None)
-    legacy_full = infer_legacy_full([{'name': n, 'roots': [r['backup_prefix'] for r in metas[n]['roots']]}
-                                     for n in legacy_names])
-    out = []
-    for b in backups:
-        if b.name in bad:
-            out.append(BackupInfo(b.name, -len(backups) - 1, False, None, bad[b.name]))
-            continue
-        meta = metas[b.name]
-        seq = meta['sequence'] if meta.get('sequence') is not None else legacy_names.index(b.name) - len(legacy_names)
-        full = meta['scope'] == 'all' if meta.get('scope') is not None else legacy_full[b.name]
-        files, why, sizes = own_manifest(b, cache)
-        out.append(BackupInfo(b.name, seq, full, files, why, sizes))
-    return out
-
-
-def keep_by_rule(entries: list, keep_newest: int, keep_months: int) -> set:
-    """Names the keep rule keeps: the newest keep_newest backups by sequence, and the first full-scope
-    backup (by sequence) of each of the keep_months most recent months (by name) that have one."""
-    ordered = sorted(entries, key=lambda e: (e.seq, e.name))
-    keep = {e.name for e in ordered[-keep_newest:]} if keep_newest else set()
-    oldest = {}
-    for e in ordered:
-        if e.full:
-            oldest.setdefault(e.name[:6], e.name)
-    for month in sorted(oldest, reverse=True)[:keep_months]:
-        keep.add(oldest[month])
-    return keep
-
-
-def decide_prune(entries: list, keep_newest: int, keep_months: int) -> PruneDecision:
-    """Decide which backups may be removed. Reads nothing: every fact is in entries.
-
-    Order is the recorded sequence number alone, never the name (a name is
-    only what the clock read). Two backups sharing a number make the order
-    unknown: nothing may be removed (a finding). Kept always: the keep rule's
-    backups; the newest backup (by sequence) whose files are known, and
-    everything newer; every backup whose files are not known (it does not
-    verify, or its manifest is not the tool's own; a finding). A backup
-    outside the rule may go only when newer kept backups whose files are
-    known hold every one of its files: an image copy or an _external file by
-    the same SHA-256 (at any path, since the bytes are what is kept), any
-    other file (a record that changes as people work) at the same path. So no
-    removal leaves an image without a copy of the same bytes, or a record
-    path without a newer verified copy. What a removal does lose, the older
-    versions of record files no kept backup holds, is named in lost.
-    """
-    ordered = sorted(entries, key=lambda e: (e.seq, e.name), reverse=True)
-    decision = PruneDecision()
-    numbered = [e.seq for e in entries if e.seq >= 0]
-    if len(set(numbered)) < len(numbered):
-        shared = sorted({n for n in numbered if numbered.count(n) > 1})
-        decision.findings.append(f'two or more backups record the same sequence number ({", ".join(map(str, shared))}),'
-                                 ' so their order is unknown and nothing may be removed until a person sorts it out')
-        decision.kept = {e.name: 'the order of the backups is in doubt' for e in entries}
-        decision.newest_verified = next((e.name for e in ordered if e.files is not None), '')
-        return decision
-    keep = keep_by_rule(entries, keep_newest, keep_months)
-    for e in ordered:
-        keep.add(e.name)
-        if e.files is not None:
-            decision.newest_verified = e.name
-            decision.kept[e.name] = 'the newest backup that verifies'
-            break
-        decision.findings.append(f'{e.name}: {e.why or "it does not verify"}')
-    else:
-        decision.findings.append('no backup in the target verifies')
-    covering = [e for e in ordered if e.name in keep and e.files is not None]
-    for e in ordered:
-        if e.name in keep:
-            continue
-        if e.files is None:
-            keep.add(e.name)
-            decision.findings.append(f'{e.name}: {e.why or "it does not verify"}')
-            continue
-        newer = [k for k in covering if k.seq > e.seq]
-        paths = set().union(*(k.files for k in newer)) if newer else set()
-        digests = set().union(*(k.files.values() for k in newer)) if newer else set()
-        alone = sorted(path for path, digest in e.files.items()
-                       if not (digest in digests if fixed_content(path) else path in paths))
-        if alone:
-            keep.add(e.name)
-            covering.append(e)
-            decision.kept[e.name] = (f'{len(alone)} of its files have no copy in a newer kept backup that verifies, '
-                                     f'for example {alone[0]}')
-            continue
-        decision.remove.append(e.name)
-    for e in entries:
-        if e.files is None and e.why and f'{e.name}: {e.why}' not in decision.findings:
-            decision.findings.append(f'{e.name}: {e.why}')
-    decision.remove.sort(key=lambda n: next(e.seq for e in entries if e.name == n))
-    decision.lost = lost_versions(entries, decision.remove)
-    return decision
-
-
-def lost_versions(entries: list, remove: list) -> dict:
-    """For each backup in remove, the record versions it holds that no kept backup holds (see PruneDecision.lost)."""
-    by_name = {e.name: e for e in entries}
-    kept = sorted((e for e in entries if e.name not in remove and e.files is not None), key=lambda e: e.seq)
-    held = {(p, d) for k in kept for p, d in k.files.items()}
-    lost = {}
-    for name in remove:
-        e = by_name[name]
-        rows = []
-        for path in sorted(p for p in e.files if not fixed_content(p)):
-            if (path, e.files[path]) in held:
-                continue
-            newest = next((k for k in reversed(kept) if path in k.files), None)
-            others = [n for n in remove if n != name and by_name[n].files.get(path) == e.files[path]]
-            rows.append((path, (e.sizes or {}).get(path), newest.name if newest else '',
-                         (newest.sizes or {}).get(path) if newest else None, others))
-        if rows:
-            lost[name] = rows
-    return lost
-
-
-def lost_lines(rows: list) -> list:
-    """Plain sentences for PruneDecision.lost rows of one listed backup."""
-    lines = []
-    for path, size, newest, newest_size, others in rows:
-        size_text = f'{size:,} bytes' if size is not None else 'size unknown'
-        line = f'older version of {path} ({size_text}) is lost if this backup is removed'
-        if others:
-            line += f'; the same version is also in {", ".join(others)}, so it is lost once all of them are removed'
-        lines.append(line)
-        if newest and newest_size is not None and size is not None and newest_size < size:
-            empty = ', which is empty' if newest_size <= EMPTY_RECORD_MAX_BYTES else ''
-            lines.append(f'warning: the newest copy of {path}, in {newest}, is smaller ({newest_size:,} bytes against '
-                         f'{size:,}){empty}; this older version may be the good one')
-    return lines
-
-
-def sums_digest(backup: Path) -> str:
-    """SHA-256 of a backup's SHA256SUMS: names its content for a removal list."""
-    return hash_file(backup / SUMS_NAME)
-
-
-def plan_removal(target: Path, args) -> tuple[list, PruneDecision, dict]:
-    """Verify every backup of this tool in target and decide; return (backups, decision, {name: folder})."""
-    ours, others = own_backups(target)
-    for p in others:
-        print(f'left alone: {p} is not a backup this tool made')
-    cache, folders = {}, {b.name: b for b in ours}
-    decision = decide_prune(backup_infos(ours, cache), args.keep_newest, args.keep_months)
-    return ours, decision, folders
-
-
-def freed_bytes(ours: list, removing: list) -> dict:
-    """{name: bytes its removal frees}, shared files counted once, files kept elsewhere not at all."""
-    names = {b.name for b in removing}
-    kept_inodes = {}
-    for backup in ours:
-        if backup.name not in names:
-            kept_inodes.update(tree_inodes(backup))
-    counted, out = set(), {}
-    for backup in removing:
-        inodes = tree_inodes(backup)
-        out[backup.name] = sum(size for key, size in inodes.items() if key not in kept_inodes and key not in counted)
-        counted.update(inodes)
-    return out
-
-
-def save_removal_list(target: Path, rows: list, keep_newest: int, keep_months: int) -> Optional[Path]:
-    """Write a removal list, and its SHA-256 beside it, in the status folder.
-
-    rows: (path, bytes in files, bytes freed, SHA256SUMS digest, [sentences]); each sentence is written as a
-    '# ' line under its row. Returns the list's path, or None (said on stderr) when it cannot be written.
-    """
-    folder = state_dir() / REMOVAL_LISTS_DIR
-    stamp = now_ast().strftime(STAMP_FORMAT)
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f'{stamp}-{os.getpid()}.tsv'
-        lines = [REMOVAL_LIST_MARKER, f'# target\t{escape_text(str(target))}',
-                 f'# keep rule\t{keep_newest}\t{keep_months}', f'# made\t{now_ast().strftime(TEXT_TIME)}',
-                 '\t'.join(REMOVAL_HEADER)]
-        for r in rows:
-            lines.append('\t'.join([escape_text(r[0]), str(r[1]), str(r[2]), r[3]]))
-            lines += [f'# {escape_text(sentence)}' for sentence in r[4]]
-        body = ('\n'.join(lines) + '\n').encode('utf-8')
-        with open(path, 'xb') as fh:
-            fh.write(body)
-        with open(str(path) + REMOVAL_HASH_SUFFIX, 'x', encoding='utf-8') as fh:
-            fh.write(hashlib.sha256(body).hexdigest() + '\n')
-        return path
-    except OSError as exc:
-        print(f'The removal list cannot be saved in {folder}: {exc}; nothing can be removed from this listing.',
-              file=sys.stderr)
-        return None
-
-
-def list_digest(path: Path) -> str:
-    """The SHA-256 of a removal list, once it matches the one prune saved beside it. Raises Refused otherwise.
-
-    Lists sit in the status folder, outside the backups; a list whose bytes
-    changed, or a copy under another name, does not match and is refused.
-    """
-    sidecar = Path(str(path) + REMOVAL_HASH_SUFFIX)
-    try:
-        digest = hash_file(path)
-    except OSError as exc:
-        raise Refused(f'The removal list {path} cannot be read: {exc}.') from exc
-    try:
-        recorded = sidecar.read_text(encoding='utf-8').strip()
-    except OSError:
-        recorded = ''
-    if digest != recorded:
-        raise Refused(f'The removal list {path} was changed since prune saved it, or prune did not save it under this '
-                      f'name: its SHA-256 does not match {sidecar}. Nothing is removed; run prune for a new list.')
-    return digest
-
-
-def read_removal_list(path: Path) -> tuple[Path, tuple, dict]:
-    """(target, (keep_newest, keep_months), {path: row}) of a removal list. Raises Refused naming what is wrong."""
-    try:
-        lines = path.read_text(encoding='utf-8').split('\n')
-    except (OSError, UnicodeDecodeError) as exc:
-        raise Refused(f'The removal list {path} cannot be read: {exc}.') from exc
-    rule = lines[2].split('\t') if len(lines) > 2 else []
-    if len(lines) < 5 or lines[0] != REMOVAL_LIST_MARKER or not lines[1].startswith('# target\t') \
-            or len(rule) != 3 or rule[0] != '# keep rule' or not rule[1].isdigit() or not rule[2].isdigit() \
-            or int(rule[1]) < 1 or tuple(lines[4].split('\t')) != REMOVAL_HEADER:
-        raise Refused(f'{path} is not a removal list written by this tool\'s prune command.')
-    target = Path(unescape_text(lines[1].split('\t', 1)[1]))
-    rows = {}
-    for number, line in enumerate(lines[5:], 6):
-        if not line or line.startswith('# '):
-            continue
-        cells = line.split('\t')
-        if len(cells) != len(REMOVAL_HEADER) or not cells[1].isdigit() or not cells[2].isdigit():
-            raise Refused(f'{path} line {number} is not a row of a removal list.')
-        rows[unescape_text(cells[0])] = {'bytes_in_files': int(cells[1]), 'bytes_freed': int(cells[2]),
-                                         'sums_sha256': cells[3]}
-    return target, (int(rule[1]), int(rule[2])), rows
-
-
-def run_prune(args) -> int:
-    """The prune command: list the backups that may be removed, with paths and sizes, and save the list.
-
-    It removes nothing. The remove command takes paths from the saved list.
-    Never listed: a backup the keep rule keeps, the newest backup that
-    verifies and anything newer, a backup that does not verify or whose
-    manifest is not the tool's own (a finding), a backup holding a file no
-    newer kept verified backup holds (decide_prune), and any folder this tool
-    did not make.
-    """
-    target = Path(args.target) if args.target else locate_target()[0]
-    if not own_backups(target)[0]:
-        print(f'No backups of this tool in {target}.')
-        return EXIT_OK
-    lock = take_listing_lock(target, 'prune')
-    try:
-        ours, decision, folders = plan_removal(target, args)
-        for name, why in sorted(decision.kept.items()):
-            print(f'kept: {target / name}: {why}')
-        removing = [folders[n] for n in decision.remove]
-        freed = freed_bytes(ours, removing)
-        print(f'keep rule: the newest {args.keep_newest} by sequence and the first full backup of each of the '
-              f'{args.keep_months} most recent months, and no removal that leaves a file without a copy in a newer '
-              f'verified backup; {len(ours)} backup(s), {len(removing)} may be removed')
-        if removing:
-            print('Removing a listed backup loses the older versions of record files (annotations) it holds that no '
-                  'kept backup holds; each is named under it.')
-        rows = []
-        for backup in removing:
-            size = tree_bytes(backup)
-            sentences = lost_lines(decision.lost.get(backup.name, []))
-            rows.append((str(backup), size, freed[backup.name], sums_digest(backup), sentences))
-            print(f'would remove: {backup} ({size:,} bytes in its files, {freed[backup.name]:,} bytes freed)')
-            for sentence in sentences:
-                print(f'  {sentence}')
-            if not sentences:
-                print('  every record file it holds is also in a kept backup, byte for byte')
-        print(f'would free: {sum(freed.values()):,} bytes')
-        findings = list(decision.findings) + future_stamps(ours)
-        for finding in findings:
-            name, _, why = finding.partition(': ')
-            print(f'finding: {target / name}: {why}' if why and STAMP_PATTERN.fullmatch(name) else f'finding: {finding}')
-    finally:
-        lock.close()
-    if rows:
-        saved = save_removal_list(target, rows, args.keep_newest, args.keep_months)
-        if saved:
-            print(f'removal list: {saved}')
-            print(f'To remove some or all of them: independent_backup.py remove --list {saved} <path> [<path> ...]')
-        else:
-            return EXIT_FINDINGS
-    else:
-        print('Nothing may be removed; no removal list is saved.')
-    return EXIT_FINDINGS if findings else EXIT_OK
-
-
-def future_stamps(backups: list) -> list:
-    """A clock fault finding for each backup stamped more than CLOCK_TOLERANCE after the clock now."""
-    now = now_ast()
-    out = []
-    for backup in backups:
-        stamped = datetime.strptime(backup.name, STAMP_FORMAT).replace(tzinfo=AST)
-        if stamped - now > CLOCK_TOLERANCE:
-            out.append(f'{backup.name}: clock fault: its stamp is {(stamped - now).days} day(s) after the clock reads '
-                       f'now ({now.strftime(TEXT_TIME)}), so the clock was wrong when it was written. It is ordered by '
-                       f'its sequence number {recorded_sequence(backup)}, never by its name, and blocks no later backup.')
-    return out
-
-
-def run_remove(args) -> int:
-    """The remove command: remove exactly the named backups, each on the given removal list, once per list.
-
-    Refused before anything is removed: a list that is not prune's, a list
-    already used, a path not on it, a backup whose SHA256SUMS changed since
-    the listing, and a backup the decision made now, under the keep rule the
-    list records, would keep (its covering backup stopped verifying, or a
-    newer one was removed). Removal unlinks
-    names only (remove_tree).
-    """
-    list_path = Path(args.list)
-    digest = list_digest(list_path)
-    target, (args.keep_newest, args.keep_months), rows = read_removal_list(list_path)
-    args.resolved_target = str(target)
-    used = state_dir() / REMOVAL_LISTS_DIR / f'{REMOVAL_USED_PREFIX}{digest}'
-    if os.path.lexists(used):
-        raise Refused(f'The removal list {list_path} was used already ({used}); run prune for a new list.')
-    named = list(dict.fromkeys(args.backups))
-    missing = [p for p in named if p not in rows]
-    if missing:
-        raise Refused(f'{", ".join(missing)} is not on the removal list {list_path}; only paths on it are removed.')
-    lock = take_lock(target, 'remove')
-    try:
-        ours, decision, folders = plan_removal(target, args)
-        args.newest_verified = str(target / decision.newest_verified) if decision.newest_verified else ''
-        problems = []
-        for path in named:
-            folder = Path(path)
-            if folder.parent != target or folder.name not in folders:
-                problems.append(f'{path} is no longer a backup of this tool in {target}')
-            elif folder.name not in decision.remove:
-                problems.append(f'{path} is no longer safe to remove: '
-                                f'{decision.kept.get(folder.name) or "the decision made now keeps it"}')
-            elif sums_digest(folder) != rows[path]['sums_sha256']:
-                problems.append(f'{path} changed since the listing')
-        if problems:
-            raise Refused('Nothing is removed: ' + '; '.join(problems) + '. Run prune for a new list.')
-        try:
-            with open(used, 'x', encoding='utf-8') as fh:
-                fh.write(f'{list_path} used {now_ast().strftime(TEXT_TIME)} by process {os.getpid()}\n'
-                         + '\n'.join(named) + '\n')
-        except FileExistsError:
-            raise Refused(f'The removal list {list_path} was used already; run prune for a new list.')
-        removing = [Path(p) for p in named]
-        freed = freed_bytes(ours, removing)
-        removed = []
-        for folder in removing:
-            size = tree_bytes(folder)
-            remove_tree(folder)
-            gone = not os.path.lexists(folder)
-            print(f'removed: {folder} ({size:,} bytes in its files, {freed[folder.name]:,} bytes freed)'
-                  if gone else f'not removed: {folder}')
-            if gone:
-                removed.append(str(folder))
-        args.removed, args.findings = removed, list(decision.findings)
-    finally:
-        release_lock(lock)
-    return EXIT_OK if len(removed) == len(named) else EXIT_FINDINGS
 
 
 # ---------------------------------------------------------------- status for the desktop
@@ -2069,7 +1521,7 @@ def read_status(path: Path) -> tuple[Optional[dict], str]:
 
 def write_status(state: str, code: int, message: str, started: str, target: str, backup: str = '',
                  last_good: Optional[str] = None, name: str = STATUS_NAME, command: str = 'backup') -> None:
-    """Write one status file atomically: the outcome of one real backup or prune run.
+    """Write one status file atomically: the outcome of one real backup run.
 
     state is running, done, findings, refused, failed or stale. last_good_backup
     is last_good when given, else the newest backup of this tool in target that
@@ -2169,7 +1621,7 @@ def run_status(args) -> int:
     """The status command: print the status files, marking a running backup status stale first when it is."""
     why = mark_stale()
     worst = EXIT_OK
-    for name in (STATUS_NAME, REMOVAL_STATUS_NAME):
+    for name in (STATUS_NAME,):
         path = state_dir() / name
         status, damaged = read_status(path)
         if damaged:
@@ -2208,27 +1660,6 @@ def run_backup_with_status(args) -> int:
     write_status('findings' if code == EXIT_FINDINGS else 'done', code,
                  f'{len(found)} finding(s): {found[0]}' if found else 'backup written', started, target, written,
                  last_good=written if written and getattr(args, 'verified', False) else None)
-    return code
-
-
-def run_remove_with_status(args) -> int:
-    """Run the remove command and record its outcome in the removal status file."""
-    started = now_ast().strftime(TEXT_TIME)
-
-    def put(state, code, message):
-        target = getattr(args, 'resolved_target', '')
-        write_status(state, code, message, started, target, last_good=getattr(args, 'newest_verified', None),
-                     name=REMOVAL_STATUS_NAME, command='remove')
-    try:
-        code = run_remove(args)
-    except Refused as exc:
-        put('refused', EXIT_REFUSED, str(exc))
-        raise
-    except BaseException as exc:
-        put('failed', EXIT_REFUSED, f'{type(exc).__name__}: {exc}')
-        raise
-    removed = getattr(args, 'removed', [])
-    put('done' if code == EXIT_OK else 'findings', code, f'{len(removed)} backup(s) removed: ' + ', '.join(removed))
     return code
 
 
@@ -2425,7 +1856,7 @@ def require_backup(backup: Path) -> None:
 def cached_hash(path: Path, cache: Optional[dict]) -> str:
     """hash_file(path), remembered by device, inode, size and modification time when cache is a dict.
 
-    Backups share unchanged files through hard links, so one prune hashes each shared file once.
+    Backups share unchanged files through hard links, so checking several backups hashes each shared file once.
     """
     if cache is None:
         return hash_file(path)
@@ -2797,16 +2228,6 @@ def _margin(text: str) -> float:
     return value
 
 
-def _count(low: int):
-    """argparse type factory: a whole number from low up."""
-    def parse(text: str) -> int:
-        value = int(text)
-        if value < low:
-            raise argparse.ArgumentTypeError(f'must be {low} or more')
-        return value
-    return parse
-
-
 def _rounds(text: str) -> int:
     """argparse type: a round count from 1 to MAX_ROUNDS_LIMIT."""
     value = int(text)
@@ -2816,7 +2237,7 @@ def _rounds(text: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line: backup (default), verify, restore, restore-check, clean-partial, prune."""
+    """The command line: backup (default), verify, restore, restore-check, clean-partial, status."""
     parser = argparse.ArgumentParser(prog='independent_backup.py', description=__doc__.split('\n\n')[1],
                                      allow_abbrev=False)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -2847,14 +2268,6 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('--target')
     c.add_argument('--run', action='store_true')
     sub.add_parser('status', help='print the status of the last real run, marking a stopped run stale')
-    pr = sub.add_parser('prune', allow_abbrev=False, help='list, with paths and sizes, the backups that may be removed, and save the list')
-    pr.add_argument('--target')
-    pr.add_argument('--keep-newest', type=_count(1), default=int(os.environ.get(KEEP_NEWEST_ENV) or KEEP_NEWEST))
-    pr.add_argument('--keep-months', type=_count(0), default=int(os.environ.get(KEEP_MONTHS_ENV) or KEEP_MONTHS))
-    rm = sub.add_parser('remove', allow_abbrev=False,
-                        help='remove backups named on a removal list that prune saved (each list serves one run)')
-    rm.add_argument('--list', required=True, help='the removal list prune saved')
-    rm.add_argument('backups', nargs='+', help='exact backup paths from that list')
     return parser
 
 
@@ -2871,7 +2284,7 @@ def main(argv=None) -> int:
                          now_ast().strftime(TEXT_TIME), target_in_argv(argv))
         raise
     handlers = {'backup': run_backup_with_status, 'verify': run_verify, 'restore-check': run_restore_check,
-                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune, 'remove': run_remove_with_status,
+                'restore': run_restore, 'clean-partial': run_clean_partial,
                 'status': run_status}
     try:
         return handlers[args.command](args)
