@@ -5532,7 +5532,8 @@ async function refreshStep6DataSummary() {
     const notesEl = document.getElementById('s6-data-notes');
     if (!picEl && !splitEl) return;
     // The lines Train writes to its log about files the source leaves out or
-    // reads whole, one per line, the same words; empty when every file is named.
+    // reads whole, in the same words, then the summary's own warnings (a class
+    // Min samples per class drops, a split that falls back), one per line.
     const showNotes = (lines) => {
         if (!notesEl) return;
         notesEl.textContent = '';
@@ -5554,7 +5555,7 @@ async function refreshStep6DataSummary() {
             return;
         }
         if (picEl) picEl.textContent = (data && data.pictures_sentence) || '';
-        showNotes(data && data.source_notes);
+        showNotes((data && data.source_notes || []).concat(data && data.warnings || []));
         if (splitEl) splitEl.textContent = (data && data.split && data.split.sentence) || '';
     } catch (e) {
         if (token !== _s6DataSummaryReq) return;

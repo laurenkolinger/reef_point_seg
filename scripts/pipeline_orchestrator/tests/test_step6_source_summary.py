@@ -487,6 +487,8 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
         tpl = f.read()
     check(tpl.count('id="s6-data-notes"') == 1 and "data.source_notes" in js and "s6-data-notes" in js,
           "the Train panel draws the lines under the picture count")
+    check("showNotes((data && data.source_notes || []).concat(data && data.warnings || []))" in js,
+          "and the summary's own warnings (a class Min samples drops, a split that falls back) after them")
     check("Train leaves out because the source does not name them" in tpl,
           "and the Pictures tooltip says what the line means")
 
