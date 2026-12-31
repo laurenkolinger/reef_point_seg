@@ -977,6 +977,104 @@ def test_status_file():
             make_writable(bk)
 
 
+def test_status_folder_is_a_declared_location():
+    import yaml
+    block = yaml.safe_load((B.REPO_DIR / 'module.yaml').read_text())['locations'][B.STATE_LOCATION_KEY]
+    check(block['kind'] == 'state' and block['env'] == B.STATE_ENV
+          and block['default'].endswith('/.local/state/vicarius/reef_point_seg'),
+          f'module.yaml declares the status folder as a state location named by the module id ({block})')
+    with fixture() as (tmp, inprocess, target):
+        os.environ.pop(B.STATE_ENV)
+        where = tmp / 'library_state'
+
+        class Library:
+            @staticmethod
+            def export(mid, live_locations=None):
+                check(mid == 'reef_point_seg' and B.STATE_LOCATION_KEY in live_locations, 'the library is asked for the module')
+                return {B.STATE_ENV: str(where), B.TARGET_ENV: str(target)}
+        saved = B.load_location_library
+        B.load_location_library = lambda: Library
+        try:
+            code, _ = run(backup_args(inprocess, target, tmp, '--run'))
+        finally:
+            B.load_location_library = saved
+        check(code == B.EXIT_OK and (where / B.STATUS_NAME).is_file(),
+              'the status file goes where the locations library resolves the declared location')
+        make_writable(only_backup(target))
+
+
+def test_last_good_backup_is_on_this_target():
+    with fixture() as (tmp, inprocess, target):
+        run(backup_args(inprocess, target, tmp, '--run'))
+        first = only_backup(target)
+        other = tmp / 'home' / 'vicarius_backups' / 'other'
+        B.free_bytes = lambda path: 0
+        run(backup_args(inprocess, other, tmp, '--run'))
+        st = status_of(tmp)
+        check(st['state'] == 'refused' and st['last_good_backup'] == '',
+              f'a refused run on another target names no backup of the first target ({st["last_good_backup"]!r})')
+        run(backup_args(inprocess, target, tmp, '--run'))
+        check(status_of(tmp)['last_good_backup'] == str(first), 'a refused run names the newest backup on its own target')
+        make_writable(first)
+        moved = target / '20200101-000000'
+        os.rename(first, moved)
+        B.remove_tree(moved)
+        run(backup_args(inprocess, target, tmp, '--run'))
+        check(status_of(tmp)['last_good_backup'] == '', 'a removed backup is never named')
+
+
+def test_rejected_command_line_writes_status():
+    with fixture() as (tmp, inprocess, target):
+        code, _ = run(backup_args(inprocess, target, tmp, '--run', '--margin-gib', '5'))
+        st = status_of(tmp)
+        check(code == 2 and st['state'] == 'refused' and 'command line' in st['message'],
+              f'a rejected command line of a real run is a refused status ({st.get("message")})')
+
+
+def test_running_status_goes_stale():
+    with fixture() as (tmp, inprocess, target):
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        B.write_status('running', -1, 'writing', 'then', str(target))
+        path = tmp / 'state' / B.STATUS_NAME
+        st = json.loads(path.read_text())
+        check('stale_after' in st, 'a running status says when it goes stale')
+        st['pid'] = dead.pid
+        path.write_text(json.dumps(st))
+        code, text = run(['status'])
+        check(status_of(tmp)['state'] == 'stale' and 'stale' in text and code == B.EXIT_FINDINGS,
+              f'a running status whose process is gone is marked stale (exit {code})')
+        B.write_status('running', -1, 'writing', 'then', str(target))
+        st = json.loads(path.read_text())
+        st['stale_after'] = '2000-01-01 00:00:00 AST'
+        path.write_text(json.dumps(st))
+        run(['status'])
+        check(status_of(tmp)['state'] == 'stale', f'a running status past its stated time ({B.RUNNING_STALE_AFTER_HOURS} h) is stale')
+        B.write_status('running', -1, 'writing', 'then', str(target))
+        code, text = run(['status'])
+        check(status_of(tmp)['state'] == 'running' and code == B.EXIT_OK, 'a live, recent running status stays running')
+        B.write_status('running', -1, 'writing', 'then', str(target))
+        st = json.loads(path.read_text())
+        st['pid'] = dead.pid
+        path.write_text(json.dumps(st))
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        log = (only_backup(target) / 'backup.log').read_text()
+        check('stale' in log and status_of(tmp)['state'] == 'done', 'the next run logs the stale run and writes its own outcome')
+        make_writable(only_backup(target))
+
+
+def test_prune_reports_a_failing_newest_backup():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
+        os.chmod(backups[1], 0o755)
+        (backups[1] / 'stray.txt').write_text('x')
+        code, text = run(['prune', '--target', str(target), '--keep-newest', '14', '--keep-months', '12'])
+        check(code == B.EXIT_FINDINGS and str(backups[1]) in text and 'does not verify' in text,
+              f'prune reports that the newest backup does not verify (exit {code})')
+        for b in backups:
+            make_writable(b)
+
+
 def make_backups(tmp, inprocess, target, names):
     """Run small backups of run_A_AT and rename them to the given stamps, oldest first."""
     for name in names:
