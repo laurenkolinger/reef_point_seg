@@ -900,6 +900,25 @@ def test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence():
             os.chmod(images, 0o755)
 
 
+def test_the_box_project_note_says_images():
+    """The note above the Images row on a box project, its tooltip and the
+    project's own order sentence say image, the term of the row below them."""
+    with open(os.path.join(_ORCH, "templates", "index.html"), encoding="utf-8") as f:
+        tpl = f.read()
+    with open(os.path.join(_ORCH, "static", "orchestrator.js"), encoding="utf-8") as f:
+        js = f.read()
+    at = tpl.find('id="s6-bbox-source-note"')
+    note_tip = tpl[at:tpl.find("</div>", at)]
+    js_at = js.find("note.innerHTML = 'Learning from <strong>'")
+    note_text = js[js_at:js.find(";", js_at)]
+    check(at > 0 and "folder named here, which holds images with a box" in note_tip
+          and not _OTHER_TERMS.search(note_tip), f"the note's tooltip says image: {note_tip[:300]}")
+    check(js_at > 0 and "a folder of images with a box already drawn" in note_text
+          and not _OTHER_TERMS.search(note_text), f"the note says image: {note_text}")
+    check("read the folder of pictures whose boxes" not in tpl,
+          "the box project's order sentence says image too")
+
+
 def test_the_source_readers_catch_only_named_errors():
     """No catch-all on the path from a source to the panel and to Start
     Training, and the panel draws an error once, on the image count row."""
@@ -1151,6 +1170,7 @@ if __name__ == "__main__":
     run(test_a_link_to_a_file_that_is_gone_is_a_missing_file)
     run(test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence)
     run(test_the_source_readers_catch_only_named_errors)
+    run(test_the_box_project_note_says_images)
     print("ERRORS:")
     run(test_missing_folder_is_400)
     run(test_empty_all_images_does_not_crash)

@@ -172,7 +172,7 @@ JARGON_NEVER = (
     "composite", "segmenter", "detector", "weights",
     "the card", "cards", "chip",
 )
-# "frame" is the codebase's word for a picture. The one place a student meets
+# "frame" is the codebase's word for an image. The one place a student meets
 # it is the Model Inference source named "Unused survey frames" on screen.
 FRAME_ALLOWED_IN = "survey frames"
 
@@ -183,7 +183,7 @@ TAUGHT_BEFORE_USED = {
     "annotator": "tracing",
     "mask": "outline",
     "epoch": "pass",
-    "batch": "picture",
+    "batch": "image",
     "champion": "best",
     "confidence": "sure",
     "loss": "wrong",
@@ -534,7 +534,7 @@ def test_no_untaught_word_reaches_a_student():
         for m in re.finditer(r"\bframes?\b", text):
             around = text[max(0, m.start() - 12):m.end() + 2]
             check(FRAME_ALLOWED_IN in around,
-                  f"{sid}: {'frame'!r} is the codebase's word for a picture, got {around!r}")
+                  f"{sid}: {'frame'!r} is the codebase's word for an image, got {around!r}")
     for track in ("boxes", "outlines"):
         seen = ""
         for s in track_steps(CONTENT, track):
@@ -546,8 +546,12 @@ def test_no_untaught_word_reaches_a_student():
                       f"{track}/{s['id']}: {term!r} is used before {plain!r} explains it")
             seen += " " + text
     joined = " ".join(strip_tags(s["body"]) for s in CONTENT["steps"]).lower()
-    check("a folder of pictures" in joined or "folder of pictures" in joined,
+    check("a folder of images" in joined or "folder of images" in joined,
           "the tour says in plain words what a training folder is")
+    with open(CONTENT_JS, encoding="utf-8") as f:
+        raw = f.read()
+    found = sorted({m.group(0).lower() for m in re.finditer(r"\bpictures?\b", raw, re.IGNORECASE)})
+    check(not found, f"image is the one term for an image in the tour, never {found}")
 
 
 def test_copy_rules():
@@ -645,7 +649,7 @@ def test_the_training_wait_and_the_first_and_last_screens():
         check(wait["anchor"] == "#s6-progress", "the wait rings the panel's own progress bar")
         low = strip_tags(wait["body"]).lower()
         check("wrong" in low and "loss" in low, "while waiting the copy says what the trainer measures")
-        check("kept back" in low, "and says the pictures kept back are never shown to it")
+        check("kept back" in low, "and says the images kept back are never shown to it")
     start = by_id.get("train-start")
     check(start is not None and start["anchor"] == "#s6-run-btn", "the start step rings the Start Training button")
     welcome = by_id.get("welcome")
