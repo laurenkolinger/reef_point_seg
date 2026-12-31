@@ -39,7 +39,7 @@ from mask_ops import (
     strip_review_tag,
 )
 from export_yolo import load_class_map, save_class_map, export_batch, update_data_yaml, NEG
-from _export_release import ExportAttempt  # noqa: E402
+from _export_release import ExportAttempt, failure_sentence  # noqa: E402
 from render_overlay import render_segmentation_overlays
 from provenance import (compute_label_outcomes, ast_now, frames_with_ledger_drift,
                         read_prior_screening, write_provenance_frames)
@@ -4795,8 +4795,7 @@ def do_export():
             attempt.publish()
     except Exception as e:  # noqa: BLE001 - every cut leaves the release as it was
         log(f"[export] stopped before it was published: {e}")
-        return jsonify({'error': (f"The export stopped before it was published, so the last complete "
-                                  f"export is unchanged and no frame was marked exported: {e}")}), 500
+        return jsonify({'error': failure_sentence(e)}), 500
     if attempt.notice:
         log(f"[export] {attempt.notice}")
 

@@ -84,6 +84,29 @@ class ReleaseError(ValueError):
     """A release cannot be read or written safely; the message says what to do."""
 
 
+class HardLinkRefused(ReleaseError):
+    """The disk holding an export refuses the hard links every export uses."""
+
+
+# Errors link() gives on a disk, or across disks, that cannot hold a hard link.
+_NO_HARD_LINK_ERRNOS = frozenset({errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+def failure_sentence(e):
+    """The sentence an annotator answers a stopped export with.
+
+    Parameters:
+        e: the exception that stopped the export.
+    Returns:
+        HardLinkRefused's own plain sentence, or for any other error the
+        sentence that the last complete export is unchanged, then the error.
+    """
+    if isinstance(e, HardLinkRefused):
+        return str(e)
+    return ("The export stopped before it was published, so the last complete export is unchanged "
+            f"and no frame was marked exported: {e}")
+
+
 def _step(name):
     """Mark one step of a publish; a test hook may stop the process here."""
     if FAULT_HOOK is not None:
@@ -437,7 +460,16 @@ def _seed_entry(src, dst, retarget_from=None):
             target = os.path.relpath(real, os.path.dirname(dst))
         os.symlink(target, dst)
     elif os.path.isfile(src):
-        os.link(src, dst)
+        try:
+            os.link(src, dst)
+        except OSError as e:
+            if e.errno not in _NO_HARD_LINK_ERRNOS:
+                raise
+            raise HardLinkRefused(
+                f"The export stopped because the disk holding {os.path.dirname(dst)} does not allow hard "
+                f"links, which every export uses to carry the last export's files forward without copying "
+                f"them, so nothing changed: the last complete export is unchanged and no frame was marked "
+                f"exported.") from e
 
 
 def _seed_folder(src_dir, dst_dir, retarget=False):
@@ -540,11 +572,12 @@ class ExportAttempt:
     # -- the top-level links -------------------------------------------------
     def _link_name(self, name):
         """Make <export>/<name> the fixed link into _export/current/<name>,
-        swapping out a real file or folder in one step and moving it aside."""
+        swapping out a real file or folder in one step and moving it aside.
+        Returns True when a real file or folder was moved aside."""
         top = os.path.join(self.export_dir, name)
         want = os.path.join(RELEASE_DIR, CURRENT, name)
         if os.path.islink(top) and os.readlink(top) == want:
-            return
+            return False
         tmp = os.path.join(self.export_dir, f'.{name}.release-link')
         if os.path.lexists(tmp):
             if os.path.islink(tmp):
@@ -554,23 +587,29 @@ class ExportAttempt:
         os.symlink(want, tmp)
         if not os.path.lexists(top):
             os.rename(tmp, top)
-            return
+            return False
         if os.path.islink(top):
             os.replace(tmp, top)
-            return
+            return False
         if exchange(tmp, top):
             self._set_aside(tmp, rel_name=name)
         else:
             self._set_aside(top, rel_name=name)
             os.rename(tmp, top)
+        return True
 
     def _link_top(self, prefix=''):
+        """Link every published name of the current generation at the top;
+        returns the names whose real file or folder was moved aside."""
         gen = current_generation(self.export_dir)
+        moved = []
         for name in PUBLISHED_NAMES:
             if gen and os.path.lexists(os.path.join(gen, name)):
-                self._link_name(name)
+                if self._link_name(name):
+                    moved.append(name)
                 if prefix:
                     _step(f'{prefix}{name}')
+        return moved
 
     # -- generations ---------------------------------------------------------
     def _new_generation_name(self):
@@ -621,8 +660,13 @@ class ExportAttempt:
             self._recover(earlier)
             if self._needs_move_in():
                 self._move_in_old_export()
-            elif self._current is not None:
-                self._link_top()
+            elif self._current is not None and self._link_top():
+                # A first export cut after its switch left the old flat
+                # files at the top; linking them just now moved them aside.
+                self.notice = (f"The export before this one was cut while it moved the old export in, so "
+                               f"VICARIUS finished moving the old export in; its flat files are in "
+                               f"{HOLDING_DIR}/{self.stamp} and the last complete export is as it was.")
+                self.log(f"[export] {self.notice}")
             os.makedirs(self.root, exist_ok=True)
             self.gen_dir = os.path.join(self.root, self._new_generation_name())
             os.makedirs(self.gen_dir)
