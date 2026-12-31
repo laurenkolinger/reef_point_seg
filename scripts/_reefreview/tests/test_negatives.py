@@ -255,6 +255,25 @@ def main():
           f"left_out_sentence names the total and each reason: {text}")
     check(N.left_out_sentence({}) == '', "nothing left out: no sentence")
 
+    section("14. labels_confirmed_absent: every label of a build recorded absent on the frame")
+    two = frame(label_outcomes={'PA': absent(), 'MC': absent('MG')})
+    check(N.labels_confirmed_absent(two, ['PA', 'MC']) is True, "PA and MC both recorded absent: True")
+    check(N.labels_confirmed_absent(frame(), ['PA', 'MC']) is False,
+          "MC never recorded (a label added after the review): False")
+    check(N.labels_confirmed_absent(frame(reviewed=False), ['PA']) is False, "unreviewed: False")
+    check(N.labels_confirmed_absent(frame(label_outcomes={'PA': absent(reviewer='')}), ['PA']) is False,
+          "unsigned: False")
+    ofav = frame(masks=[mask(species='OFAV')], label_outcomes={'PA': absent(), 'OFAV': dict(absent(), outcome='found_manual')})
+    check(N.labels_confirmed_absent(ofav, ['PA']) is True,
+          "a frame holding only OFAV, PA recorded absent, is a PA negative for a PA-only build")
+    check(N.labels_confirmed_absent(frame(masks=[mask('pending')]), ['PA']) is False,
+          "a pending PA mask: False")
+    check(N.labels_confirmed_absent(frame(masks=[mask('pending', species='')]), ['PA']) is False,
+          "a pending mask with no label: False")
+    check(N.labels_confirmed_absent(frame(), []) is False, "an empty label list proves nothing: False")
+    check(N.labels_confirmed_absent(frame(masks='x'), ['PA']) is False, "unreadable: False")
+    check(N.labels_confirmed_absent('x', ['PA']) is False, "not a record: False")
+
 
 try:
     main()
