@@ -410,6 +410,16 @@ body::after {
   padding: 0 7px; white-space: nowrap; flex-shrink: 0;
 }
 .save-pending[hidden] { display: none; }
+/* Edits the server refused only because their frame changed after this
+   window loaded it: kept, with the two things that can be done with them. */
+.kept-edit {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  font-family: 'Space Mono', monospace; font-size: 12px; color: var(--warn, #e0a030);
+  border: 1px solid currentColor; border-radius: var(--radius);
+  padding: 0 0 0 7px; white-space: nowrap;
+}
+.kept-edit[hidden] { display: none; }
+.kept-edit .btn { padding: 0 7px; font-size: 11px; }
 .review-topbar h1 {
   font-size: 16px; font-family: 'Syne', sans-serif;
   color: var(--pink); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700;
@@ -1388,6 +1398,11 @@ body::after {
     </div>
     <span class="save-pending" id="save-pending" hidden
           title="VICARIUS is still sending these changes to the server. Closing the tab now loses them, so the browser asks first."></span>
+    <span class="kept-edit" id="kept-edit" hidden
+          title="VICARIUS kept these click adds, box adds and drawn edits because the server refused them only for a frame that changed after this window loaded it. Closing the tab now loses them, so the browser asks first.">
+      <span id="kept-edit-text"></span>
+      <span class="kept-edit-actions"><button class="btn" type="button" onclick="sendKeptEdits()" title="Press this to reopen each kept edit's frame and send the edit to the frame as it is now, oldest first.">Send again</button><button class="btn" type="button" onclick="dropKeptEdits()" title="Press this to discard every kept edit. VICARIUS sends nothing and says which edits were dropped.">Drop</button></span>
+    </span>
     <span class="status" id="status-text"></span>
   </div>
   <div class="toolbar-bar">
@@ -2421,7 +2436,11 @@ async function selectImage(idx) {
   const listedImageId = images[idx].image_id || '';
 
   // Writes still out on this frame answer first, so its snapshot holds them.
-  const fetchData = writesSettledFor(filename).then(() => fetchFrameMasks(filename));
+  // Reopening the frame that is loaded (Send again does) waits for its own
+  // save too: the GET would otherwise read the revision from before the save.
+  const reopening = filename === loadedFrameName();
+  const fetchData = (reopening ? savePrev : Promise.resolve())
+    .then(() => writesSettledFor(filename)).then(() => fetchFrameMasks(filename));
 
   // The JPEG starts downloading now too, and usually comes straight from the
   // browser cache: the previous switch prefetched it (see below) and
@@ -2908,13 +2927,121 @@ function refreshSavingLine() {
 }
 
 // Closing the tab while a change is unanswered would lose it (a queued
-// change has not even been sent), so the browser is asked to warn first.
+// change has not even been sent), and so would closing it with an edit kept
+// to send again, so the browser is asked to warn first.
 function warnBeforeClose(event) {
-  if (!changesUnsent()) return;
+  if (!changesUnsent() && !keptEdits.length) return;
   event.preventDefault();
   event.returnValue = '';
 }
 window.addEventListener('beforeunload', warnBeforeClose);
+
+// The edits VICARIUS keeps when the server refused them only because their
+// frame changed after this window loaded it (another window or an import
+// saved it). Each is a point, a box or one stroke on one mask, so it can be
+// sent again to the frame as it is now; every other edit acts on masks as
+// they were and is made again by the person (the refusal says so).
+const KEPT_EDIT_NAMES = {add: 'click add', add_box: 'box add', draw_edit: 'drawn edit'};
+// How long Send again waits for a reopened frame's picture before it gives
+// the edit back to keep, and how often it looks.
+const KEPT_PICTURE_WAIT_MS = 10000;
+const KEPT_PICTURE_POLL_MS = 50;
+// The kept edits, oldest first: {kind, filename, ...what the edit sends}.
+let keptEdits = [];
+
+// Show or hide the kept line beside the status row, with its count.
+function refreshKeptLine() {
+  const el = document.getElementById('kept-edit');
+  if (!el) return;
+  const n = keptEdits.length;
+  el.hidden = n === 0;
+  document.getElementById('kept-edit-text').textContent = n === 1 ? '1 kept edit' : `${n} kept edits`;
+}
+
+// A refused edit: keep it when the server refused it only because its frame
+// changed (binding 'frame') and it is one of KEPT_EDIT_NAMES, and say so in
+// the lasting line; any other binding refusal goes to bindingRefused, which
+// shows the server's sentence. True when the answer was a binding refusal
+// (the caller adds nothing), false for any other answer.
+function keepRefusedEdit(data, edit) {
+  if (!data || !data.binding || !data.error) return false;
+  const name = KEPT_EDIT_NAMES[edit.kind];
+  if (data.binding !== 'frame' || !name) return bindingRefused(data, edit.filename);
+  keptEdits.push(edit);
+  refreshKeptLine();
+  setConflictStatus(`${edit.filename} changed after this window loaded it, so your ${name} was not saved. `
+                    + 'It is kept: press Send again to send it to the frame as it is now.');
+  return true;
+}
+
+// True once the frame `filename` is loaded and its own picture is on screen,
+// false when KEPT_PICTURE_WAIT_MS passes first.
+async function pictureShownFor(filename) {
+  const until = Date.now() + KEPT_PICTURE_WAIT_MS;
+  for (;;) {
+    if (!_frameLoading && loadedFrameName() === filename && pictureOnScreenIsLoadedFrame()) return true;
+    if (Date.now() >= until) return false;
+    await new Promise(done => setTimeout(done, KEPT_PICTURE_POLL_MS));
+  }
+}
+
+// Why one kept edit cannot be sent to its frame as it is now, or '' when it
+// can. `name` is its KEPT_EDIT_NAMES entry.
+function keptEditBlocked(edit, name) {
+  if (edit.kind !== 'draw_edit' || currentData.masks.some(m => m.id === edit.maskId)) return '';
+  return `Mask ${edit.maskLabel} is no longer on ${edit.filename}, so its kept ${name} was not sent: `
+         + 'draw it again on the mask you want.';
+}
+
+// Send again: reopen each kept edit's frame and send the edit to it as it is
+// now, oldest first, with what was armed when it was made. A frame that left
+// the batch, or a drawn edit whose mask is gone, drops that edit with a line
+// saying what to make again; a picture that does not show in time, or a new
+// refusal, keeps it and stops, so a later press carries on.
+async function sendKeptEdits() {
+  let reopened = '';
+  while (keptEdits.length) {
+    const edit = keptEdits[0];
+    const name = KEPT_EDIT_NAMES[edit.kind];
+    const idx = images.findIndex(im => im.filename === edit.filename);
+    if (idx < 0) {
+      keptEdits.shift(); refreshKeptLine();
+      setConflictStatus(`${edit.filename} is no longer in this batch, so the kept ${name} was not sent: `
+                        + `open ${edit.filename} and make it again.`);
+      return;
+    }
+    if (reopened !== edit.filename || loadedFrameName() !== edit.filename) {
+      await selectImage(idx);
+      reopened = edit.filename;
+    }
+    if (!(await pictureShownFor(edit.filename))) {
+      reopened = '';
+      setConflictStatus(`${edit.filename} is still loading, so the kept ${name} was not sent. `
+                        + 'Press Send again once its picture shows.');
+      return;
+    }
+    const blocked = keptEditBlocked(edit, name);
+    keptEdits.shift(); refreshKeptLine();
+    if (blocked) { setConflictStatus(blocked); return; }
+    const before = keptEdits.length;
+    if (edit.kind === 'add') await addMaskAt(edit.x, edit.y, edit);
+    else if (edit.kind === 'add_box') await doBoxAdd(edit.box, edit);
+    else await submitDrawEdit(edit.path, edit);
+    if (keptEdits.length > before) return;
+  }
+}
+
+// Drop: discard every kept edit and say which were dropped.
+function dropKeptEdits() {
+  if (!keptEdits.length) return;
+  const one = keptEdits[0];
+  const text = keptEdits.length === 1
+    ? `The kept ${KEPT_EDIT_NAMES[one.kind]} on ${one.filename} was dropped.`
+    : `${keptEdits.length} kept edits were dropped.`;
+  keptEdits.length = 0;
+  refreshKeptLine();
+  setStatus(text);
+}
 
 // A frame request the server refused for its binding (a stale picture or
 // revision): the server's sentence goes in the lasting line, as a refused
@@ -5130,7 +5257,7 @@ function adoptNewMask(data, {label, species, category, name, reviewFlag}) {
   flashMode(label);
 }
 
-async function addMaskAt(imgX, imgY) {
+async function addMaskAt(imgX, imgY, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
   if (!currentData || currentIdx < 0) return;
@@ -5140,8 +5267,10 @@ async function addMaskAt(imgX, imgY) {
   // If a target-label number is currently armed, pre-assign species+category so
   // the new mask is born already labeled. If REVIEW is armed instead, the mask is
   // flagged pending-review server-side. The backend subtracts existing masks, so
-  // the new mask won't get lumped into a neighbor.
-  const {species, category, name, reviewFlag} = armedMaskFields();
+  // the new mask won't get lumped into a neighbor. A kept add (Send again)
+  // carries what was armed when it was made.
+  const {species, category, name, reviewFlag} = kept || armedMaskFields();
+  const edit = {kind: 'add', filename, x: imgX, y: imgY, species, category, name, reviewFlag};
 
   setStatus(`Segmenting ${label}${reviewFlag ? ' as REVIEW' : (species ? ' as ' + species : '')}...`);
 
@@ -5159,13 +5288,13 @@ async function addMaskAt(imgX, imgY) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      bindingRefused(data) || setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
+      keepRefusedEdit(data, edit) || setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) {
     setStatus('Add error: ' + e.message);
@@ -5177,13 +5306,15 @@ async function addMaskAt(imgX, imgY) {
 // Box mode (B): the dragged rectangle becomes a new mask via SAM3's box prompt.
 // Same arming, clip, and provenance rules as a click add; the backend keeps the
 // box so a later refine or mask-size change re-prompts with it.
-async function doBoxAdd(imgBox) {
+async function doBoxAdd(imgBox, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
   if (!currentData || currentIdx < 0) return;
   const filename = loadedFrameName();
   const label = nextAddLabel();
-  const {species, category, name, reviewFlag} = armedMaskFields();
+  // A kept box add (Send again) carries what was armed when it was made.
+  const {species, category, name, reviewFlag} = kept || armedMaskFields();
+  const edit = {kind: 'add_box', filename, box: imgBox.slice(), species, category, name, reviewFlag};
 
   setStatus(`Segmenting ${label} from box${reviewFlag ? ' as REVIEW' : (species ? ' as ' + species : '')}...`);
   const request = beginFrameRequest(filename);
@@ -5199,13 +5330,13 @@ async function doBoxAdd(imgBox) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added from box: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      bindingRefused(data) || setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
+      keepRefusedEdit(data, edit) || setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) { setStatus('Box add error: ' + e.message); } finally { request.end(); }
 }
@@ -6413,12 +6544,16 @@ loadPrefs();
 // ══════════════════════════════════════════════
 // Draw edit: post a freehand stroke against the selected mask.
 // ══════════════════════════════════════════════
-async function submitDrawEdit(path) {
+async function submitDrawEdit(path, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
-  if (selectedMask < 0 || !currentData || currentIdx < 0) return;
+  if (!currentData || currentIdx < 0) return;
+  // A kept drawn edit (Send again) goes to its own mask, selected for it.
+  if (kept) selectedMask = currentData.masks.findIndex(m => m.id === kept.maskId);
+  if (selectedMask < 0) return;
   const mask = currentData.masks[selectedMask];
   const filename = loadedFrameName();
+  const edit = {kind: 'draw_edit', filename, maskId: mask.id, maskLabel: mask.label || ('#' + mask.id), path};
 
   setStatus(`Applying draw edit (${path.length} pts)...`);
   const request = beginFrameRequest(filename);
@@ -6435,7 +6570,7 @@ async function submitDrawEdit(path) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -6443,7 +6578,7 @@ async function submitDrawEdit(path) {
       const verb = data.op === 'subtract' ? 'Carved' : 'Added';
       setStatus(`${verb} via draw edit: ${mask.area} px`);
     } else {
-      bindingRefused(data) || setStatus('Draw edit failed: ' + (data.error || 'unknown'));
+      keepRefusedEdit(data, edit) || setStatus('Draw edit failed: ' + (data.error || 'unknown'));
     }
   } catch (e) {
     setStatus('Draw edit error: ' + e.message);
