@@ -37,6 +37,7 @@ import _isolation
 _isolation.install()
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -122,7 +123,7 @@ def fixture():
     so the source reads as one device and the target as another with plenty of
     room; both are restored afterwards.
     """
-    saved = B.device_of, B.free_bytes, B.RETRY_WAIT_S, B.SQLITE_TIMEOUT_S
+    saved = B.device_of, B.free_bytes
     with tempfile.TemporaryDirectory() as raw_tmp:
         tmp = Path(raw_tmp).resolve()
         drive = tmp / 'drive'
@@ -165,12 +166,10 @@ def fixture():
             return TARGET_DEVICE if str(Path(path)).startswith(str(tmp / 'home')) else SOURCE_DEVICE
         B.device_of = device
         B.free_bytes = lambda path: PLENTY
-        B.RETRY_WAIT_S = 0
-        B.SQLITE_TIMEOUT_S = 0.05
         try:
             yield tmp, inprocess, target
         finally:
-            B.device_of, B.free_bytes, B.RETRY_WAIT_S, B.SQLITE_TIMEOUT_S = saved
+            B.device_of, B.free_bytes = saved
 
 
 def run(argv):
@@ -797,6 +796,48 @@ def test_restore_rewrites_paths_and_vega_opens_it():
         code, text = run(['restore', str(bk), '--into', str(into2)])
         check(code == B.EXIT_OK and (into2 / 'inprocess' / 'run_A_AT' / 'project.json').is_file(), 'restore alone restores')
         make_writable(bk)
+
+
+def test_restore_refusals():
+    with fixture() as (tmp, inprocess, target):
+        run(backup_args(inprocess, target, tmp, '--run'))
+        bk = only_backup(target)
+        for into, why in [(inprocess / 'new', 'inside a live place'), (tmp / 'drive', 'over the live places'),
+                          (tmp / 'q"uote', 'a quote in its name'), (tmp / 'a,b', 'a comma in its name'),
+                          (bk / 'x', 'inside the backup'), (Path('relative'), 'a relative path')]:
+            existed = os.path.lexists(into)
+            code, text = run(['restore', str(bk), '--into', str(into)])
+            check(code == B.EXIT_REFUSED and os.path.lexists(into) == existed, f'a restore {why} is refused (exit {code})')
+        check(not (tmp / 'drive' / 'inprocess' / 'inprocess').exists(), 'nothing was written over the live places')
+        busy = tmp / 'busy'
+        write(busy / 'x.txt', 'x')
+        code, _ = run(['restore', str(bk), '--into', str(busy)])
+        check(code == B.EXIT_REFUSED, 'a restore into a folder that holds files is refused')
+        make_writable(bk)
+        (bk / 'inprocess' / 'run_A_AT' / 'project.json').write_text('{"changed": 1}')
+        code, text = run(['restore', str(bk), '--into', str(tmp / 'fresh')])
+        check(code == B.EXIT_REFUSED and not (tmp / 'fresh').exists(), 'a backup that does not verify is not restored')
+
+
+def test_clean_partial_waits_for_a_running_backup():
+    with fixture() as (tmp, inprocess, target):
+        target.mkdir(parents=True)
+        partial = target / '20200101-000000.partial'
+        partial.mkdir()
+        (partial / B.PARTIAL_MARKER).write_text(B.PARTIAL_MARKER_TEXT)
+        holder = open(target / B.LOCK_NAME, 'a')
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            code, text = run(['clean-partial', '--target', str(target), '--run'])
+        finally:
+            holder.close()
+        check(code == B.EXIT_REFUSED and partial.is_dir(), f'clean-partial refuses while a run holds the lock (exit {code})')
+        (partial / B.PARTIAL_MARKER).write_text('someone else\n')
+        code, text = run(['clean-partial', '--target', str(target), '--run'])
+        check(code == B.EXIT_OK and partial.is_dir(), 'a marker with other text is not this tool\'s, so the folder stays')
+        os.symlink(str(partial), target / '20200101-000001.partial')
+        code, text = run(['clean-partial', '--target', str(target), '--run'])
+        check(partial.is_dir() and (target / '20200101-000001.partial').is_symlink(), 'a linked .partial is never followed')
 
 
 def test_target_from_the_locations_library():

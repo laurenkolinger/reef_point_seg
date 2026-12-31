@@ -28,8 +28,11 @@ _mask_registry, _composite, _expert_id_library and _bbox are copied whole. The
 nightly copy chain is never read or copied.
 
 Read only. Live files are opened O_RDONLY|O_NOFOLLOW and never written, locked
-or rewritten; a SQLite database is copied through SQLite's backup API on a
-mode=ro connection. Because a person may be saving in an annotator while the
+or rewritten, and nothing is made beside them. A SQLite database is never
+opened by SQLite where it lives: its file and its -wal or -journal file are
+copied byte for byte into a staging folder inside the backup, SQLite opens
+that staged copy (replaying the WAL or rolling back an unfinished
+transaction), and its backup API writes the last committed state. Because a person may be saving in an annotator while the
 copy runs, every file is hashed again on both sides after the copy, and a file
 whose source or copy differs is copied again, up to --max-rounds rounds; a
 file that is still changing after that stops the run with a sentence that
@@ -44,24 +47,40 @@ LINKS.tsv and the run finishes with findings. One repair is made: a broken
 link whose name is an image copied in the backup (an archived project's
 all_images link still names the folder it was shelved from, or a frame whose
 image another project holds) becomes a relative link to that copy, the
-project's own copy first; LINKS.tsv keeps the old link text and the choice. So no link in a backup leads to a
-live file. Text inside record files (for example image_path_abs in
-segmentations.json) keeps its bytes; restore-check counts the files that name
-the live folders, and scripts/rewrite_project_paths.py rewrites them for a
-project opened in another place.
+project's own copy first (by name; the content is not compared); LINKS.tsv
+keeps the old link text and the choice. So no link in a backup leads to a live
+file. Text inside record files (for example image_path_abs in
+segmentations.json) keeps its bytes in the backup; restore rewrites it in the
+restored copy (see Commands).
+
+Project folders that are links. A run folder in a project place that is a
+link is never followed or copied; it is a finding, so it is never left out
+without a word. An unreadable or non-object segmentations.json or class map is
+a finding too.
+
+Unfinished copies. A backup is built as <stamp>.partial with the marker file
+.independent_backup_partial in it; the marker is removed just before the
+folder is sealed and renamed. A run that is refused or stopped leaves its
+.partial behind; every later run names it as a finding, and clean-partial
+removes it (only a .partial holding this tool's marker, never while a run
+holds the lock).
 
 Repeat runs. A file whose source path, size, modification time and SHA-256
 equal the newest finished backup in the same target is a hard link to it, so
 a second backup costs only what changed.
 
-The target. Default /home/bizon/vicarius_backups/vega (VEGA_INDEPENDENT_BACKUP_DIR
-overrides it; module.yaml declares it as the location
-reef_point_seg/independent_backup). The home folder's mirror, made weekly by
-tools/maintenance/machine_backup.py, carries it to a third device. Refused, before
+The target. Without --target, the location reef_point_seg/independent_backup
+declared in module.yaml, read through the platform locations library: the
+variable VEGA_INDEPENDENT_BACKUP_DIR, else the machine file's entry, else the
+default /home/bizon/vicarius_backups/vega. This copy is the only one on a
+device other than the live disk: the weekly home mirror
+(tools/maintenance/machine_backup.py) does not carry it further while its
+destination disk is below that tool's free-space floor. Refused, before
 anything is written: a target on the same device as any project (device ids
 read at run time), a target inside a project place, inside the machine backup
 folder (machine_backup.py owns it) or whose new folders would sit in a drive
-top, the root or the home folder itself, and a target without room for the
+top, the root, /home or a home folder itself ($HOME or the account's home in
+the user database), and a target without room for the
 copy plus --margin-gib (default 10 GiB). One run at a time per target (a lock
 file .independent_backup.lock in the target).
 
@@ -77,13 +96,31 @@ backup         [--run] [--target DIR] [--images live|all|none] [--project NAME .
 verify BACKUP  Rehashes every file against SHA256SUMS, finds files it does not
                list, and checks that every link is relative, resolves and stays
                inside the backup. Writes nothing.
+restore BACKUP --into DIR
+               Verifies the backup and restores it into DIR (absolute, new or
+               empty, never inside the backup or over a live place, no quote,
+               comma or other character that cannot sit in a record). Every
+               JSON, JSONL, YAML and CSV file of the restored copy that names
+               an original folder (each project's path, an archived project's
+               former path in the projects folder, a file copied under
+               _external) is rewritten to name the restored folder, so the
+               annotator finds every frame image (image_path_abs) there. The
+               backup itself is never changed.
 restore-check BACKUP --into DIR [--expect JSON]
-               Verifies the backup, restores it into DIR (new or empty), reads
-               the counts of every project back with the module's own readers
-               (check_project_integrity.py) and compares them with the counts
+               Restores as restore does, then reads the counts of every
+               project back with the module's own readers
+               (check_project_integrity.py), compares them with the counts
                recorded at backup time and, when given, an expected-counts file
-               ({"<project or backup prefix>": {"<count>": n}}). Writes
+               ({"<project or backup prefix>": {"<count>": n}}), counts the
+               frames whose image the annotator finds, opens every restored
+               project with VEGA's project reader
+               (pipeline_orchestrator/project_manager.py load_project), and
+               counts the record files still naming an original folder (must
+               be none) or anything else under the VICARIUS drive. Writes
                DIR/RESTORE_CHECK.json.
+clean-partial  [--target DIR] [--run]
+               Lists the unfinished copies in the target; with --run removes
+               those that hold this tool's marker.
 
 Outputs of a backup
 -------------------
@@ -107,13 +144,14 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
-import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -171,10 +209,7 @@ EXTERNAL_DIR = '_external'
 SQLITE_SUFFIXES = ('.db', '.sqlite', '.sqlite3', '.db3')
 SQLITE_MAGIC = b'SQLite format 3\x00'
 SQLITE_SIDECARS = ('-wal', '-shm', '-journal')
-SQLITE_TIMEOUT_S = 5.0
-SQLITE_STEP_SLEEP_S = 0.05
-SQLITE_BUSY, SQLITE_LOCKED = 5, 6  # result codes of sqlite3_backup_step
-RETRY_WAIT_S = 2.0
+SQLITE_STAGE = '.sqlite_stage'  # staging folders beside a database's copy, removed after use
 
 GIB = 1 << 30
 DEFAULT_MARGIN_GIB = 10
@@ -183,10 +218,18 @@ DEFAULT_MAX_ROUNDS = 3
 MAX_ROUNDS_LIMIT = 10
 CHUNK = 1 << 20
 LOCK_NAME = '.independent_backup.lock'
+STAMP_TRIES = 3
 
 SUMS_NAME, SOURCES_NAME, LINKS_NAME, META_NAME, LOG_NAME = (
     'SHA256SUMS', 'SOURCES.tsv', 'LINKS.tsv', 'BACKUP.json', 'backup.log')
 RESTORE_RESULT_NAME = 'RESTORE_CHECK.json'
+PARTIAL_MARKER = '.independent_backup_partial'  # written in every unfinished copy; clean-partial removes only these
+PARTIAL_MARKER_TEXT = 'scripts/independent_backup.py unfinished copy\n'
+MODULE_ID = 'reef_point_seg'
+LOCATION_KEY = 'independent_backup'
+REWRITE_SUFFIXES = ('.json', '.jsonl', '.yaml', '.yml', '.csv')
+REWRITE_MAX_BYTES = 1 << 30
+UNSAFE_RESTORE_CHARS = set('"\\\'`,;$\n\r\t')
 UNLISTED_NAMES = frozenset({SUMS_NAME, LOG_NAME})
 SOURCES_HEADER = ('backup_path', 'source_path', 'kind', 'size', 'mtime_ns', 'mtime_ast', 'sha256', 'how')
 LINKS_HEADER = ('backup_path', 'source_path', 'link_text', 'resolved_target', 'status', 'written_as', 'reason')
@@ -194,7 +237,7 @@ COUNT_KEYS = ('segmentation_files', 'frame_records', 'exported', 'reviewed', 'ac
               'accepted_outlines_on_exported', 'accepted_frames', 'accepted_frames_with_image', 'label_files',
               'label_lines', 'image_links', 'image_links_resolving_inside', 'raw_images', 'class_map_sha256')
 KIND_ORDER = (KIND_LIVE, KIND_STANDALONE, KIND_ARCHIVE, KIND_FORMER, KIND_SHARED)
-TEXT_SCAN_SUFFIXES = ('.json', '.yaml', '.yml')
+TEXT_SCAN_SUFFIXES = REWRITE_SUFFIXES
 TEXT_SCAN_MAX_BYTES = 64 << 20
 
 
@@ -370,16 +413,29 @@ def has_annotation_records(folder: Path) -> bool:
     return False
 
 
-def _real_dirs(folder: Path) -> list:
-    """The real (not linked) subfolders of folder, sorted by name."""
-    return sorted((p for p in folder.iterdir() if p.is_dir() and not p.is_symlink()), key=lambda p: p.name)
+def _real_dirs(folder: Path, findings: list, wanted=lambda p: True) -> list:
+    """The real (not linked) subfolders of folder, sorted by name.
+
+    A subfolder that is a link and that wanted() accepts by name is never
+    followed; a sentence naming it and its target goes into findings.
+    """
+    out = []
+    for p in sorted(folder.iterdir(), key=lambda p: p.name):
+        if p.is_symlink():
+            if wanted(p):
+                findings.append(f'the project folder {p} is a link to {os.readlink(p)} and is not copied; '
+                                'copy or move the real folder into the place instead')
+        elif p.is_dir():
+            out.append(p)
+    return out
 
 
-def discover(places: Places, images: str) -> tuple[list, list]:
+def discover(places: Places, images: str) -> tuple[list, list, list]:
     """Find every project and shared store to copy in the code's places.
 
     Parameters: places, the folders; images, IMAGES_LIVE, IMAGES_ALL or IMAGES_NONE.
-    Returns (roots, notes): CopyRoot list, and one sentence per place that does not exist.
+    Returns (roots, notes, findings): CopyRoot list; one sentence per place that
+    does not exist; one sentence per project folder that is a link.
     Raises Refused when the projects folder is missing.
     """
     if images not in (IMAGES_LIVE, IMAGES_ALL, IMAGES_NONE):
@@ -388,8 +444,9 @@ def discover(places: Places, images: str) -> tuple[list, list]:
         raise Refused(f'The projects folder {places.projects_dir} does not exist, so there is nothing to back up.')
     live_images = images in (IMAGES_LIVE, IMAGES_ALL)
     old_images = images == IMAGES_ALL
-    roots, notes = [], []
-    for child in _real_dirs(places.projects_dir):
+    roots, notes, findings = [], [], []
+    is_run = lambda p: p.name.startswith(RUN_PREFIX)  # noqa: E731 - the run folder rule of init_run.py
+    for child in _real_dirs(places.projects_dir, findings, is_run):
         if child.name.startswith(RUN_PREFIX) and has_annotation_records(child):
             roots.append(CopyRoot(f'inprocess/{child.name}', child, KIND_LIVE, live_images))
     for name in SHARED_STORES:
@@ -401,13 +458,13 @@ def discover(places: Places, images: str) -> tuple[list, list]:
         if sdir.is_dir():
             inside = is_inside(real_of(sdir), real_of(places.projects_dir))
             prefix = 'inprocess/' + str(real_of(sdir).relative_to(real_of(places.projects_dir))) if inside else 'standalone'
-            for child in _real_dirs(sdir):
+            for child in _real_dirs(sdir, findings):
                 roots.append(CopyRoot(f'{prefix}/{child.name}', child, KIND_STANDALONE, live_images))
         else:
             notes.append(f'The Annotate Images sessions folder {sdir} does not exist; no sessions to copy.')
     if places.archive_dir is not None:
         if places.archive_dir.is_dir():
-            for child in _real_dirs(places.archive_dir):
+            for child in _real_dirs(places.archive_dir, findings, is_run):
                 if child.name.startswith(RUN_PREFIX) and has_annotation_records(child):
                     roots.append(CopyRoot(f'{ARCHIVE_NAME}/{child.name}', child, KIND_ARCHIVE, old_images))
         else:
@@ -420,10 +477,10 @@ def discover(places: Places, images: str) -> tuple[list, list]:
         if fdir.name in seen_former:
             raise Refused(f'Two former projects folders are both named {fdir.name}; give folders with distinct names.')
         seen_former.add(fdir.name)
-        for child in _real_dirs(fdir):
+        for child in _real_dirs(fdir, findings):
             if has_annotation_records(child):
                 roots.append(CopyRoot(f'former/{fdir.name}/{child.name}', child, KIND_FORMER, old_images))
-    return roots, notes
+    return roots, notes, findings
 
 
 def select_projects(roots: list, names: list) -> list:
@@ -545,13 +602,16 @@ class Plan:
     links: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    extra: list = field(default_factory=list)
+    leftovers: list = field(default_factory=list)
 
     @property
     def findings(self) -> list:
-        """Sentences for what the backup cannot hold: links not copied and entries skipped."""
+        """Sentences for what needs a person: project folders that are links, links not copied,
+        entries skipped, unreadable records and unfinished copies left by earlier runs."""
         out = [f'link {escape_text(li.rel)} is not copied: {li.decision.reason}'
                for li in self.links if li.decision.status in LINK_FINDINGS]
-        return out + [f'{escape_text(rel)} is not copied: {why}' for rel, why in self.skipped]
+        return out + [f'{escape_text(rel)} is not copied: {why}' for rel, why in self.skipped] + self.extra
 
     @property
     def total_bytes(self) -> int:
@@ -639,7 +699,7 @@ def relink_broken(plan: Plan) -> None:
         own = next((p for p in prefixes if li.rel.startswith(p + '/')), None)
         chosen = next((c for c in copies if own and c.startswith(own + '/')), copies[0])
         li.decision = LinkDecision(LINK_RELINKED, f'its target was missing ({li.decision.reason}); linked to the '
-                                   f'copy of the same image name at {chosen}', '', chosen)
+                                   f'copy of the same image name at {chosen} (matched by name; content not compared)', '', chosen)
 
 
 # ---------------------------------------------------------------- target checks
@@ -648,7 +708,7 @@ def refused_parent(folder: Path) -> Optional[str]:
     parent = folder.parent
     if parent == Path('/') or parent in DRIVE_PARENTS or parent.parent in DRIVE_PARENTS:
         return f'its parent {parent} is the root, a drive parent or the top folder of a drive'
-    if parent in (Path('/home'), Path(os.path.expanduser('~'))):
+    if parent in (Path('/home'), Path(os.path.expanduser('~')), Path(pwd.getpwuid(os.getuid()).pw_dir)):
         return f'its parent {parent} is a home folder itself'
     return None
 
@@ -736,14 +796,19 @@ def previous_sources(target: Path) -> tuple[Optional[Path], dict]:
 
 # ---------------------------------------------------------------- copying
 class Log:
-    """The run log: each line timestamped, printed, and written to backup.log once the folder exists."""
+    """The run log: each line timestamped and printed; backup.log gets every line, the early ones included."""
 
     def __init__(self) -> None:
         self.handle = None
+        self.early = []
 
     def open(self, path: Path) -> None:
-        """Start writing lines to path as well."""
+        """Write the lines so far to path, then every later line as well."""
         self.handle = open(path, 'a', encoding='utf-8', errors='backslashreplace')
+        for stamped in self.early:
+            self.handle.write(stamped + '\n')
+        self.early = []
+        self.handle.flush()
 
     def line(self, text: str) -> None:
         """Print and record one line."""
@@ -752,6 +817,8 @@ class Log:
         if self.handle:
             self.handle.write(stamped + '\n')
             self.handle.flush()
+        else:
+            self.early.append(stamped)
 
     def close(self) -> None:
         """Stop writing to the file."""
@@ -789,75 +856,93 @@ def copy_regular(src, dest) -> tuple:
     return total, st.st_mtime_ns, digest.hexdigest()
 
 
-def _ro_uri(path) -> str:
-    """A SQLite URI opening path read-only."""
-    return 'file:' + urllib.parse.quote(os.fsencode(str(path))) + '?mode=ro'
+def stage_database(src, folder: Path) -> Path:
+    """Copy a database and its -wal and -journal files byte for byte into folder; return the staged database.
 
-
-def _give_up_when_busy(deadline: float):
-    """A backup progress callback that stops a step loop still busy or locked after deadline.
-
-    Python's Connection.backup retries a busy or locked step without end; this
-    callback raises instead, which aborts the backup.
+    Only the backup's own folder is written: the live database is read with
+    plain read-only opens, never through SQLite, so no -shm or -wal file is
+    made beside it and no lock is taken on it.
     """
-    def progress(status, remaining, total):
-        if status in (SQLITE_BUSY, SQLITE_LOCKED) and time.monotonic() > deadline:
-            raise sqlite3.OperationalError('database is locked')
-    return progress
+    folder.mkdir(parents=True, exist_ok=True)
+    staged = folder / Path(src).name
+    for suffix in ('', '-wal', '-journal'):
+        side = Path(str(src) + suffix)
+        if suffix and not os.path.lexists(side):
+            continue
+        copy_regular(side, Path(str(staged) + suffix))
+    return staged
 
 
-def copy_sqlite(src, dest, rel: str, max_rounds: int) -> tuple:
-    """Copy a SQLite database through the backup API on a read-only connection.
+def unstage(folder: Path) -> None:
+    """Remove a staging folder this tool made beside a copy (its own files only)."""
+    shutil.rmtree(folder, ignore_errors=True)
 
-    Returns (size, mtime_ns, sha256 of the source bytes). Raises Refused when
-    the database stays locked through max_rounds attempts.
+
+def stage_folder(dest: Path) -> Path:
+    """The staging folder beside dest, inside the backup."""
+    return dest.parent / f'{SQLITE_STAGE}-{os.getpid()}-{dest.name}'
+
+
+def copy_sqlite(src, dest: Path) -> tuple:
+    """Copy a SQLite database in its last committed state.
+
+    The database and its journal or WAL file are staged inside the backup,
+    SQLite opens the staged copy (rolling back an unfinished transaction or
+    replaying the WAL), and its backup API writes dest in rollback-journal
+    mode. Returns (size, mtime_ns, sha256 of the source bytes).
     """
     st = os.stat(src, follow_symlinks=False)
-    for attempt in range(1, max_rounds + 1):
-        try:
-            if os.path.lexists(dest):
-                os.unlink(dest)
-            source = sqlite3.connect(_ro_uri(src), uri=True, timeout=SQLITE_TIMEOUT_S)
-            try:
-                source.execute('select count(*) from sqlite_master').fetchone()  # fails fast when locked
-                target = sqlite3.connect(dest)
-                try:
-                    source.backup(target, progress=_give_up_when_busy(time.monotonic() + SQLITE_TIMEOUT_S),
-                                  sleep=SQLITE_STEP_SLEEP_S)
-                finally:
-                    target.close()
-            finally:
-                source.close()
-            os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
-            return st.st_size, st.st_mtime_ns, hash_file(src)
-        except sqlite3.OperationalError as exc:
-            if 'locked' not in str(exc) and 'busy' not in str(exc):
-                raise BackupError(f'the database {escape_text(rel)} cannot be copied: {exc}') from exc
-            if attempt < max_rounds:
-                time.sleep(RETRY_WAIT_S)
-    raise Refused(f'The database {escape_text(rel)} stayed locked by another program through {max_rounds} '
-                  'attempts; run the backup again when it is free.')
-
-
-def sqlite_digest(path) -> str:
-    """SHA-256 of a database's SQL dump, read through a read-only connection: its content, not its bytes."""
-    con = sqlite3.connect(_ro_uri(path), uri=True, timeout=SQLITE_TIMEOUT_S)
+    source_sha = hash_file(src)
+    folder = stage_folder(dest)
     try:
-        digest = hashlib.sha256()
-        for line in con.iterdump():
-            digest.update(line.encode('utf-8', 'surrogatepass') + b'\n')
-        return digest.hexdigest()
+        staged = stage_database(src, folder)
+        source = sqlite3.connect(staged)
+        try:
+            target = sqlite3.connect(dest)
+            try:
+                source.backup(target)
+                target.execute('pragma journal_mode=delete')
+            finally:
+                target.close()
+        finally:
+            source.close()
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f'the database {src} cannot be copied: {exc}') from exc
     finally:
-        con.close()
+        unstage(folder)
+    os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return st.st_size, st.st_mtime_ns, source_sha
 
 
-def place_file(item: FileItem, dest: Path, previous: Optional[Path], prev_rows: dict, max_rounds: int) -> None:
+def sqlite_digest(path: Path, stage_beside: Optional[Path] = None) -> str:
+    """SHA-256 of a database's SQL dump: its content, not its bytes.
+
+    With stage_beside, path is a live database: it is staged beside that path
+    first and the staged copy is read, so nothing is made beside the live file.
+    """
+    folder = stage_folder(stage_beside) if stage_beside is not None else None
+    try:
+        readable = stage_database(path, folder) if folder is not None else path
+        con = sqlite3.connect(readable)
+        try:
+            digest = hashlib.sha256()
+            for line in con.iterdump():
+                digest.update(line.encode('utf-8', 'surrogatepass') + b'\n')
+            return digest.hexdigest()
+        finally:
+            con.close()
+    finally:
+        if folder is not None:
+            unstage(folder)
+
+
+def place_file(item: FileItem, dest: Path, previous: Optional[Path], prev_rows: dict) -> None:
     """Copy one file into dest, or hard-link it to the previous backup when it is unchanged there."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(dest):
         os.unlink(dest)
     if item.kind == 'sqlite':
-        item.size, item.mtime_ns, item.sha256 = copy_sqlite(item.src, dest, item.rel, max_rounds)
+        item.size, item.mtime_ns, item.sha256 = copy_sqlite(item.src, dest)
         item.how = 'sqlite_backup'
         return
     row = prev_rows.get(str(item.src))
@@ -879,7 +964,7 @@ def place_file(item: FileItem, dest: Path, previous: Optional[Path], prev_rows: 
 def differs(item: FileItem, dest: Path) -> bool:
     """True when the source or the copy no longer match the hash recorded for item."""
     if item.kind == 'sqlite':
-        return sqlite_digest(item.src) != sqlite_digest(dest)
+        return sqlite_digest(item.src, stage_beside=dest) != sqlite_digest(dest)
     return hash_file(item.src) != item.sha256 or hash_file(dest) != item.sha256
 
 
@@ -908,7 +993,7 @@ def settle(files: list, partial: Path, max_rounds: int, log: Log) -> int:
                           'annotators are closed.')
         for item in changed:
             log.line(f'{escape_text(item.rel)} changed during the copy and is copied again (round {round_number + 1}).')
-            place_file(item, partial / item.rel, None, {}, max_rounds)
+            place_file(item, partial / item.rel, None, {})
             again += 1
         pending = changed
     return again
@@ -1009,6 +1094,29 @@ def project_counts(project: Path, inside: Path) -> dict:
     return counts
 
 
+def frames_with_image(project: Path) -> list:
+    """[frames whose image_path_abs names an existing file, frames that carry an image_path_abs].
+
+    The annotator finds a frame's image only through image_path_abs and
+    os.path.exists (app.py _ensure_image_embedded and the export's check in
+    export_yolo.py), so this is the count of frames it can show.
+    """
+    import check_project_integrity as integrity
+    found = carried = 0
+    for root, dirs, files in os.walk(project, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and d != IMAGE_DIR_NAME)
+        if SEGMENTATIONS_NAME not in files:
+            continue
+        data, err = integrity.load_json(os.path.join(root, SEGMENTATIONS_NAME))
+        if err or not isinstance(data, dict):
+            continue
+        for frame in data.values():
+            if isinstance(frame, dict) and isinstance(frame.get('image_path_abs'), str) and frame['image_path_abs']:
+                carried += 1
+                found += os.path.exists(frame['image_path_abs'])
+    return [found, carried]
+
+
 # ---------------------------------------------------------------- manifests
 def tool_commit() -> dict:
     """The commit and dirty state of this tool's clone, read without taking git's optional locks."""
@@ -1092,20 +1200,114 @@ def needed_bytes(plan: Plan, prev_rows: dict) -> int:
     return total
 
 
+def load_location_library():
+    """The platform locations library, found the way the nightly snapshot finds it."""
+    import run_snapshots_home as home
+    return home.load_locations()
+
+
+def locate_target() -> tuple[Path, str]:
+    """The folder of location reef_point_seg/independent_backup, and a note when it falls back.
+
+    The location is declared in module.yaml; the library applies its order
+    (the variable VEGA_INDEPENDENT_BACKUP_DIR, then the machine file, then the
+    default). When the library or module.yaml cannot be read, DEFAULT_TARGET
+    is used and the note says why.
+    """
+    try:
+        import yaml
+        block = (yaml.safe_load((REPO_DIR / 'module.yaml').read_text(encoding='utf-8')) or {}).get('locations')
+        library = load_location_library()
+        return Path(library.export(MODULE_ID, live_locations=block)[TARGET_ENV]), ''
+    except Exception as exc:  # noqa: BLE001 - any failure falls back to the default, said in words
+        return DEFAULT_TARGET, (f'the location {MODULE_ID}/{LOCATION_KEY} could not be read ({exc}); '
+                                f'the default {DEFAULT_TARGET} is used')
+
+
+def leftover_partials(target: Path) -> list:
+    """The unfinished copies (<stamp>.partial folders) in target, each with whether this tool's marker is in it."""
+    if not target.is_dir():
+        return []
+    out = []
+    for p in sorted(target.iterdir()):
+        if p.name.endswith(PARTIAL_SUFFIX) and STAMP_PATTERN.fullmatch(p.name[:-len(PARTIAL_SUFFIX)]) \
+                and p.is_dir() and not p.is_symlink():
+            marker = p / PARTIAL_MARKER
+            marked = marker.is_file() and not marker.is_symlink() and \
+                marker.read_text(encoding='utf-8', errors='replace') == PARTIAL_MARKER_TEXT
+            out.append({'name': p.name, 'marked': marked})
+    return out
+
+
+def leftover_findings(leftovers: list, target: Path) -> list:
+    """One sentence per unfinished copy left by an earlier run."""
+    out = []
+    for row in leftovers:
+        if row['marked']:
+            out.append(f'the unfinished copy {target / row["name"]} from an earlier refused or stopped run is still '
+                       'there; "independent_backup.py clean-partial --run" removes it')
+        else:
+            out.append(f'{target / row["name"]} looks like an unfinished copy but carries no marker of this tool, '
+                       'so the tool leaves it alone')
+    return out
+
+
+def run_clean_partial(args) -> int:
+    """The clean-partial command: list, and with --run remove, the unfinished copies this tool made in the target."""
+    target = Path(args.target) if args.target else locate_target()[0]
+    leftovers = leftover_partials(target)
+    if not leftovers:
+        print(f'No unfinished copies in {target}.')
+        return EXIT_OK
+    lock = open(target / LOCK_NAME, 'a')
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused(f'A backup run holds {target / LOCK_NAME}; its unfinished copy is in use.')
+        for row in leftovers:
+            folder = target / row['name']
+            if not row['marked']:
+                print(f'kept: {folder} carries no marker of this tool')
+                continue
+            if not args.run:
+                print(f'would remove: {folder} (add --run)')
+                continue
+            make_writable_tree(folder)
+            shutil.rmtree(folder)
+            print(f'removed: {folder}' if not os.path.lexists(folder) else f'not removed: {folder}')
+    finally:
+        lock.close()
+    return EXIT_OK
+
+
+def make_writable_tree(folder: Path) -> None:
+    """Give the owner write permission on every folder under folder (links untouched), so it can be removed."""
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        os.chmod(root, stat.S_IMODE(os.stat(root).st_mode) | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRUSR)
+
+
 def run_backup(args) -> int:
     """The backup command: plan, check, and with --run write, settle, record and seal one backup."""
     log = Log()
     places = places_from(args)
-    roots, notes = discover(places, args.images)
+    roots, notes, linked = discover(places, args.images)
     if args.project:
         roots = select_projects(roots, args.project)
     external_roots = [Path(p) for p in (args.external_root or [VICARIUS_DRIVE])]
-    target = Path(args.target)
+    if args.target:
+        target, where = Path(args.target), ''
+    else:
+        target, where = locate_target()
     existing = check_target(target, roots, places)
     log.line(f'independent backup {TOOL_VERSION}: {"writing" if args.run else "dry run, nothing is written"}; '
              f'target {target}')
+    if where:
+        log.line(f'note: {where}')
     plan = build_plan(roots, external_roots)
     plan.notes = notes + plan.notes
+    plan.leftovers = leftover_partials(target)
+    plan.extra += linked + leftover_findings(plan.leftovers, target)
     summarize(plan, log)
     previous, prev_rows = previous_sources(target)
     need = needed_bytes(plan, prev_rows)
@@ -1115,7 +1317,7 @@ def run_backup(args) -> int:
              f'(the rest hard-linked to {previous.name if previous else "nothing"}), margin {margin / GIB:.0f} GiB')
     if not args.run:
         log.line('dry run: add --run to write the backup.')
-        return EXIT_OK
+        return EXIT_FINDINGS if plan.findings else EXIT_OK
     target.mkdir(parents=True, exist_ok=True)
     lock = open(target / LOCK_NAME, 'a')
     try:
@@ -1131,12 +1333,17 @@ def run_backup(args) -> int:
 
 def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, args, log: Log) -> int:
     """Write the planned backup into <stamp>.partial, settle it, record it, seal it and rename it."""
-    started = now_ast()
-    stamp = started.strftime(STAMP_FORMAT)
-    final, partial = target / stamp, target / (stamp + PARTIAL_SUFFIX)
-    if os.path.lexists(final) or os.path.lexists(partial):
+    for _ in range(STAMP_TRIES):
+        started = now_ast()
+        stamp = started.strftime(STAMP_FORMAT)
+        final, partial = target / stamp, target / (stamp + PARTIAL_SUFFIX)
+        if not (os.path.lexists(final) or os.path.lexists(partial)):
+            break
+        time.sleep(1)  # the stamp is to the second: the next second gives a new name
+    else:
         raise Refused(f'{final} already exists; run again in a second.')
     partial.mkdir()
+    (partial / PARTIAL_MARKER).write_text(PARTIAL_MARKER_TEXT, encoding='utf-8')
     log.open(partial / LOG_NAME)
     log.line(f'writing {partial}')
     target_dev = device_of(partial)
@@ -1149,7 +1356,7 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
         (partial / rel).mkdir(parents=True, exist_ok=True)
     for item in plan.files:
         try:
-            place_file(item, partial / item.rel, previous, prev_rows, args.max_rounds)
+            place_file(item, partial / item.rel, previous, prev_rows)
         except FileNotFoundError:
             plan.notes.append(f'{escape_text(item.rel)} vanished from the source before its copy.')
             log.line(f'note: {escape_text(item.rel)} vanished from the source before its copy.')
@@ -1158,6 +1365,8 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
     plan.files = [f for f in plan.files if f.how]
     write_links(plan, partial)
     again = settle(plan.files, partial, args.max_rounds, log)
+    # A last sweep over every file: a save made after a file's own check is caught here.
+    again += settle(plan.files, partial, args.max_rounds, log)
     linked = sum(1 for f in plan.files if f.how == 'hard_link')
     log.line(f'copied {len(plan.files) - linked} file(s), hard-linked {linked}, copied again {again}')
     write_tsv(partial / SOURCES_NAME, SOURCES_HEADER,
@@ -1167,6 +1376,10 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
                for li in plan.links])
     counts = {r.backup_prefix: project_counts(partial / r.backup_prefix, partial)
               for r in plan.roots if r.kind != KIND_SHARED}
+    image_paths = {r.backup_prefix: frames_with_image(partial / r.backup_prefix)
+                   for r in plan.roots if r.kind != KIND_SHARED}
+    for prefix, c in counts.items():
+        plan.extra += [f'{prefix}: {problem}' for problem in c['problems']]
     findings = plan.findings
     meta = {
         'tool': 'scripts/independent_backup.py', 'version': TOOL_VERSION, 'code': tool_commit(),
@@ -1174,15 +1387,18 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
         'places': {'projects_dir': str(places.projects_dir), 'archive_dir': str(places.archive_dir or ''),
                    'standalone_dir': str(places.standalone_dir or ''), 'former_dirs': [str(p) for p in places.former_dirs]},
         'images': args.images,
-        'roots': [{**asdict(r), 'path': str(r.path)} for r in plan.roots],
+        'roots': [{**asdict(r), 'path': str(r.path), 'real_path': str(real_of(r.path))} for r in plan.roots],
         'source_devices': sorted({device_of(r.path) for r in plan.roots}),
         'target_device': device_of(partial),
         'totals': {'files': len(plan.files), 'bytes': plan.total_bytes, 'hard_linked': linked, 'copied_again': again,
                    'links': len(plan.links), 'previous_backup': previous.name if previous else ''},
-        'counts': counts, 'findings': findings, 'notes': plan.notes,
+        'counts': counts, 'image_paths_found_at_source': image_paths,
+        'leftover_partials': [{**row, 'path': str(target / row['name'])} for row in plan.leftovers],
+        'findings': findings, 'notes': plan.notes,
         'exit': EXIT_FINDINGS if findings else EXIT_OK,
     }
     (partial / META_NAME).write_text(json.dumps(meta, indent=2, ensure_ascii=True) + '\n', encoding='utf-8')
+    (partial / PARTIAL_MARKER).unlink()
     listed = write_sums(partial)
     log.line(f'SHA256SUMS lists {listed} file(s); {len(findings)} finding(s)')
     for finding in findings:
@@ -1282,33 +1498,177 @@ def restore_tree(backup: Path, into: Path) -> int:
     return copied
 
 
-def text_references(folder: Path, needles: list) -> int:
-    """Count JSON and YAML files under folder whose text names one of needles (live folders)."""
-    hits = 0
-    encoded = [n.encode() for n in needles if n]
+def path_pairs(meta: dict, backup: Path, into: Path) -> list:
+    """(original folder, restored folder) pairs, as bytes, for every folder the backup holds a copy of.
+
+    Each project and store maps from its recorded path (and its real path) to
+    into/<its place in the backup>. An archived project also maps from the
+    folder it had in the projects folder before it was shelved, unless a live
+    project still has that name. Each file copied from outside the projects
+    maps from its own path to its copy under _external.
+    """
+    pairs = {}
+    for root in meta['roots']:
+        dest = os.fsencode(str(into / root['backup_prefix']))
+        for key in ('path', 'real_path'):
+            if root.get(key):
+                pairs[os.fsencode(root[key])] = dest
+    projects_dir = meta.get('places', {}).get('projects_dir', '')
+    if projects_dir:
+        for root in meta['roots']:
+            if root['kind'] == KIND_ARCHIVE:
+                old = os.fsencode(str(Path(projects_dir) / Path(root['path']).name))
+                pairs.setdefault(old, os.fsencode(str(into / root['backup_prefix'])))
+    for row in read_tsv(backup / LINKS_NAME, LINKS_HEADER):
+        if row['status'] == LINK_EXTERNAL and row['resolved_target']:
+            pairs.setdefault(os.fsencode(row['resolved_target']),
+                             os.fsencode(str(into / (EXTERNAL_DIR + row['resolved_target']))))
+    return sorted(pairs.items(), key=lambda kv: -len(kv[0]))
+
+
+def path_pattern(pairs: list):
+    """One bytes pattern matching any original folder as a whole path (not the start of a longer name)."""
+    return re.compile(b'(?:' + b'|'.join(re.escape(old) for old, _ in pairs) + b')(?![A-Za-z0-9._-])')
+
+
+def text_files(folder: Path) -> Iterator[Path]:
+    """The record files under folder whose text may name a folder (REWRITE_SUFFIXES), links left out."""
     for root, dirs, files in os.walk(folder, followlinks=False):
-        for name in files:
+        dirs.sort()
+        for name in sorted(files):
             full = Path(root) / name
-            if not name.endswith(TEXT_SCAN_SUFFIXES) or full.is_symlink() or full.stat().st_size > TEXT_SCAN_MAX_BYTES:
-                continue
-            data = full.read_bytes()
-            hits += any(n in data for n in encoded)
+            if name.endswith(REWRITE_SUFFIXES) and not full.is_symlink() and full.is_file():
+                yield full
+
+
+def rewrite_paths(into: Path, pairs: list) -> tuple[int, int, list]:
+    """Rewrite every original folder named in the restored record files to its restored folder.
+
+    Returns (files rewritten, paths rewritten, findings). A file over
+    REWRITE_MAX_BYTES is left as it is and named in findings.
+    """
+    if not pairs:
+        return 0, 0, []
+    pattern, table = path_pattern(pairs), dict(pairs)
+    files = paths = 0
+    findings = []
+    for full in text_files(into):
+        if full.stat().st_size > REWRITE_MAX_BYTES:
+            findings.append(f'{full} is over {REWRITE_MAX_BYTES >> 20} MiB and its paths are not rewritten')
+            continue
+        data = full.read_bytes()
+        hits = [0]
+
+        def swap(match):
+            hits[0] += 1
+            return table[match.group(0)]
+        changed = pattern.sub(swap, data)
+        if hits[0]:
+            temp = full.with_name(full.name + '.rewrite')
+            temp.write_bytes(changed)
+            os.chmod(temp, stat.S_IMODE(full.stat().st_mode))
+            os.replace(temp, full)
+            files += 1
+            paths += hits[0]
+    return files, paths, findings
+
+
+def text_references(folder: Path, needles: list) -> int:
+    """Count the record files (REWRITE_SUFFIXES) under folder whose text names one of needles."""
+    encoded = [os.fsencode(n) for n in needles if n]
+    if not encoded:
+        return 0
+    hits = 0
+    for full in text_files(folder):
+        if full.stat().st_size > REWRITE_MAX_BYTES:
+            continue
+        data = full.read_bytes()
+        hits += any(n in data for n in encoded)
     return hits
 
 
-def run_restore_check(args) -> int:
-    """The restore-check command: verify, restore into a new folder, read the counts back and compare."""
-    backup, into = Path(args.backup), Path(args.into)
+def check_restore_folder(into: Path, backup: Path, meta: dict) -> None:
+    """Refuse a restore folder that is relative, inside the backup, in use, unsafe as text, or over a live place."""
+    if not into.is_absolute():
+        raise Refused(f'The restore folder {into} must be an absolute path.')
+    bad = sorted(UNSAFE_RESTORE_CHARS.intersection(str(into)))
+    if bad or any(ord(c) < 32 for c in str(into)):
+        raise Refused(f'The restore folder {escape_text(str(into))} holds characters ({escape_text("".join(bad))}) '
+                      'that cannot be written into the JSON, YAML and CSV records; choose a plain folder name.')
+    if is_inside(real_of(into), real_of(backup)):
+        raise Refused(f'{into} is inside the backup; restore somewhere else.')
+    places = meta.get('places', {})
+    live = [Path(r['path']) for r in meta['roots']] + [Path(p) for p in (
+        places.get('projects_dir'), places.get('archive_dir'), places.get('standalone_dir'),
+        *places.get('former_dirs', [])) if p]
+    for place in live:
+        if is_inside(into, place) or is_inside(place, into):
+            raise Refused(f'{into} overlaps the live folder {place}; a restore never writes over a live project.')
+    if into.exists() and (not into.is_dir() or any(into.iterdir())):
+        raise Refused(f'{into} is not a new or empty folder.')
+
+
+def restore_backup(backup: Path, into: Path) -> dict:
+    """Verify backup, copy it into the new folder into and point its records at the restored folders.
+
+    Returns {'meta', 'files', 'rewritten_files', 'rewritten_paths', 'findings'}; raises Refused when the
+    backup does not verify or into is unsafe.
+    """
     findings = verify_backup(backup)
     if findings:
         for finding in findings:
             print(f'finding: {finding}')
-        print('The backup does not verify, so it is not restored.')
-        return EXIT_FINDINGS
-    if is_inside(real_of(into), real_of(backup)):
-        raise Refused(f'{into} is inside the backup; restore somewhere else.')
-    if into.exists() and (not into.is_dir() or any(into.iterdir())):
-        raise Refused(f'{into} is not a new or empty folder.')
+        raise Refused(f'{backup} does not verify ({len(findings)} finding(s)), so it is not restored.')
+    meta = json.loads((backup / META_NAME).read_text(encoding='utf-8'))
+    check_restore_folder(into, backup, meta)
+    into.mkdir(parents=True, exist_ok=True)
+    restored = restore_tree(backup, into)
+    pairs = path_pairs(meta, backup, into)
+    files, paths, problems = rewrite_paths(into, pairs)
+    print(f'restored {restored} file(s) into {into}; {paths} path(s) in {files} record file(s) now name the '
+          'restored folders')
+    return {'meta': meta, 'files': restored, 'rewritten_files': files, 'rewritten_paths': paths,
+            'findings': problems, 'pairs': pairs}
+
+
+def run_restore(args) -> int:
+    """The restore command: restore one backup into a new folder, records pointed at the restored copy."""
+    done = restore_backup(Path(args.backup), Path(args.into))
+    for finding in done['findings']:
+        print(f'finding: {finding}')
+    return EXIT_FINDINGS if done['findings'] else EXIT_OK
+
+
+def open_with_vega(into: Path, meta: dict) -> dict:
+    """Open every restored project that has a project.json with VEGA's own reader, project_manager.load_project.
+
+    load_project reconciles the state and saves it back, in the restored copy only.
+    Returns {'opened': n, 'errors': [sentences]}.
+    """
+    out = {'opened': 0, 'errors': [], 'reader': 'scripts/pipeline_orchestrator/project_manager.py load_project'}
+    try:
+        sys.path.insert(0, str(SCRIPTS_DIR / 'pipeline_orchestrator'))
+        import project_manager
+    except Exception as exc:  # noqa: BLE001 - a reader that cannot load is a finding, in words
+        out['errors'].append(f'VEGA\'s project reader cannot be loaded: {exc}')
+        return out
+    for root in meta['roots']:
+        folder = into / root['backup_prefix']
+        if root['kind'] == KIND_SHARED or not (folder / 'project.json').is_file():
+            continue
+        try:
+            state = project_manager.load_project(str(folder))
+            if Path(state['project_dir']) != folder.resolve() and Path(state['project_dir']) != folder:
+                raise ValueError(f'it opened as {state["project_dir"]}')
+            out['opened'] += 1
+        except Exception as exc:  # noqa: BLE001 - every failure to open is a finding
+            out['errors'].append(f'{root["backup_prefix"]}: {exc}')
+    return out
+
+
+def run_restore_check(args) -> int:
+    """The restore-check command: restore into a new folder, open it with VEGA's reader, read the counts back."""
+    backup, into = Path(args.backup), Path(args.into)
     expect = {}
     if args.expect:
         try:
@@ -1317,11 +1677,10 @@ def run_restore_check(args) -> int:
             raise Refused(f'The expected counts file {args.expect} cannot be read: {exc}.') from exc
         if not isinstance(expect, dict) or not all(isinstance(v, dict) for v in expect.values()):
             raise Refused(f'The expected counts file {args.expect} must map a project to its counts.')
-    meta = json.loads((backup / META_NAME).read_text(encoding='utf-8'))
-    into.mkdir(parents=True, exist_ok=True)
-    restored = restore_tree(backup, into)
-    print(f'restored {restored} file(s) into {into}')
-    rows, mismatches = {}, []
+    done = restore_backup(backup, into)
+    meta = done['meta']
+    rows, mismatches, frames = {}, list(done['findings']), {}
+    at_source = meta.get('image_paths_found_at_source', {})
     for root in meta['roots']:
         if root['kind'] == KIND_SHARED:
             continue
@@ -1335,10 +1694,14 @@ def run_restore_check(args) -> int:
         for key, value in wanted.items():
             if got.get(key) != value:
                 mismatches.append(f'{prefix} {key}: expected {value}, restored {got.get(key)}')
+        frames[prefix] = frames_with_image(into / prefix)
+        if prefix in at_source and frames[prefix][0] < at_source[prefix][0]:
+            mismatches.append(f'{prefix}: the annotator finds {frames[prefix][0]} frame image(s) in the restored copy, '
+                              f'{at_source[prefix][0]} at the source')
         rows[prefix] = {k: got[k] for k in COUNT_KEYS}
         print(f'{prefix}: frames {got["frame_records"]}, exported {got["exported"]}, accepted '
               f'{got["accepted_outlines_on_exported"]} on exported ({got["accepted_outlines"]} in all), '
-              f'image links {got["image_links_resolving_inside"]}/{got["image_links"]} inside')
+              f'frame images found {frames[prefix][0]}/{frames[prefix][1]}')
     outside = []
     real_into = Path(os.path.realpath(into))
     for path in into.rglob('*'):
@@ -1348,23 +1711,28 @@ def run_restore_check(args) -> int:
                     outside.append(str(path.relative_to(into)))
             except (OSError, RuntimeError):
                 outside.append(str(path.relative_to(into)))
-    places = meta.get('places', {})
-    needles = [places.get('projects_dir', ''), places.get('archive_dir', ''), *places.get('former_dirs', [])]
-    references = text_references(into, needles)
+    drive_after = text_references(into, [str(VICARIUS_DRIVE)])
+    vega = open_with_vega(into, meta)
+    mismatches += [f'VEGA\'s reader: {e}' for e in vega['errors']]
+    sources_after = text_references(into, [os.fsdecode(old) for old, _ in done['pairs']])
+    if sources_after:
+        mismatches.append(f'{sources_after} restored record file(s) still name an original folder')
     result = {'backup': str(backup), 'restored_into': str(into), 'checked': now_ast().strftime(TEXT_TIME),
-              'files_restored': restored, 'projects': rows, 'mismatches': mismatches,
+              'files_restored': done['files'], 'rewritten_files': done['rewritten_files'],
+              'rewritten_paths': done['rewritten_paths'], 'projects': rows, 'frames_with_image': frames,
+              'frames_with_image_at_source': at_source, 'vega_reader': vega, 'mismatches': mismatches,
               'all_equal': not mismatches, 'links_outside': outside, 'links_inside': not outside,
-              'record_files_naming_live_folders': references}
+              'text_files_naming_sources_after': sources_after, 'text_files_naming_drive_after': drive_after}
     (into / RESTORE_RESULT_NAME).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     for line in mismatches:
         print(f'finding: {line}')
     for rel in outside[:20]:
         print(f'finding: link leads out of the restored copy: {escape_text(rel)}')
-    print(f'{references} record file(s) name the live folders as text; scripts/rewrite_project_paths.py '
-          'rewrites them for a project opened in another place.')
+    print(f'VEGA\'s project reader opened {vega["opened"]} restored project(s); {drive_after} record file(s) still '
+          f'name something else under {VICARIUS_DRIVE} that the backup does not hold (models, settings, sources).')
     ok = not mismatches and not outside
-    print('restore check: every count read back equal and every link stays inside' if ok else
-          f'restore check: {len(mismatches)} count difference(s), {len(outside)} link(s) outside')
+    print('restore check: every count read back equal, every frame image found, every link inside' if ok else
+          f'restore check: {len(mismatches)} finding(s), {len(outside)} link(s) outside')
     return EXIT_OK if ok else EXIT_FINDINGS
 
 
@@ -1409,12 +1777,12 @@ def _rounds(text: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line: backup (default), verify, restore-check."""
+    """The command line: backup (default), verify, restore, restore-check, clean-partial."""
     parser = argparse.ArgumentParser(prog='independent_backup.py', description=__doc__.split('\n\n')[1])
     sub = parser.add_subparsers(dest='command', required=True)
     b = sub.add_parser('backup', help='copy the annotation projects to another device (dry run without --run)')
     b.add_argument('--run', action='store_true', help='write the backup; without it nothing is written')
-    b.add_argument('--target', default=os.environ.get(TARGET_ENV) or str(DEFAULT_TARGET))
+    b.add_argument('--target', help='the backup folder; without it, location reef_point_seg/independent_backup')
     b.add_argument('--images', default=IMAGES_ALL, choices=(IMAGES_LIVE, IMAGES_ALL, IMAGES_NONE),
                    help='image copies (raw folders) of every project (all, the default), of live projects only, or none')
     b.add_argument('--project', action='append', help='only this project folder (repeatable); shared stores still come')
@@ -1427,10 +1795,16 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument('--max-rounds', type=_rounds, default=DEFAULT_MAX_ROUNDS)
     v = sub.add_parser('verify', help='recheck one backup')
     v.add_argument('backup')
-    r = sub.add_parser('restore-check', help='restore one backup into a new folder and read its counts back')
+    r = sub.add_parser('restore-check', help='restore one backup into a new folder, open it with VEGA and read its counts back')
     r.add_argument('backup')
     r.add_argument('--into', required=True)
     r.add_argument('--expect')
+    rs = sub.add_parser('restore', help='restore one backup into a new folder, its records naming the restored folders')
+    rs.add_argument('backup')
+    rs.add_argument('--into', required=True)
+    c = sub.add_parser('clean-partial', help='list, and with --run remove, unfinished copies this tool left')
+    c.add_argument('--target')
+    c.add_argument('--run', action='store_true')
     return parser
 
 
@@ -1440,7 +1814,8 @@ def main(argv=None) -> int:
     if not argv or argv[0].startswith('-') and argv[0] not in ('-h', '--help'):
         argv = ['backup', *argv]
     args = build_parser().parse_args(argv)
-    handlers = {'backup': run_backup, 'verify': run_verify, 'restore-check': run_restore_check}
+    handlers = {'backup': run_backup, 'verify': run_verify, 'restore-check': run_restore_check,
+                'restore': run_restore, 'clean-partial': run_clean_partial}
     try:
         return handlers[args.command](args)
     except Refused as exc:
