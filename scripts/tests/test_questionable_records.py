@@ -272,6 +272,50 @@ def test_list_finds_each_kind_with_evidence_and_a_proposal_only():
     check(len({r['record_id'] for r in rows}) == len(rows), "record ids are unique")
 
 
+SPECIES_TABLE = '/mnt/rip/vicarius_drive/vicarius/_METADATA/library/definitions/tcrmp_species_codes.csv'
+
+
+def _platform_names():
+    with open(SPECIES_TABLE, newline='', encoding='utf-8') as fh:
+        return {r['code']: r['name'] for r in csv.DictReader(fh)}
+
+
+def _bare_codes(text, names):
+    """Codes of the platform table that stand in text without their name beside them."""
+    import re
+    return sorted({c for c in names for m in re.finditer(rf'(?<![\w.#-]){re.escape(c)}(?![\w.-])', text)
+                   if not text[m.end():].startswith(f' ({names[c]})')})
+
+
+def test_every_code_a_person_reads_carries_its_name():
+    """D6: evidence, reasons, hints and refusals write PA (Porites astreoides),
+    from the platform's species table, and a label name column names the label."""
+    Q = _qr()
+    # AT is a species code and also the stand-in annotator's initials, which
+    # every signature carries; initials are never given a species name.
+    names = {c: n for c, n in _platform_names().items() if c != 'AT'}
+    root, proj = stand_in('a06_names_')
+    _eval(root, 'run_a', [{'image_id': 'U1', 'category_id': 1, 'score': 0.9}])
+    rows = listed(root)
+    bare = {(r['kind'], r['image'], f): _bare_codes(r[f], names) for r in rows
+            for f in ('evidence', 'reason', 'model_hint') if _bare_codes(r[f], names)}
+    check(not bare, f"no code stands alone where a person reads it: {bare}")
+    u1 = [r for r in rows if r['kind'] == 'unasked_label' and r['image'] == 'U1.jpg'][0]
+    check(u1['label_name'] == names['OFRA'] and 'OFRA (Orbicella franksii)' in u1['evidence'],
+          f"the label name column and the evidence name OFRA: {u1['label_name']!r} {u1['evidence'][:120]!r}")
+    rows = decide_to_build(rows, {('unasked_label', 'U1.jpg', 'OFRA'): 'relabel'})
+    for r in rows:
+        if r['kind'] == 'unasked_label':
+            r['relabel_to'] = 'SS'
+    d = tmpdir('a06_names_out_')
+    try:
+        Q.apply_decisions(_write(rows, d), os.path.join(proj, 'step4test_combinedAnnotate'), os.path.join(d, 'r'))
+        raise AssertionError("a relabel to a label the source lacks must refuse")
+    except Q.DecisionError as e:
+        check('SS (Siderastrea siderea)' in str(e) and not _bare_codes(str(e).split(' of /')[0], names),
+              f"the refusal names every code: {e}")
+
+
 def test_list_reads_only_and_never_overwrites():
     Q = _qr()
     root, _ = stand_in('a06_ro_')
@@ -426,7 +470,7 @@ def test_model_predictions_order_the_review_and_never_decide_it():
     negs = [r['image'] for r in rows if r['kind'] == 'unrecorded_negative']
     check(negs == ['B.jpg', 'C.jpg', 'A.jpg'], f"the strongest prediction comes first, unpredicted last: {negs}")
     b = [r for r in rows if r['image'] == 'B.jpg'][0]
-    check('PA 0.95' in b['model_hint'] and 'eval_one' in b['model_hint'], f"the hint names the score and the model: {b}")
+    check('PA (Porites astreoides) 0.95' in b['model_hint'] and 'eval_one' in b['model_hint'], f"the hint names the score and the model: {b}")
     strip = lambda rs: sorted((r['record_id'], r['evidence'], r['proposed'], r['reason']) for r in rs)  # noqa: E731
     check(strip(rows) == strip(plain), "predictions change neither the evidence nor any proposal")
     hints = Q.read_hints(Q.find_predictions(root))
