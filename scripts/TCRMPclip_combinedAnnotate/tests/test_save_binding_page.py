@@ -237,6 +237,28 @@ setStatus('');
 want(bindingRefused({ok: false, error: 'no mask'}) === false && statusEl().textContent === '',
      'an ordinary failure is left to the caller');
 want(bindingRefused(null) === false, 'no answer is left to the caller');
+
+// 13. A refusal that arrives after the person moved to the next frame is shown,
+// naming the frame it belongs to, on the new frame's screen (D3).
+start();
+await openFrame(0);
+currentData.revision = 'F1.jpg-r7';
+selectedMask = 0;
+const shown = [];
+const _realConflict = setConflictStatus;
+setConflictStatus = (msg) => { shown.push(msg); _realConflict(msg); };
+serverWriteDelayMs = MASK_WRITE_TIMEOUT_MS * 2;
+const strokeOut = submitDrawEdit([{x: 1, y: 1}, {x: 5, y: 1}, {x: 5, y: 5}]);
+await openFrame(1);
+want(currentData.filename === 'F2.jpg', 'F2 opened while the stroke on F1 was still out');
+await strokeOut; await sleep(MASK_WRITE_TIMEOUT_MS * 3); await settle();
+setConflictStatus = _realConflict;
+want(shown.some(m => /^Frame F1\.jpg: Reopen the frame to see what it holds/.test(m)),
+     "the stroke's refusal is shown, naming F1 (got: " + JSON.stringify(shown) + ')');
+want(currentData.filename === 'F2.jpg', 'and F2 stays open');
+const onSameFrame = {ok: false, binding: 'frame', error: STALE_TEXT};
+want(bindingRefused(onSameFrame, 'F2.jpg') === true && statusEl().textContent === STALE_TEXT,
+     "a refusal for the frame on screen keeps the server's sentence as it is");
 """
 
 

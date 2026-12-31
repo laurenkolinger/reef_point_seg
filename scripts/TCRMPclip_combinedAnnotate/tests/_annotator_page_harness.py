@@ -293,7 +293,16 @@ globalThis.Image = class {
 // abort when the caller's AbortController fires.
 let fetchLog = [];
 let fetchPlan = [];
-function respondWith(spec) { fetchPlan.push(spec); return spec; }
+// A deferred answer can be released before its request arrives (the page may
+// still be waiting on an earlier write when the scenario releases it): the
+// answer is kept and given the moment the request comes, so a scenario never
+// races the page for the order of the two. `sent` turns true when the
+// request arrives, so a scenario can ask whether the page has sent it yet.
+function respondWith(spec) {
+  if (spec.deferred) spec._answer = new Promise(r => { spec.release = r; });
+  fetchPlan.push(spec);
+  return spec;
+}
 // The queued answer the next fetch to `url` takes, or -1 when none matches.
 function _planIndex(url) {
   return fetchPlan.findIndex(p => (!p.url || String(url) === p.url)
@@ -316,7 +325,9 @@ function _abortable(o, rej) {
 }
 function _waitable(spec, o) {
   return new Promise((res, rej) => {
-    spec.release = (s) => (s.throws ? rej(new TypeError('Failed to fetch')) : res(_resp(s)));
+    const answer = (s) => (s.throws ? rej(new TypeError('Failed to fetch')) : res(_resp(s)));
+    spec.sent = true;
+    if (spec._answer) spec._answer.then(answer); else spec.release = answer;
     _abortable(o, rej);
   });
 }
@@ -392,11 +403,46 @@ function _serverMerge(file, ids) {
                               removed_id: removed[0], removed_ids: removed}};
 }
 // A write the server applies once serverWriteDelayMs has passed, whether or
-// not the caller gave up meanwhile, as a busy server does.
+// not the caller gave up meanwhile, as a busy server does. _serverPending
+// counts the slow writes not yet applied, so a scenario can wait for the
+// server to go quiet (quiet()) instead of guessing a time.
+// serverWriteTurns slows a write by event-loop turns instead of time: the
+// answer still comes after the page has moved on, but no timer of the page
+// (its write wait, its request limit) can overtake it on a loaded machine.
+let _serverPending = 0;
+let serverWriteTurns = 0;
+function _afterTurns(n) {
+  return new Promise(done => {
+    let left = n;
+    const step = () => { left -= 1; if (left <= 0) done(); else setImmediate(step); };
+    setImmediate(step);
+  });
+}
+// holdWrites() keeps every write the server receives unapplied until
+// releaseWrites(), so a scenario can let a page timer run out first in a
+// fixed order, on any machine.
+let _heldWrites = null;
+function holdWrites() { _heldWrites = []; }
+function releaseWrites() { const due = _heldWrites || []; _heldWrites = null; due.forEach(f => f()); }
 function _slowWrite(apply, o) {
+  if (_heldWrites) {
+    _serverPending += 1;
+    return new Promise((res, rej) => {
+      _heldWrites.push(() => { _serverPending -= 1; res(_resp(apply())); });
+      _abortable(o, rej);
+    });
+  }
+  if (serverWriteTurns) {
+    _serverPending += 1;
+    return new Promise((res, rej) => {
+      _afterTurns(serverWriteTurns).then(() => { _serverPending -= 1; res(_resp(apply())); });
+      _abortable(o, rej);
+    });
+  }
   if (!serverWriteDelayMs) return Promise.resolve(_resp(apply()));
+  _serverPending += 1;
   return new Promise((res, rej) => {
-    setTimeout(() => res(_resp(apply())), serverWriteDelayMs);
+    setTimeout(() => { _serverPending -= 1; res(_resp(apply())); }, serverWriteDelayMs);
     _abortable(o, rej);
   });
 }
@@ -562,7 +608,7 @@ const statusEl = () => document.getElementById('status-text');
 // the file it came from.
 function reset(masks, file) {
   fetchLog = []; fetchPlan = []; flushes = 0; serverFrames = null; serverBatch = null;
-  serverHangPuts = 0; serverWriteDelayMs = 0; failGets = new Set(); hangGets = new Set();
+  serverHangPuts = 0; serverWriteDelayMs = 0; serverWriteTurns = 0; _heldWrites = null; failGets = new Set(); hangGets = new Set();
   serverBinding = false; heldPictures = new Set(); failedPictures = new Set(); _waitingPictures = [];
   _frameSendChain.clear();
   keptEdits.length = 0;
@@ -597,6 +643,24 @@ function pressKey(key, repeat) {
   }
 }
 const puts = () => fetchLog.filter(c => c.method === 'PUT');
+// Wait until the fake server has applied every slow write and the page has
+// nothing out or waiting its turn, or until QUIET_LIMIT_MS has passed. A
+// fixed sleep raced the page on a loaded machine: a chain of slow writes
+// each starts only when the one before it is answered, so a sleep that
+// began first could end before the chain did.
+const QUIET_LIMIT_MS = 10000;
+async function quiet() {
+  const until = Date.now() + QUIET_LIMIT_MS;
+  while (Date.now() < until) {
+    await settle();
+    if (_serverPending === 0 && _maskWritesInFlight.size === 0 && _frameSendChain.size === 0) {
+      await settle();
+      if (_serverPending === 0 && _maskWritesInFlight.size === 0 && _frameSendChain.size === 0) return true;
+    }
+    await sleep(5);
+  }
+  return false;
+}
 """
 
 TAIL = r"""

@@ -451,11 +451,12 @@ w.release({status: 200, body: {ok: true}}); await settle();
 want(fetchLog.some(c => String(c.url).endsWith('/undo_refine')), 'the undo goes out once the write is answered');
 
 // 21. A merge held behind an unanswered accept, then a frame switch, on a busy
-// server (every mask write and merge answers SLOW_WRITE_MS late). The merged
+// server (every mask write and merge answers SLOW_WRITE_TURNS turns late). The merged
 // mask must stay accepted on the server, as it does with no switch, and a
 // return to the frame must show the masks the server holds.
-const SLOW_WRITE_MS = 30;
-const SLOW_SETTLE_MS = SLOW_WRITE_MS * 10;
+// Five settles' worth of event-loop turns: the write is still out across the
+// next key press, and no timer of the page can overtake it.
+const SLOW_WRITE_TURNS = 200;
 const lettered = (id, status) => ({id, label: 'ABCD'[id], status, species: 'PA', category: 'Hard coral',
                                    name: 'Porites astreoides'});
 const statuses = (masks) => masks.map(m => m.label + ':' + m.status).join(' ');
@@ -467,7 +468,7 @@ async function bootFour() {
   images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
   currentData = null; currentIdx = -1;
   await selectImage(0); await settle();
-  serverWriteDelayMs = SLOW_WRITE_MS;
+  serverWriteTurns = SLOW_WRITE_TURNS;
   // Accept C, then merge A with B while that accept is still unanswered.
   selectedMask = 2; acceptMask(); await settle();
   selectedMask = -1;
@@ -477,7 +478,7 @@ const MERGES = [['merge of two clicked masks', () => doMerge(0, 1)],
 for (const [name, merge] of MERGES) {
   await bootFour();
   merge(); await settle();
-  await sleep(SLOW_SETTLE_MS); await settle();
+  want(await quiet(), name + ': the server and the page go quiet');
   const base = statuses(serverFrames['F1.jpg'].masks);
   want(base === 'A:accepted C:accepted D:pending',
        name + ', no frame switch: the server holds the merged mask accepted (got ' + base + ')');
@@ -485,7 +486,7 @@ for (const [name, merge] of MERGES) {
   await bootFour();
   merge(); await settle();
   pressKey('ArrowRight'); await settle();
-  await sleep(SLOW_SETTLE_MS); await settle();
+  want(await quiet(), name + ': the server and the page go quiet');
   const afterRight = statuses(serverFrames['F1.jpg'].masks);
   want(afterRight === base, name + ', then Right: the server holds what it holds with no switch (got '
        + afterRight + ', want ' + base + ')');
@@ -497,7 +498,7 @@ for (const [name, merge] of MERGES) {
   merge(); await settle();
   pressKey('ArrowRight'); await settle();
   pressKey('ArrowLeft'); await settle();
-  await sleep(SLOW_SETTLE_MS); await settle();
+  want(await quiet(), name + ': the server and the page go quiet');
   const page = currentData && currentData.filename === 'F1.jpg' ? statuses(currentData.masks) : 'not on F1.jpg';
   const server = statuses(serverFrames['F1.jpg'].masks);
   want(page === server && server === base, name + ', then Right and Left: the page shows the masks the server holds (page '
@@ -610,7 +611,8 @@ stuck.release(sameIdAnswer()); await settle();
 
 // The reported case: a merge slower than the wait's cap, then Right. The
 // server keeps the merged mask accepted, and the message names the frame.
-const SLOW_MERGE_MS = MASK_WRITE_TIMEOUT_MS + 150;
+// The server holds the merge until the page's wait has run out (a timer
+// started before the scenario's own sleep, so it always fires first).
 reset([]);
 serverFrames = {'F1.jpg': {masks: [lettered(0, 'pending'), lettered(1, 'accepted'),
                                    lettered(2, 'pending'), lettered(3, 'pending')]},
@@ -618,10 +620,12 @@ serverFrames = {'F1.jpg': {masks: [lettered(0, 'pending'), lettered(1, 'accepted
 images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
 currentData = null; currentIdx = -1;
 await selectImage(0); await settle();
-serverWriteDelayMs = SLOW_MERGE_MS;
+holdWrites();
 doMerge(0, 1); await settle();
 pressKey('ArrowRight'); await settle();
-await sleep(SLOW_MERGE_MS * 2 + 200); await settle();
+await sleep(MASK_WRITE_TIMEOUT_MS + 50); await settle();
+releaseWrites();
+want(await quiet(), 'a merge slower than the wait, then Right: the server and the page go quiet');
 const slowMerged = statuses(serverFrames['F1.jpg'].masks);
 want(slowMerged === 'A:accepted C:pending D:pending',
      'a merge slower than the wait, then Right: the server keeps the merged mask accepted (got ' + slowMerged + ')');
@@ -641,10 +645,12 @@ for (const [name, route, act] of ROUTES) {
     const stillOut = [..._maskWritesInFlight.values()].includes('F1.jpg');
     want(!stillOut && JSON.stringify(currentData.masks) === before,
          name + ': a request with no answer gives up after its time limit, frees its frame and changes no mask');
-    const started = Date.now();
-    const saved = await saveCurrentMasks();
-    want(saved && puts().length === 1 && Date.now() - started < MASK_WRITE_TIMEOUT_MS / 2,
-         name + ': after the time limit the next save goes out at once (' + (Date.now() - started) + ' ms)');
+    // At once: the save is out after a settle, which runs no timer, so it
+    // cannot have waited on the time limit of the request that gave up.
+    const saving = saveCurrentMasks(); await settle();
+    const sentAtOnce = puts().length === 1;
+    const saved = await saving;
+    want(saved && sentAtOnce, name + ': after the time limit the next save goes out at once');
   } catch (e) {
     want(false, name + ': the scenario raised ' + (e && e.message));
   }

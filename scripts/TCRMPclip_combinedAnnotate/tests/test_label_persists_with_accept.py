@@ -458,7 +458,7 @@ for (const order of ['label last', 'label first']) {
   // answer, so its answer can never come first: the 'label last' order is
   // shown to wait instead.
   if (SENDS_IN_TURN && order === 'label last') {
-    want(typeof rej.release !== 'function', 'refused label, saved reject: the reject waits for the label\'s answer');
+    want(!rej.sent, 'refused label, saved reject: the reject waits for the label\'s answer');
   }
   if (!SENDS_IN_TURN && order === 'label last') { rej.release(taken); await settle(); lbl.release(refused); }
   else { lbl.release(refused); await settle(); rej.release(taken); }
@@ -489,7 +489,7 @@ const twoWrites = async (second, firstAnswer, secondAnswer, laterFirst) => {
     // The second change goes out only after the first is answered, so its
     // answer can never come first: `waited` says it was still unsent while
     // the first was out.
-    const waited = typeof w2.release !== 'function';
+    const waited = !w2.sent;
     w1.release(firstAnswer); await settle();
     w2.release(secondAnswer); await settle();
     return {waited, end: currentData.masks[0]};
