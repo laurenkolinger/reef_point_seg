@@ -4233,6 +4233,7 @@ def do_export():
         exportable, export_dir, session['class_map'],
         symlink=cfg.SYMLINK_IMAGES,
         reviewer=_current_reviewer(),
+        labels=_target_species(),
     )
 
     # Ship REVIEW-flagged masks to the expert-review GitHub-Pages repo + the

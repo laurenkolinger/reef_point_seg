@@ -217,7 +217,26 @@ def update_data_yaml(export_dir, class_map):
     log.info("Updated data.yaml with %d classes", len(sorted_names))
 
 
-def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''):
+def _export_labels(segmentations, class_map, labels):
+    """The label set an export trains on: the labels the person was asked
+    about, every class of the class map, and every label an accepted mask of
+    this batch gives a class. An empty label file in this export says none
+    of these is on the frame, so a negative needs an absent answer for each."""
+    codes = {str(c).strip() for c in (labels or []) if str(c).strip()}
+    codes |= {str(c).strip() for c in (class_map or {}) if str(c).strip()}
+    for seg in segmentations.values():
+        masks = seg.get('masks') if isinstance(seg, dict) else None
+        if not isinstance(masks, list):
+            continue
+        for m in masks:
+            if (isinstance(m, dict) and m.get('status') == 'accepted' and not m.get('review')
+                    and isinstance(m.get('species'), str) and m['species'].strip()
+                    and m['species'] != 'REVIEW'):
+                codes.add(m['species'].strip())
+    return sorted(codes)
+
+
+def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer='', labels=None):
     """Export a batch of segmented images to YOLO format.
 
     Args:
@@ -229,11 +248,16 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         reviewer: initials of the session reviewer; stamped onto every
                   accepted mask that has no 'reviewer' yet and carried into
                   the registry rows (blank leaves masks untouched)
+        labels: the session's target label codes; with the class map and
+                the labels of this batch's accepted masks they make the
+                export's label set (_export_labels)
 
     A frame with no mask to export is written as a negative (picture plus an
-    empty label file) only when _reefreview.negatives calls it a confirmed
-    negative: a person reviewed it and recorded every label on record absent
-    with initials and a time. Every other frame without a mask to export is
+    empty label file) only when _reefreview.negatives.export_status calls it
+    a confirmed negative: a person reviewed it and recorded every label of
+    the export's label set absent with initials and a time. A frame with an
+    outline is left out as pending while a mask nobody decided is, or could
+    be, one of those labels. Every other frame without a mask to export is
     left out and counted by reason; its record is never rewritten here.
 
     Returns:
@@ -257,11 +281,12 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     blocked_unlabeled = 0
     new_classes = 0
     left_out = {}
+    export_labels = _export_labels(segmentations, class_map, labels)
 
     for filename, seg in segmentations.items():
         # A record that cannot be read is never exported and never reaches
         # the registry: counted, and the export carries on.
-        status = NEG.negative_status(seg) if isinstance(seg, dict) else NEG.UNREADABLE
+        status = NEG.export_status(seg, export_labels) if isinstance(seg, dict) else NEG.UNREADABLE
         if status == NEG.UNREADABLE:
             log.warning("Leaving out %s: its record cannot be read", filename)
             left_out[filename] = status
@@ -310,6 +335,13 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         if unlabeled:
             blocked_unlabeled += len(unlabeled)
             accepted = [m for m in accepted if (m.get('species', '') or '') != '']
+
+        # An outline beside a mask nobody decided, of an export label or of
+        # none yet: writing the outline alone would make the undecided region
+        # background for that label, so the frame waits in the queue.
+        if accepted and status == NEG.PENDING:
+            left_out[filename] = NEG.PENDING
+            continue
 
         if not accepted:
             # Review-only frame: coral is present but flagged for expert review,
