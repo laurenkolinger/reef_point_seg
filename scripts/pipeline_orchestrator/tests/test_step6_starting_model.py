@@ -293,7 +293,7 @@ def test_classes_count_span_present_in_the_heading_row():
 def test_pictures_and_split_lines_present():
     tpl = _read(_TPL)
     panel = tpl[tpl.index('id="panel-6"'):tpl.index('id="panel-7"')]
-    for cid, label in (("s6-data-pictures", "Pictures"), ("s6-data-split", "Split")):
+    for cid, label in (("s6-data-pictures", "Images"), ("s6-data-split", "Split")):
         check(f'id="{cid}"' in panel, f"{cid} missing")
         row = panel[max(0, panel.index(f'id="{cid}"') - 250):panel.index(f'id="{cid}"')]
         check(f">{label}<" in row, f"{cid} must sit under a {label!r} label")

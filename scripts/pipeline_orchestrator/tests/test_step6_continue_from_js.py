@@ -649,6 +649,21 @@ def test_data_summary_writes_the_servers_error_once():
     result = _drive(r"""
 api = async (url) => ({ error: 'That folder is outside the training roots VEGA reads.' });
 await refreshStep6DataSummary();
+const amberDuringError = document.getElementById('s6-data-pictures').classList.contains('is-refusal');
+api = async (url) => ({ ok: true, pictures_sentence: '2 images, 2 outlines, 1 class', split: { sentence: 's' } });
+await refreshStep6DataSummary();
+return {
+  amberDuringError,
+  amberAfter: document.getElementById('s6-data-pictures').classList.contains('is-refusal'),
+  pictures: document.getElementById('s6-data-pictures').textContent,
+};
+""")
+    check(result["amberDuringError"] is True, f"the refusal sentence is amber: {result}")
+    check(result["amberAfter"] is False and result["pictures"] == "2 images, 2 outlines, 1 class",
+          f"and the count that follows is not: {result}")
+    result = _drive(r"""
+api = async (url) => ({ error: 'That folder is outside the training roots VEGA reads.' });
+await refreshStep6DataSummary();
 return {
   pictures: document.getElementById('s6-data-pictures').textContent,
   split: document.getElementById('s6-data-split').textContent,

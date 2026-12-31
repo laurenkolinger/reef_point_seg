@@ -504,7 +504,13 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
     tip = ("VICARIUS counts the images that carry at least one ticked class. It also says how many files "
            "Train leaves out because the source's release does not name them, and when a source names no "
            "files, that Train reads it whole.")
-    check(tpl.count(tip) == 1, "and the Pictures tooltip says what the lines mean, in the reviewed words")
+    check(tpl.count(tip) == 1, "and the Images tooltip says what the lines mean, in the reviewed words")
+    row_at = tpl.find('id="s6-data-pictures"')
+    row = tpl[tpl.rfind('<div class="form-group">', 0, row_at):tpl.find('id="s6-data-notes"', row_at)]
+    check('<span class="field-label">Images</span>' in row and 'q(t, "the image count")' in row,
+          "the row is labelled Images and its tooltip glyph is about the image count")
+    check(not re.search(r"\bpictures?\b", row, re.IGNORECASE),
+          "the row says image, never picture, in its label, tooltip and comment")
     sec_at = tpl.find('id="s6-section-data"')
     check("release is the list of images and label files" in tpl[sec_at:sec_at + 1200] and "release.json" in tpl[sec_at:sec_at + 1200],
           "the Training data heading's glyph says once what a release is")
@@ -852,6 +858,12 @@ def test_the_source_readers_catch_only_named_errors():
     check("appendPathText(picEl, data.error)" in err and "splitEl.textContent = ''" in err,
           "an error shows once, on the image count row, its paths breaking only after a slash, "
           "and the split row is cleared")
+    check("picEl.classList.add('is-refusal')" in err, "the refusal sentence takes the warning amber")
+    with open(os.path.join(here, "..", "static", "style.css"), encoding="utf-8") as f:
+        css = f.read()
+    rule = css[css.find("#s6-data-pictures.is-refusal"):][:80]
+    check("#s6-data-pictures.is-refusal" in css and "var(--warning)" in rule,
+          "in the same amber as the Train panel's other warnings")
 
 
 # ---------------------------------------------------------------------------
