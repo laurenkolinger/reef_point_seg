@@ -1144,25 +1144,69 @@ def get_image_data(filename):
     })
 
 
+# The label codes the category popup offers beside the project's own labels
+# (the page's assignNewMaskCategory), and '' for its Unlabel key.
+POPUP_CATEGORY_CODES = ('SPO', 'MACA', 'GORG', 'TURF')
+# The relabel fields the popup writes; nothing else in a relabel entry is read.
+RELABEL_FIELDS = ('species', 'category', 'name')
+
+
+def _relabel_refusal(relabel):
+    """The sentence refusing a masks PUT's relabel field, or '' when it may be saved.
+
+    Args:
+        relabel: the body's 'relabel' value, {mask id: {species, category, name}}.
+
+    Returns:
+        '' when relabel is a mapping of mappings whose species are each one of
+        the project's labels, a popup category code or '' and whose category
+        and name are text; else one sentence naming what was refused.
+    """
+    if not isinstance(relabel, dict) or not all(isinstance(v, dict) for v in relabel.values()):
+        return 'The label could not be read, so nothing was saved: pick the label again.'
+    allowed = set(TARGET_SPECIES) | set(POPUP_CATEGORY_CODES) | {''}
+    for mid, info in relabel.items():
+        code = info.get('species', '')
+        if not isinstance(code, str) or code.strip() not in allowed:
+            return (f"{code} is not one of this project's labels ({', '.join(TARGET_SPECIES)}) "
+                    f"or a popup category, so mask {mid} was not saved: pick its label again.")
+        if any(not isinstance(info.get(k, ''), str) for k in ('category', 'name')):
+            return f'The label of mask {mid} could not be read, so nothing was saved: pick it again.'
+    return ''
+
+
 @app.route('/api/image/<path:filename>/masks', methods=['PUT'])
 @_bound_to_loaded_frame
 def update_masks(filename):
-    """Bulk update mask statuses (accept/reject).
+    """Bulk update mask statuses (accept/reject), with the popup's labels.
 
-    Statuses only: this route reads `updates` and nothing else, so it carries no
-    relabel field and cannot write a species or a review flag. A relabel field
-    added here in future needs the same refusal POST /add carries, or the
-    2026-09-06 expert-review lock reopens on this app.
+    `updates` is {mask id: status}. The optional `relabel` is {mask id:
+    {species, category, name}}, the label the category popup picked for the
+    mask it accepts. A relabel that asks for an expert-review tag is refused
+    whole with the shared 409 (the 2026-09-06 lock POST /add carries), and
+    one whose code is not a project label or a popup category is refused
+    whole with 400; nothing in a refused request is applied.
     """
     seg, year = _find_segmentation(filename)
     if not seg:
         return jsonify({'error': 'not found'}), 404
 
-    data = request.json
+    data = request.json or {}
     updates = data.get('updates', {})  # {mask_id: status}
+    relabel = data.get('relabel', {})
+    if relabel is None:
+        relabel = {}
+    if isinstance(relabel, dict) and any(_review_tag_refused(info) for info in relabel.values()):
+        return _review_locked_response()
+    refusal = _relabel_refusal(relabel)
+    if refusal:
+        return jsonify({'ok': False, 'error': refusal}), 400
 
     for mask in seg.get('masks', []):
         mid = str(mask['id'])
+        for key in RELABEL_FIELDS:
+            if key in relabel.get(mid, {}):
+                mask[key] = relabel[mid][key].strip()
         if mid in updates:
             mask['status'] = updates[mid]
 

@@ -1340,6 +1340,16 @@ function bindingRefused(data, filename) {
   return true;
 }
 
+// True, after showing it on the status row to stay, when `data` is the
+// server's refusal of a picked label or an expert-review tag (an answer with
+// ok false and a sentence); `filename` is named as bindingRefused names it.
+function labelRefused(data, filename) {
+  if (!data || data.ok !== false || !data.error) return false;
+  const elsewhere = filename && filename !== loadedFrameName();
+  setConflictStatus(elsewhere ? `Frame ${filename}: ${data.error}` : data.error);
+  return true;
+}
+
 // ══════════════════════════════════════════════
 // REVIEW — IMAGE SELECTION
 // ══════════════════════════════════════════════
@@ -1422,18 +1432,25 @@ async function saveCurrentMasks() {
 
 // Persist JUST the status for a single mask, right now. Used by
 // accept/reject so that the backend's view of which masks are rejected
-// stays in sync — otherwise Add/Refine would still clip against a
+// stays in sync, otherwise Add/Refine would still clip against a
 // just-rejected mask because the backend hadn't seen the status change
-// yet (saveCurrentMasks only runs on frame change).
-async function persistMaskStatus(maskId, status, previous) {
+// yet (saveCurrentMasks only runs on frame change). `label`, from the
+// category popup, is {now: {species, category, name}, before: the same
+// fields as they were}: the label is saved with the status, and a refusal
+// puts both back.
+async function persistMaskStatus(maskId, status, previous, label) {
   const frame = currentData;
   if (!frame || !frame.filename) return;
+  const body = { updates: { [String(maskId)]: status } };
+  if (label) body.relabel = { [String(maskId)]: label.now };
   try {
-    const {data} = await frameRequest(frame, 'masks', { updates: { [String(maskId)]: status } }, 'PUT');
-    if (bindingRefused(data, frame.filename) && previous !== undefined) {
-      // The status was not saved: the mask shows what the app still holds.
+    const {data} = await frameRequest(frame, 'masks', body, 'PUT');
+    const refused = bindingRefused(data, frame.filename) || labelRefused(data, frame.filename);
+    if (refused && previous !== undefined) {
+      // Not saved: the mask shows what the app still holds.
       const m = frame.masks.find(mm => mm.id === maskId);
       if (m && m.status === status) m.status = previous;
+      if (m && label) Object.assign(m, label.before);
       if (!frameChanged(frame)) { renderMaskList(); render(); }
     }
   } catch (e) {
@@ -2438,16 +2455,21 @@ function toggleQuickLabel(idx) {
   setStatus(`${idx + 1} = ${lbl.code}${lbl.name ? ' (' + lbl.name + ')' : ''} — enter Add mode, then hold ${idx + 1} and click`);
 }
 
+// The popup's label fields of one mask as they are now, to put back when
+// the server refuses the label.
+function popupLabelOf(mask) {
+  return {species: mask.species || '', category: mask.category || '', name: mask.name || ''};
+}
+
 function assignNewMaskSpecies(species) {
   if (pendingAddMaskIdx < 0 || !currentData) { hideCatPopup(); return; }
   const mask = currentData.masks[pendingAddMaskIdx];
-  mask.species = species;
-  mask.category = 'Coral';
-  mask.name = species;
+  const label = {before: popupLabelOf(mask), now: {species, category: 'Coral', name: species}};
+  Object.assign(mask, label.now);
   hideCatPopup();
   const before = mask.status;
   mask.status = 'accepted';
-  persistMaskStatus(mask.id, 'accepted', before);
+  persistMaskStatus(mask.id, 'accepted', before, label);
   flashMode('\u2713 ' + mask.label + ' ' + species);
   if (stickyAddMode) {
     selectedMask = -1;
@@ -2466,12 +2488,13 @@ function assignNewMaskCategory(category) {
   const mask = currentData.masks[pendingAddMaskIdx];
   const catCodes = {'Sponge':'SPO', 'Macroalgae':'MACA', 'Gorgonian':'GORG',
     'Turf':'TURF', '':''};
-  mask.species = catCodes[category] || category.toUpperCase().slice(0, 4);
-  mask.category = category;
+  const label = {before: popupLabelOf(mask),
+                 now: {species: catCodes[category] || category.toUpperCase().slice(0, 4), category}};
+  Object.assign(mask, label.now);
   hideCatPopup();
   const before = mask.status;
   mask.status = 'accepted';
-  persistMaskStatus(mask.id, 'accepted', before);
+  persistMaskStatus(mask.id, 'accepted', before, label);
   flashMode('\u2713 ' + mask.label + ' ' + (mask.species || ''));
   if (stickyAddMode) {
     selectedMask = -1;
