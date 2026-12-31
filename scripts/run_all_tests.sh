@@ -632,6 +632,7 @@ SUITES=(
   "py TCRMPclip_combinedAnnotate/tests/test_export_cut.py"
   "py TCRMPclip_editMasks/tests/test_export_cut.py"
   "py _matrix/tests/test_composite_cut.py"
+  "py _matrix/tests/test_composite_rebuild_recipe.py"
   # Four suites the list check named on 2026-12-31: class 0 of two projects
   # stays two classes in a composite; a new project records the code that
   # made it; a refused label set change leaves every saved file as it was;
