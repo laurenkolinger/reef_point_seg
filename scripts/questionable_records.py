@@ -75,7 +75,8 @@ ACTIONS = (KEEP, EXCLUDE, RELABEL, NEGATIVE)
 KINDS = {
     'source': ((KEEP, EXCLUDE), 'source'),
     'integrity': ((KEEP, EXCLUDE), 'source'),
-    'unrecorded_negative': ((KEEP, EXCLUDE, NEGATIVE), 'image'),
+    # keep would train the same empty file as record_as_negative, so it is not offered.
+    'unrecorded_negative': ((EXCLUDE, NEGATIVE), 'image'),
     'unasked_label': ((KEEP, EXCLUDE, RELABEL), 'label'),
     'popup_class': ((KEEP, EXCLUDE, RELABEL), 'label'),
     'conflict': ((KEEP, EXCLUDE, NEGATIVE), 'label'),
@@ -844,11 +845,14 @@ def _read_decisions(path):
     except (OSError, UnicodeDecodeError, csv.Error, ValueError) as e:
         raise DecisionError(f"The decisions file {path} cannot be read as UTF-8 CSV ({e}).") from e
     missing = [f for f in DECISION_FIELDS if f not in header]
+    if missing and any(';' in h for h in header):
+        raise DecisionError(f"The decisions file {path} was saved with semicolons between its columns, so it "
+                            "cannot be read: save it again as comma-separated CSV (CSV UTF-8) and build again.")
     if missing:
         raise DecisionError(f"The decisions file {path} lacks the column(s) {', '.join(missing)}: "
-                            "make it with the list step.")
+                            "list the records again to make a complete one.")
     if not rows:
-        raise DecisionError(f"The decisions file {path} names no record: make it with the list step.")
+        raise DecisionError(f"The decisions file {path} names no record: list the records again to make one.")
     ids = Counter(r.get('record_id') or '' for r in rows)
     twice = sorted(i for i, n in ids.items() if n > 1 or not i)
     if twice:
@@ -1228,7 +1232,7 @@ def cmd_list(args):
     hints = read_hints(args.predictions if args.predictions else find_predictions(args.root))
     _step(1, f"{_plural(len(hints.read), 'prediction file')} read to order the review"
              + ''.join(f"; left out {path}: {why}" for path, why in hints.skipped))
-    rows = list_records(args.root, owner=args.owner.upper(), hints=hints)
+    rows = list_records(args.root, owner=(args.owner or '').upper(), only=args.only, hints=hints)
     _step(2, f"{_plural(len({r['scope'] for r in rows}), 'source')} read under {args.root}")
     if args.carry:
         rows = carry_decisions(rows, read_decisions(args.carry))
@@ -1267,7 +1271,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('list', help='List every questionable record into a new decisions file.')
     p.add_argument('--root', default=CPI.DEFAULT_ROOT)
-    p.add_argument('--owner', required=True)
+    p.add_argument('--owner', help='The annotator whose projects are listed, beside every training set.')
+    p.add_argument('--only', help='List this one project id or training set name and nothing else.')
     p.add_argument('--out', required=True)
     p.add_argument('--carry')
     p.add_argument('--predictions', action='append',

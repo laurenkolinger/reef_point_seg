@@ -876,8 +876,7 @@ def test_relabel_rewrites_the_class_and_an_emptied_image_is_excluded():
                                      ('popup_class', 'S1.jpg', 'SPO'): 'exclude',
                                      ('conflict', 'C1.jpg', 'PA'): 'record_as_negative'})
     for r in rows:
-        if r['kind'] in ('integrity', 'source', 'test_project_in_set', 'unrecorded_negative',
-                         'pending_mask', 'edited_after_export'):
+        if r['kind'] in ('integrity', 'source', 'test_project_in_set', 'pending_mask', 'edited_after_export'):
             r['decision'] = 'keep'
     out = os.path.join(d, 'release')
     Q.apply_decisions(_write(rows, d), src, out)
