@@ -3,7 +3,7 @@
 No-pytest harness: run with env/bin/python <this file>.
 
 The label set of a VEGA project is Step 3's target labels (target_species in
-project.json; the first code is class 0) and, once annotation has produced an
+project.json) and, once annotation has produced an
 export, the export's class_map.json. Every test below starts from a made-up
 project in a temporary folder whose saved label set is MC, asks for a change
 through one of the server's interfaces, makes that request fail, and compares
@@ -17,8 +17,9 @@ Covers:
                      project still holds MC.
   annotation lock  - once the export holds class_map.json, data.yaml or label
                      files, a change of target labels is refused before any
-                     write, including a reorder that would change what class 0
-                     means.
+                     write, including a reorder of the fixed codes (each
+                     class id follows the order codes were first exported,
+                     so the whole set is fixed once ids exist).
   refusal paths    - stale revision, missing revision, malformed body, a body
                      that is not an object, wrong types, duplicate codes,
                      duplicate class ids, an oversized body, an unknown step.
@@ -31,6 +32,15 @@ Covers:
                      is never overwritten by a stale save.
   accepted path    - a run that is accepted keeps the new settings and hands
                      back the new revision.
+  launch errors    - a step folder that cannot be made is refused before any
+                     write; a failing running-stamp save, a failing event
+                     record and a lock check that raises inside the launch
+                     answer 500 with settings_saved false and change nothing.
+  killed Start     - an orchestrator killed inside the launch leaves a
+                     rollback record; the next open puts the earlier
+                     project.json back byte for byte and removes the record.
+  annotator        - a refused Place + Segment or Refine launch keeps the
+                     annotator settings that were in force.
 """
 # Keep this suite off the live mask registry, expert library and clip index
 # when it is run alone: scripts/tests/_isolation.py sets the isolating
@@ -82,6 +92,7 @@ STAGE_PREPARED_FILES = {"step3_chooseImages/prior_screening_input.json"}
 
 
 class _FakeCompleted:
+    """What the stubbed subprocess.run answers: a finished process, no output."""
     returncode = 0
     stdout = ""
     stderr = ""
@@ -234,6 +245,7 @@ def test_refused_start_saw_the_requested_labels():
     seen = {}
 
     def fake(step, cmd, cwd=None, env_extra=None):
+        """Record the species the stage was given, then refuse."""
         seen["species"] = cmd[cmd.index("--species") + 1]
         return {"error": "refused", "http_status": 409}
     try:
@@ -289,6 +301,7 @@ def test_accepted_start_keeps_the_new_settings():
         rev = revision()
 
         def ok(step, cmd, cwd=None, env_extra=None):
+            """Accept the launch the way run_cli_stage does."""
             return {"pid": 4242}
         r = _with_runner(ok, lambda: client.post(
             "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
@@ -306,7 +319,7 @@ def test_accepted_start_keeps_the_new_settings():
 # ── annotation lock: the label set freezes once an export exists ──────────
 
 def test_label_change_refused_once_class_map_exists():
-    """class_map.json names MC as class 0: PA is refused before any write."""
+    """class_map.json gives MC a class id: PA is refused before any write."""
     client, project_dir = make_project(class_map={"MC": 0})
     try:
         before, rev = tree_digest(project_dir), revision()
@@ -318,8 +331,8 @@ def test_label_change_refused_once_class_map_exists():
         _done(project_dir)
 
 
-def test_reorder_that_moves_class_zero_is_refused():
-    """MC, PA reordered to PA, MC would make PA class 0: refused, nothing written."""
+def test_reorder_of_fixed_codes_is_refused():
+    """MC, PA reordered to PA, MC once class ids exist: refused, nothing written."""
     global SAVED_LABELS
     saved, SAVED_LABELS = SAVED_LABELS, "MC, PA"
     client, project_dir = make_project(labels="MC, PA", class_map={"MC": 0, "PA": 1})
@@ -436,6 +449,7 @@ def test_write_error_keeps_file_and_memory():
     real_replace = pm.os.replace
 
     def broken(src, dst):
+        """A rename that fails as a full disk does."""
         raise OSError(28, "No space left on device")
     try:
         before, rev = tree_digest(project_dir), revision()
@@ -511,6 +525,7 @@ def test_two_saves_from_one_revision():
         gate = threading.Barrier(2)
 
         def save(labels):
+            """One window saving labels at the shared start signal."""
             c = appmod.create_app().test_client()
             gate.wait()
             r = c.put("/api/project/config/3", json={"_revision": rev, "target_species": labels})
@@ -537,6 +552,7 @@ def test_stale_save_never_overwrites_another_process():
         rev = revision()
 
         def other(state):
+            """Another process changing the labels on disk."""
             state["steps"]["3"]["config"]["target_species"] = "SS"
         pm.update_project_file(project_dir, other)
         theirs = Path(project_dir, "project.json").read_bytes()
@@ -558,10 +574,12 @@ def test_rollback_keeps_a_change_another_writer_made_meanwhile():
         previous = pm.read_project_bytes(project_dir)
 
         def ours(state):
+            """The refused request's own write."""
             state["steps"]["3"]["config"]["target_species"] = REQUESTED_LABELS
             state["steps"]["3"]["status"] = "error"
 
         def theirs(state):
+            """Another process's write in the meantime."""
             state["access_log"] = [{"by": "XX", "at": "2026-12-31 04:00 AST"}]
         pm.update_project_file(project_dir, ours)
         pm.update_project_file(project_dir, theirs)
@@ -577,6 +595,34 @@ def test_rollback_keeps_a_change_another_writer_made_meanwhile():
         _done(project_dir)
 
 
+
+def test_rollback_keeps_a_rename_another_writer_made_meanwhile():
+    """Another process renamed the project after the refused write: the rename stays."""
+    client, project_dir = make_project()
+    try:
+        previous = pm.read_project_bytes(project_dir)
+
+        def ours(state):
+            """The refused request's own write, which also rebuilt the name."""
+            state["steps"]["3"]["config"]["target_species"] = REQUESTED_LABELS
+            state["name"] = "auto_PA"
+
+        def rename(state):
+            """Another process renaming the project."""
+            state["name"] = "renamed by hand"
+        pm.update_project_file(project_dir, ours)
+        pm.update_project_file(project_dir, rename)
+        pm.roll_back_project_file(project_dir, previous, "3", written_name="auto_PA")
+        on_disk = json.loads(Path(project_dir, "project.json").read_text())
+        check(on_disk["name"] == "renamed by hand", f"the other writer's name survives ({on_disk['name']!r})")
+        check(on_disk["steps"]["3"]["config"]["target_species"] == SAVED_LABELS, "step 3 is back to MC")
+        pm.update_project_file(project_dir, ours)
+        pm.roll_back_project_file(project_dir, previous, "3", written_name="auto_PA")
+        check(Path(project_dir, "project.json").read_bytes() == previous,
+              "a name only the refused request wrote is put back, byte for byte")
+    finally:
+        _done(project_dir)
+
 def test_rollback_restores_exact_bytes_and_refuses_bad_input():
     """roll_back_project_file writes the earlier bytes exactly, and refuses what is not a project."""
     client, project_dir = make_project()
@@ -587,6 +633,7 @@ def test_rollback_restores_exact_bytes_and_refuses_bad_input():
         path.write_bytes(odd)
 
         def change(state):
+            """A later write that the rollback must undo."""
             state["steps"]["3"]["config"]["target_species"] = "PA"
         pm.update_project_file(project_dir, change)
         how = pm.roll_back_project_file(project_dir, odd, "3")
@@ -609,12 +656,16 @@ def test_error_after_the_process_started_keeps_its_settings():
     client, project_dir = make_project(step_status="pending")
 
     class _Alive:
+        """A process handle that is still running."""
+
         def poll(self):
+            """Answer None: the process has not exited."""
             return None
     try:
         rev = revision()
 
         def started_then_failed(step, cmd, cwd=None, env_extra=None):
+            """Register a live process, then fail as a launch error does."""
             appmod.runner.processes[3] = _Alive()
             raise RuntimeError("log file could not be opened")
         r = _with_runner(started_then_failed, lambda: client.post(
@@ -648,6 +699,235 @@ def test_refused_annotator_launch_keeps_its_settings():
         _done(project_dir)
 
 
+# ── a launch that fails after the settings write, or a killed orchestrator ──
+
+def _start_with_new_labels(client):
+    """Press Start on Choose Images with the requested labels; the response."""
+    return client.post("/api/step/3/run",
+                       json={"_revision": revision(), "config": {"target_species": REQUESTED_LABELS}})
+
+
+def _check_refused_and_unchanged(client, project_dir, before, rev, r, what, status):
+    """The press answered status with settings_saved false and changed nothing."""
+    body = r.get_json() or {}
+    check(r.status_code == status, f"{what}: answers {status} (got {r.status_code} {body})")
+    check(body.get("settings_saved") is False, f"{what}: says the settings were not saved ({body})")
+    check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)),
+          f"{what}: the rollback record is gone once the refusal is settled")
+    assert_unchanged(client, project_dir, before, rev, what)
+
+
+def test_step_folder_that_cannot_be_made_is_refused_before_any_write():
+    """The step folder sits under a regular file: refused in memory, nothing written."""
+    client, project_dir = make_project()
+    try:
+        blocker = Path(project_dir, "blocker")
+        blocker.write_text("not a folder", encoding="utf-8")
+        appmod.current_project["steps"]["3"]["dir"] = str(blocker / "step3")
+        pm.save_project(appmod.current_project)
+        before, rev = tree_digest(project_dir), revision()
+        fake = _RefusingRunner()
+        r = _with_runner(fake, lambda: _start_with_new_labels(client))
+        _check_refused_and_unchanged(client, project_dir, before, rev, r,
+                                     "step folder under a file", appmod.HTTP_CONFLICT)
+        check(fake.calls == 0, "the stage was never asked")
+    finally:
+        _done(project_dir)
+
+
+def test_running_stamp_save_that_fails_puts_the_settings_back():
+    """The running-stamp save raises ENOSPC after the settings write: 500, MC byte for byte."""
+    client, project_dir = make_project()
+    real_save = pm.save_project
+
+    def full_disk(state):
+        """Fail as a full disk does."""
+        raise OSError(28, "No space left on device")
+    try:
+        before, rev = tree_digest(project_dir), revision()
+        pm.save_project = full_disk
+        try:
+            r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        finally:
+            pm.save_project = real_save
+        _check_refused_and_unchanged(client, project_dir, before, rev, r,
+                                     "stamp save ENOSPC", appmod.HTTP_SERVER_ERROR)
+    finally:
+        pm.save_project = real_save
+        _done(project_dir)
+
+
+def test_event_record_that_fails_puts_the_settings_back():
+    """Recording the process start raises: 500, MC byte for byte."""
+    client, project_dir = make_project()
+    real_start = appmod.vic.process_start
+
+    def broken(*args, **kwargs):
+        """Fail as an unreachable event database does."""
+        raise RuntimeError("event database is locked")
+    try:
+        before, rev = tree_digest(project_dir), revision()
+        appmod.vic.process_start = broken
+        try:
+            r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        finally:
+            appmod.vic.process_start = real_start
+        _check_refused_and_unchanged(client, project_dir, before, rev, r,
+                                     "event record raises", appmod.HTTP_SERVER_ERROR)
+    finally:
+        appmod.vic.process_start = real_start
+        _done(project_dir)
+
+
+def test_lock_check_that_raises_inside_the_launch_puts_the_settings_back():
+    """The annotation lock check passes before the write, then raises in the launch: 500, MC kept."""
+    client, project_dir = make_project()
+    real_block = appmod.step3_block_message
+    calls = {"n": 0}
+
+    def second_call_raises(*args, **kwargs):
+        """Pass on the first call, raise on the second."""
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise PermissionError(13, "Permission denied", "step4test export")
+        return None
+    try:
+        before, rev = tree_digest(project_dir), revision()
+        appmod.step3_block_message = second_call_raises
+        try:
+            r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        finally:
+            appmod.step3_block_message = real_block
+        check(calls["n"] == 2, f"the lock check ran before and inside the launch ({calls['n']} calls)")
+        _check_refused_and_unchanged(client, project_dir, before, rev, r,
+                                     "lock check raises", appmod.HTTP_SERVER_ERROR)
+    finally:
+        appmod.step3_block_message = real_block
+        _done(project_dir)
+
+
+KILL_CHILD_FLAG = "--killed-start"
+KILLED_EXIT_CODE = 137
+
+
+def _killed_start(project_dir):
+    """Child process: hold the project open as saved, press Start with PA, die inside the launch.
+
+    The project is read as saved, not reconciled by load_project (which
+    rewrites the file), so the bytes before the press are the parent's.
+    """
+    state = pm.read_project_file(project_dir)
+    state["project_dir"] = os.path.abspath(project_dir)
+    appmod.current_project = state
+    client = appmod.create_app().test_client()
+
+    def die(*args, **kwargs):
+        """Stop the orchestrator the way a kill does: no cleanup, no answer."""
+        os._exit(KILLED_EXIT_CODE)
+    appmod.runner.run_cli_stage = die
+    appmod.runner.run_flask_stage = die
+    _start_with_new_labels(client)
+    os._exit(1)  # the launch returned: the stub was never reached
+
+
+def test_killed_orchestrator_is_put_back_on_the_next_open():
+    """The orchestrator dies inside the launch: the next open restores MC byte for byte."""
+    client, project_dir = make_project()
+    try:
+        path = Path(project_dir, "project.json")
+        before_bytes = path.read_bytes()
+        child_tmp = Path(_TMP_ROOT, "killed_child_tmp")
+        child_tmp.mkdir(exist_ok=True)
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", TMPDIR=str(child_tmp))
+        subprocess.Popen = _REAL_POPEN
+        try:
+            done = _REAL_RUN([sys.executable, "-B", os.path.abspath(__file__), KILL_CHILD_FLAG, project_dir],
+                             env=env, capture_output=True, timeout=300, text=True)
+        finally:
+            subprocess.Popen = _NO_POPEN
+        check(done.returncode == KILLED_EXIT_CODE,
+              f"the child died inside the launch (rc {done.returncode}, {done.stderr[-600:]!r})")
+        on_disk = json.loads(path.read_text())
+        check(on_disk["steps"]["3"]["config"]["target_species"] == REQUESTED_LABELS,
+              "the killed Start had written PA (the case the record exists for)")
+        check(os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the rollback record survived the kill")
+        check(pm.recover_settings_change(project_dir) == pm.RECOVERY_RESTORED, "the next open restores")
+        check(path.read_bytes() == before_bytes, "project.json is byte for byte the earlier file")
+        check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the record is removed")
+        r = client.post("/api/project/open", json={"project_dir": project_dir})
+        check(r.status_code == 200, f"the project opens (got {r.status_code} {r.get_json()})")
+        check(served_labels(client) == SAVED_LABELS, f"the reopened project serves {served_labels(client)!r}")
+    finally:
+        _done(project_dir)
+
+
+def test_open_restores_a_leftover_record_through_load_project():
+    """A record left by a dead orchestrator is put back by load_project itself."""
+    client, project_dir = make_project()
+    try:
+        path = Path(project_dir, "project.json")
+        previous = path.read_bytes()
+        pm.begin_settings_change(project_dir, previous, "3")
+        pm.update_project_file(project_dir, lambda st: st["steps"]["3"]["config"].update(
+            target_species=REQUESTED_LABELS))
+        pm._ACTIVE_CHANGES.clear()  # as after a restart: no request in flight here
+        state = pm.load_project(project_dir)
+        check(state["steps"]["3"]["config"]["target_species"] == SAVED_LABELS, "load_project serves MC")
+        check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the record is removed")
+    finally:
+        pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+def test_rollback_record_rules():
+    """In flight and unreadable records are left alone; a leftover record refuses a new Start."""
+    client, project_dir = make_project()
+    record = Path(project_dir, pm.ROLLBACK_RECORD_NAME)
+    try:
+        previous = Path(project_dir, "project.json").read_bytes()
+        pm.begin_settings_change(project_dir, previous, "3")
+        check(pm.recover_settings_change(project_dir) == pm.RECOVERY_IN_FLIGHT,
+              "a request in flight in this process is not undone")
+        pm._ACTIVE_CHANGES.clear()
+        meta = json.loads(record.read_text())
+        meta["pid"] = os.getppid()
+        record.write_text(json.dumps(meta), encoding="utf-8")
+        check(pm.recover_settings_change(project_dir) == pm.RECOVERY_IN_FLIGHT,
+              "a fresh record of another live process is left for it")
+        before, rev = tree_digest(project_dir), revision()
+        r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        check(r.status_code == appmod.HTTP_CONFLICT and r.get_json().get("settings_saved") is False,
+              f"a Start over a leftover record is refused (got {r.status_code} {r.get_json()})")
+        check(tree_digest(project_dir) == before and revision() == rev, "and writes nothing")
+        record.write_bytes(b"\x00 not json")
+        check(pm.recover_settings_change(project_dir) == pm.RECOVERY_UNREADABLE, "an unreadable record is named")
+        check(record.read_bytes() == b"\x00 not json", "and left in place, never deleted")
+        for bad in (None, "text", 5):
+            try:
+                pm.begin_settings_change(project_dir, bad, "3")
+            except TypeError:
+                continue
+            raise AssertionError(f"begin_settings_change accepted {bad!r}")
+    finally:
+        pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+def test_refused_refine_seeding_keeps_its_settings():
+    """Refine with a missing predictions folder: the seeding settings stay as they were."""
+    client, project_dir = make_project()
+    prior = {"predictions_dir": "/earlier", "conf_min": 0.5}
+    appmod.step4loop_cfg = dict(prior)
+    try:
+        r = client.post("/api/step/step4loop/run",
+                        json={"config": {"predictions_dir": os.path.join(project_dir, "absent")}})
+        check(r.status_code == appmod.HTTP_BAD_REQUEST, f"refused (got {r.status_code} {r.get_json()})")
+        check(appmod.step4loop_cfg == prior, f"the seeding settings are unchanged ({appmod.step4loop_cfg})")
+    finally:
+        appmod.step4loop_cfg = {}
+        _done(project_dir)
+
+
 def main():
     """Run every test, print a summary and return the process exit code."""
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
@@ -664,4 +944,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == KILL_CHILD_FLAG:
+        _killed_start(sys.argv[2])
     sys.exit(main())

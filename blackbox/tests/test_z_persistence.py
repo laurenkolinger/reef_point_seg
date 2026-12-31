@@ -8,6 +8,7 @@ from conftest import open_ok, close_project, mint_project
 
 @pytest.fixture
 def project(new_project, client):
+    """An opened legacy project saved with MC: (project.json path, revision, HTTP client)."""
     root = Path(new_project)
     path = root / 'project.json'
     state = json.loads(path.read_text())
@@ -25,6 +26,7 @@ def project(new_project, client):
 @pytest.mark.parametrize('record', ['{', '{"f":{"reviewed":true}}', '{"f":{"exported":true}}',
                                     '{"f":{"masks":[{"status":"accepted"}]}}'])
 def test_locked_roster_unchanged(project, record):
+    """Any annotation record locks Steps 1 to 3: every save is refused, nothing written."""
     path, rev, http = project
     store = path.parent / 'step4test_combinedAnnotate/segmentations/segmentations.json'
     store.parent.mkdir(parents=True, exist_ok=True)
@@ -39,6 +41,7 @@ def test_locked_roster_unchanged(project, record):
 
 @pytest.mark.integration
 def test_multi_label_round_trip_and_stale_page(project, client, projects_dir):
+    """Four labels save and reopen; a stale page or another project's revision is refused."""
     path, rev, http = project
     data = {'_revision': rev, 'target_species':'AL, PA, SS, MC'}
     res = http.put('/api/project/config/3', json=data)
@@ -57,6 +60,7 @@ def test_multi_label_round_trip_and_stale_page(project, client, projects_dir):
 @pytest.mark.parametrize('step,data', [(3,{'target_species':'PA,pa'}),(3,{'target_species':' '}),
     (3,{'target_species':'REVIEW'}),(6,{'include_classes':[]}),(6,{'include_classes':[1,1]})])
 def test_refuse_empty_or_ambiguous_selection(project, step, data):
+    """Empty, duplicate or REVIEW selections get 400 and the file is untouched."""
     path, rev, http = project
     before = path.read_bytes()
     assert http.put(f'/api/project/config/{step}', json=dict(data,_revision=rev)).status_code == 400
@@ -66,6 +70,7 @@ def test_refuse_empty_or_ambiguous_selection(project, step, data):
 @pytest.mark.integration
 @pytest.mark.parametrize('labels', ['PA', 'MC, PA', 'mc'])
 def test_label_set_fixed_once_class_ids_exist(project, labels):
+    """Once the export's class map gives MC an id, any other code list is refused unwritten."""
     path, rev, http = project
     export = path.parent / 'step4test_combinedAnnotate'
     export.mkdir(parents=True, exist_ok=True)
@@ -80,6 +85,7 @@ def test_label_set_fixed_once_class_ids_exist(project, labels):
 
 @pytest.mark.integration
 def test_oversized_settings_refused_unread(project):
+    """A settings body over the size limit gets 413 and the file is untouched."""
     path, rev, http = project
     before = path.read_bytes()
     res = http.put('/api/project/config/4', json={'_revision': rev, 'notes': 'x' * (2 * 1024 * 1024)})

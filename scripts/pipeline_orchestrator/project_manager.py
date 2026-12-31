@@ -31,6 +31,7 @@ Limits of the lock (2026-09-16): fcntl.flock is advisory, so it constrains only
     guarantee covers only the writers listed above as taking the lock.
 """
 
+import base64
 import copy
 import csv
 import glob
@@ -909,6 +910,9 @@ def load_project(project_dir):
     reconciled state cannot be written back.
     """
     project_dir = os.path.abspath(project_dir)
+    # A Start that carried settings and was interrupted left its rollback
+    # record: put the earlier project.json back before reading it.
+    recover_settings_change(project_dir)
     state = read_project_file(project_dir)
 
     state["project_dir"] = project_dir
@@ -1068,8 +1072,24 @@ def update_project_file(project_dir: str | os.PathLike[str],
 # another writer's change was kept and only the refused request's part undone.
 ROLLBACK_RESTORED = "restored"
 ROLLBACK_MERGED = "merged"
-# Top-level keys a refused step request may have rewritten besides its step.
-_ROLLBACK_TOP_KEYS = ("updated_at", "name")
+# The rollback record a Start that carries settings leaves beside project.json
+# while the step is checked and launched. Its presence on the next load means
+# the orchestrator stopped in that window, and the earlier file is put back.
+ROLLBACK_RECORD_NAME = ".project.json.rollback"
+ROLLBACK_RECORD_VERSION = 1
+# A record whose writer is still alive is left alone (the request may still be
+# in flight) unless it is older than this: a Start takes seconds, so an older
+# record with a live pid belongs to a reused pid, not to a running request.
+ROLLBACK_RECORD_STALE_SECONDS = 600
+# What recover_settings_change answers.
+RECOVERY_NONE = "none"
+RECOVERY_RESTORED = "restored"
+RECOVERY_IN_FLIGHT = "in flight"
+RECOVERY_UNREADABLE = "unreadable"
+# Project folders with a Start in flight in this process, so a load of the
+# same project in this process does not undo its own request.
+_ACTIVE_CHANGES: set[str] = set()
+_ACTIVE_CHANGES_LOCK = threading.Lock()
 
 
 def read_project_bytes(project_dir: str | os.PathLike[str]) -> bytes:
@@ -1093,23 +1113,22 @@ def read_project_bytes(project_dir: str | os.PathLike[str]) -> bytes:
 
 
 def roll_back_project_file(project_dir: str | os.PathLike[str], previous: bytes,
-                           step_key: str) -> str:
+                           step_key: str, written_name: str | None = None) -> str:
     """Undo a refused step request's writes to project.json, under the lock.
 
-    A Start press that carries new settings saves them before the step's own
-    checks run, so the step is checked and launched with exactly what the page
-    showed. When the step is refused, this puts the file back. It rebuilds the
-    file as it is now with the refused step's entry and the top-level
-    updated_at and name taken from previous; when that equals previous (no
-    other writer touched the file meanwhile, the normal case) the exact earlier
-    bytes are written back, so the file is byte for byte what it was. When
-    another writer changed something else in the meantime (the launcher's
-    access stamp, an import record), that change is kept and only the refused
-    request's part is undone.
+    It rebuilds the file as it is now with the refused step's entry and
+    updated_at taken from previous, and the name taken from previous only
+    while the name on disk is still the one the request wrote (written_name;
+    None means the request may have written any name). When that equals
+    previous (no other writer touched the file meanwhile, the normal case)
+    the exact earlier bytes are written back, so the file is byte for byte
+    what it was. When another writer changed something else in the meantime
+    (the launcher's access stamp, an import record, a rename), that change is
+    kept and only the refused request's part is undone.
 
     project_dir: the project folder. previous: the bytes of project.json read
     before the request wrote anything. step_key: the steps key of the refused
-    step, such as "3".
+    step, such as "3". written_name: the project name the request wrote.
     Returns: ROLLBACK_RESTORED or ROLLBACK_MERGED.
     Raises TypeError for bytes that are not bytes, ValueError when previous is
     not a project state or has no such step, and OSError naming the file when
@@ -1133,7 +1152,10 @@ def roll_back_project_file(project_dir: str | os.PathLike[str], previous: bytes,
         if isinstance(now, dict) and isinstance(now.get("steps"), dict):
             merged = copy.deepcopy(now)
             merged["steps"][step_key] = copy.deepcopy(before["steps"][step_key])
-            for key in _ROLLBACK_TOP_KEYS:
+            keys = ["updated_at"]
+            if written_name is None or now.get("name") == written_name:
+                keys.append("name")
+            for key in keys:
                 if key in before:
                     merged[key] = before[key]
                 else:
@@ -1143,6 +1165,127 @@ def roll_back_project_file(project_dir: str | os.PathLike[str], previous: bytes,
                 return ROLLBACK_MERGED
         _write_bytes_atomic(path, bytes(previous))
     return ROLLBACK_RESTORED
+
+
+def _rollback_record_path(directory: str) -> str:
+    """The rollback record's path inside one project folder."""
+    return os.path.join(directory, ROLLBACK_RECORD_NAME)
+
+
+def begin_settings_change(project_dir: str | os.PathLike[str], previous: bytes,
+                          step_key: str) -> None:
+    """Write the rollback record before a Start writes its settings.
+
+    The record holds the exact earlier bytes of project.json, the step, this
+    process's pid and the time. It is written atomically and fsynced before
+    anything else changes, so if the orchestrator stops at any later point of
+    the Start (killed, out of memory, restarted), the next load_project of
+    this folder puts the earlier file back (recover_settings_change).
+
+    project_dir: the project folder. previous: project.json's bytes now.
+    step_key: the steps key of the step being started.
+    Returns: None. Raises TypeError for bytes that are not bytes, ValueError
+    when a record is already there (an earlier stop not yet recovered: open
+    the project again first), and OSError naming the file when the write fails.
+    """
+    if not isinstance(previous, (bytes, bytearray)):
+        raise TypeError(f"begin_settings_change needs bytes, got {type(previous).__name__}")
+    directory = str(_abs_dir(project_dir))
+    record = _rollback_record_path(directory)
+    if os.path.lexists(record):
+        raise ValueError(f"{record} is still there from an interrupted Start. "
+                         f"Reopen the project so the earlier settings are put back.")
+    body = json.dumps({
+        "version": ROLLBACK_RECORD_VERSION, "step": str(step_key), "pid": os.getpid(),
+        "created_at": time.time(), "previous": base64.b64encode(bytes(previous)).decode("ascii"),
+    })
+    with _ACTIVE_CHANGES_LOCK:
+        _ACTIVE_CHANGES.add(directory)
+    try:
+        with exclusive_project_lock(directory):
+            _write_bytes_atomic(record, body.encode("utf-8"))
+    except BaseException:
+        with _ACTIVE_CHANGES_LOCK:
+            _ACTIVE_CHANGES.discard(directory)
+        raise
+
+
+def end_settings_change(project_dir: str | os.PathLike[str]) -> None:
+    """Remove the rollback record once the Start is settled (accepted or put back).
+
+    project_dir: the project folder. Returns: None. Raises OSError naming the
+    record when it cannot be removed; the record then stays and the next load
+    puts the earlier file back, which is the safe side for a refused Start.
+    """
+    directory = str(_abs_dir(project_dir))
+    record = _rollback_record_path(directory)
+    try:
+        with exclusive_project_lock(directory):
+            try:
+                os.remove(record)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise OSError(f"Cannot remove {record}: {exc.strerror or exc}") from exc
+            _fsync_dir(directory)
+    finally:
+        with _ACTIVE_CHANGES_LOCK:
+            _ACTIVE_CHANGES.discard(directory)
+
+
+def _pid_alive(pid: Any) -> bool:
+    """True when pid names a live process on this machine."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def recover_settings_change(project_dir: str | os.PathLike[str]) -> str:
+    """Put project.json back when a Start that carried settings was interrupted.
+
+    Reads the rollback record beside project.json. Leaves it alone while its
+    request is in flight in this process, or while its writer is alive and the
+    record is younger than ROLLBACK_RECORD_STALE_SECONDS. Otherwise it puts
+    the earlier bytes back (roll_back_project_file, so another writer's change
+    made meanwhile is kept) and removes the record. A record that cannot be
+    read is left in place and named in the answer; it is never deleted.
+
+    project_dir: the project folder.
+    Returns: RECOVERY_NONE, RECOVERY_RESTORED, RECOVERY_IN_FLIGHT or
+    RECOVERY_UNREADABLE. Raises OSError naming the file when the restore or
+    the removal fails.
+    """
+    directory = str(_abs_dir(project_dir))
+    record = _rollback_record_path(directory)
+    if not os.path.lexists(record):
+        return RECOVERY_NONE
+    with _ACTIVE_CHANGES_LOCK:
+        if directory in _ACTIVE_CHANGES:
+            return RECOVERY_IN_FLIGHT
+    try:
+        with open(record, "rb") as fh:
+            meta = json.loads(fh.read().decode("utf-8"))
+        previous = base64.b64decode(meta["previous"], validate=True)
+        step_key = str(meta["step"])
+        created = float(meta["created_at"])
+        if meta.get("version") != ROLLBACK_RECORD_VERSION:
+            raise ValueError(f"version {meta.get('version')!r}")
+    except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
+        print(f"[project_manager] {record} cannot be read ({exc}); left in place.", file=sys.stderr)
+        return RECOVERY_UNREADABLE
+    pid = meta.get("pid")
+    fresh = time.time() - created < ROLLBACK_RECORD_STALE_SECONDS
+    if pid != os.getpid() and _pid_alive(pid) and fresh:
+        return RECOVERY_IN_FLIGHT
+    roll_back_project_file(directory, previous, step_key)
+    end_settings_change(directory)
+    return RECOVERY_RESTORED
 
 
 def _step_files(step_dir: str, pattern: str) -> list[str]:

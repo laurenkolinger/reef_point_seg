@@ -344,10 +344,11 @@ CONFIG_BODY_MAX_BYTES = 256 * 1024
 HTTP_PAYLOAD_TOO_LARGE = 413
 OVERSIZED_CONFIG_MSG = (f"These settings are larger than {CONFIG_BODY_MAX_BYTES // 1024} KB "
                         f"and were not saved.")
-# The label set freezes once annotation has produced an export: class 0 and
-# every other class id already mean one code in class_map.json, data.yaml and
-# the label files, so a different code list would change what saved
-# annotations mean.
+# The label set freezes once annotation has produced an export: every class
+# id already names one code in class_map.json, data.yaml and the label files.
+# The ids follow the order codes were first exported (the map is append only),
+# not the order of target_species, so the code list is fixed as a whole: any
+# change of codes would change what saved annotations mean.
 LABEL_SET_FROZEN_MSG = ("Target labels are fixed: this project's export already assigns class "
                         "ids ({classes}). Changing them would change what saved annotations "
                         "mean. Start a new project for a different label set.")
@@ -396,7 +397,9 @@ def _export_class_ids(export_dir):
         try:
             with open(cmap_path, encoding="utf-8") as fh:
                 cmap = json.load(fh)
-            pairs = sorted(cmap.items(), key=lambda kv: (type(kv[1]) is not int, str(kv[1]).zfill(9)))
+            # Integer ids in numeric order, anything else after them by its text.
+            pairs = sorted(cmap.items(), key=lambda kv: (0, kv[1], "") if type(kv[1]) is int
+                           else (1, 0, str(kv[1])))
             return ", ".join(f"{code} = {cid}" for code, cid in pairs) or "class_map.json"
         except (OSError, ValueError, AttributeError, TypeError):
             return "class_map.json"
@@ -5648,24 +5651,24 @@ def create_app():
         or a failed write; 413 for a body over CONFIG_BODY_MAX_BYTES.
         """
         if current_project is None:
-            return jsonify({"error": "No project loaded"}), 400
+            return jsonify({"error": "No project loaded"}), HTTP_BAD_REQUEST
         if _oversized_body():
             return jsonify(error=OVERSIZED_CONFIG_MSG), HTTP_PAYLOAD_TOO_LARGE
-        data = request.get_json(force=True)
+        data = request.get_json(force=True, silent=True)
         if str(step) not in current_project["steps"]:
-            return jsonify({"error": f"Invalid step {step}"}), 400
+            return jsonify({"error": f"Invalid step {step}"}), HTTP_BAD_REQUEST
         if not isinstance(data, dict):
-            return jsonify(error="Expected a configuration object."), 400
+            return jsonify(error="Expected a configuration object."), HTTP_BAD_REQUEST
         expected = data.pop("_revision", None)
         if not expected or expected != _config_revision(current_project):
-            return jsonify(error="Project or settings changed. Reopen this project before saving."), 409
+            return jsonify(error="Project or settings changed. Reopen this project before saving."), HTTP_CONFLICT
         problem = _step_config_problem(step, data)
         if problem:
             return jsonify(error=problem[0]), problem[1]
         try:
             _save_step_config(step, data, expected)
         except (OSError, ValueError, TypeError) as exc:
-            return jsonify(error=str(exc)), 409
+            return jsonify(error=str(exc)), HTTP_CONFLICT
         return jsonify(success=True, name=current_project["name"],
                        config_revision=_config_revision(current_project))
 
@@ -5810,54 +5813,77 @@ def create_app():
 
         Body: "_revision", the config_revision the page last read, and
         optionally "config", the step's panel settings. With "config" the
-        press is one transaction: the settings pass every check a settings
-        save makes, are written to project.json, and the step is checked and
-        launched with them; when the step is refused (any answer that is not
-        2xx, and no process for this step started), project.json is put back
-        byte for byte and the in-memory project with it, so a refused press
-        changes no saved setting. Without "config" the step starts on the
-        saved settings, as before.
+        press is one transaction, in this order:
+          1. Every check that needs no write runs on the requested settings
+             in memory: the settings checks a save makes, the composite
+             refusal, the step's lock, the annotation lock, the step folder
+             and whether the step's process is still alive. A refusal here
+             writes nothing.
+          2. A rollback record with the exact earlier project.json is written
+             beside it (pm.begin_settings_change), then the settings.
+          3. The step is checked and launched with them. When it is refused
+             or raises, and no process for this step started, project.json is
+             put back byte for byte and the in-memory project with it. When
+             the orchestrator stops inside this step, the next load of the
+             project puts the earlier file back from the record.
+          4. The record is removed.
+        Without "config" the step starts on the saved settings, as before.
         Answers what the step answers, plus config_revision and name on
-        success; 413 for a body over CONFIG_BODY_MAX_BYTES; 409 for a stale
-        revision or a failed write; 400 or 409 for refused settings.
+        success, and settings_saved on every refusal; 413 for a body over
+        CONFIG_BODY_MAX_BYTES; 409 for a stale revision or a failed write;
+        400 or 409 for refused settings; 500 with settings_saved false when
+        the launch raised.
         """
         if current_project is None:
-            return jsonify({"error": "No project loaded"}), 400
+            return jsonify({"error": "No project loaded"}), HTTP_BAD_REQUEST
         if _oversized_body():
             return jsonify(error=OVERSIZED_CONFIG_MSG), HTTP_PAYLOAD_TOO_LARGE
-        payload = request.get_json(silent=True)
-        payload = {} if payload is None else payload
-        if not isinstance(payload, dict):
-            return jsonify(error="Expected a JSON object."), HTTP_BAD_REQUEST
+        if request.get_data(cache=True).strip():
+            payload = request.get_json(silent=True, force=True)
+            if not isinstance(payload, dict):
+                return jsonify(error="The request body must be a JSON object."), HTTP_BAD_REQUEST
+        else:
+            payload = {}
         # A Start that carries settings must name the revision it read; a
         # bare Start may omit it (older API clients), but a stale one is refused.
         supplied = payload.get("_revision")
         if ("config" in payload or supplied) and supplied != _config_revision(current_project):
-            return jsonify(error="Project changed before launch. Reopen the intended project."), 409
+            return jsonify(error="Project changed before launch. Reopen the intended project."), HTTP_CONFLICT
         if "config" not in payload:
             return _launch_step(step)
         data = payload["config"]
-        if step in _COMPOSITE_REFUSED_STEPS:
-            refused = _refuse_for_composite()
-            if refused is not None:
-                return refused
-        problem = _step_config_problem(step, data)
-        if problem:
-            return jsonify(error=problem[0], settings_saved=False), problem[1]
+        try:
+            refusal = _start_problem_in_memory(step, data)
+        except Exception as exc:  # noqa: BLE001 - nothing is written yet; answer it
+            vic.note(f"[orch] step {step} checks raised {type(exc).__name__}: {exc}")
+            refusal = {"error": f"Step {step} could not be checked: {exc}"}, HTTP_SERVER_ERROR
+        if refusal is not None:
+            body, status = refusal
+            body["settings_saved"] = False
+            return jsonify(body), status
+        settings = {k: v for k, v in data.items() if k != "_revision"}
         project_dir = current_project["project_dir"]
+        memory = copy.deepcopy(current_project)
         try:
             previous = pm.read_project_bytes(project_dir)
-        except OSError as exc:
-            return jsonify(error=str(exc), settings_saved=False), HTTP_CONFLICT
-        memory = copy.deepcopy(current_project)
-        was_running = runner.is_running(step)
-        try:
-            _save_step_config(step, {k: v for k, v in data.items() if k != "_revision"},
-                              payload["_revision"])
+            pm.begin_settings_change(project_dir, previous, str(step))
         except (OSError, ValueError, TypeError) as exc:
             return jsonify(error=str(exc), settings_saved=False), HTTP_CONFLICT
-        response = app.make_response(_launch_step(step))
+        try:
+            _save_step_config(step, settings, supplied)
+        except (OSError, ValueError, TypeError) as exc:
+            _restore_memory(memory)
+            return _settle_refused_start(step, project_dir, previous, None,
+                                         {"error": str(exc)}, HTTP_CONFLICT)
+        written_name = current_project.get("name", "")
+        try:
+            response = app.make_response(_launch_step(step))
+        except Exception as exc:  # noqa: BLE001 - any launch error is answered and put back
+            vic.note(f"[orch] step {step} launch raised {type(exc).__name__}: {exc}")
+            response = app.make_response((jsonify(error=f"Step {step} could not start: {exc}"),
+                                          HTTP_SERVER_ERROR))
         if response.status_code < 300:
+            _end_change_quietly(project_dir)
             body = response.get_json(silent=True)
             if not isinstance(body, dict):
                 return response
@@ -5866,24 +5892,76 @@ def create_app():
             return jsonify(body), response.status_code
         body = response.get_json(silent=True)
         body = body if isinstance(body, dict) else {"error": f"Step {step} answered {response.status_code}."}
-        if runner.is_running(step) and not was_running:
-            # The step's process did start before the error: keep the
-            # settings it is running with, the record of what it ran on.
+        if runner.is_running(step):
+            # The step's process started in this request (the in-memory
+            # checks refused a live one before any write) and the error came
+            # after: keep the settings it runs with, the record of what it ran on.
+            _end_change_quietly(project_dir)
             vic.note(f"[orch] step {step} answered {response.status_code} after its process "
                      f"started; its settings stay saved.")
             body["settings_saved"] = True
             return jsonify(body), response.status_code
-        try:
-            pm.roll_back_project_file(project_dir, previous, str(step))
-        except (OSError, ValueError, TypeError) as exc:
-            vic.note(f"[orch] step {step} refused, and its settings could not be put back: {exc}")
-            body["error"] = (f"{body.get('error', 'Start refused.')} The new settings could not be "
-                             f"put back ({exc}). Reopen the project and check them.")
-            body["settings_saved"] = True
-            return jsonify(body), response.status_code
         _restore_memory(memory)
+        return _settle_refused_start(step, project_dir, previous, written_name, body,
+                                     response.status_code)
+
+    def _start_problem_in_memory(step, data):
+        """Every reason to refuse a Start with settings that needs no write.
+
+        Parameters: the integer step and the requested settings.
+        Returns (body dict, HTTP status) or None. Checks, in order: the
+        composite refusal, the settings checks a save makes (the annotation
+        lock and the fixed label set among them), the step's lock, that the
+        step folder exists or can be made, and that the step's process is not
+        still alive (the busy refusal a launch would give).
+        """
+        if step in _COMPOSITE_REFUSED_STEPS and _is_composite_training(current_project):
+            return {"error": COMPOSITE_REFUSAL}, HTTP_BAD_REQUEST
+        problem = _step_config_problem(step, data)
+        if problem:
+            return {"error": problem[0]}, problem[1]
+        st = current_project["steps"][str(step)]
+        if st.get("status") == "locked":
+            return {"error": f"Step {step} is locked"}, HTTP_BAD_REQUEST
+        try:
+            os.makedirs(st["dir"], exist_ok=True)
+        except (OSError, TypeError) as exc:
+            return {"error": f"The folder of {step_ref(step)} cannot be made: {exc}"}, HTTP_CONFLICT
+        if runner.is_running(step):
+            return _busy_refusal_for(step, busy_result(step, label=step_ref(step))), HTTP_CONFLICT
+        return None
+
+    def _end_change_quietly(project_dir):
+        """Remove the rollback record of a settled Start; a failure is a note.
+
+        A record left behind only makes the next load put the earlier
+        settings back, so a removal failure is logged rather than answered.
+        """
+        try:
+            pm.end_settings_change(project_dir)
+        except OSError as exc:
+            vic.note(f"[orch] {exc}")
+
+    def _settle_refused_start(step, project_dir, previous, written_name, body, status):
+        """Put project.json back after a refused Start and answer the refusal.
+
+        Parameters: the step, the project folder, the earlier bytes, the name
+        the Start wrote (None when it wrote nothing), the refusal body and its
+        HTTP status. Memory has already been restored. The rollback record is
+        removed once the file is back; when the file cannot be put back, the
+        record stays, so the next load puts it back, and the answer says so.
+        """
+        try:
+            pm.roll_back_project_file(project_dir, previous, str(step), written_name)
+        except (OSError, ValueError, TypeError) as exc:
+            vic.note(f"[orch] step {step} refused, and its settings could not be put back yet: {exc}")
+            body["error"] = (f"{body.get('error', 'Start refused.')} The new settings could not be "
+                             f"put back yet ({exc}); they are put back when the project is next opened.")
+            body["settings_saved"] = True
+            return jsonify(body), status
+        _end_change_quietly(project_dir)
         body["settings_saved"] = False
-        return jsonify(body), response.status_code
+        return jsonify(body), status
 
     def _launch_step(step):
         """Check and launch one chain step on the open project's saved settings.
@@ -9893,8 +9971,22 @@ def create_app():
 
         body = request.get_json(silent=True) or {}
         cfg = body.get("config") if isinstance(body.get("config"), dict) else {}
+        # The seeding settings apply to the annotator only once this seeding
+        # is accepted: a refused one leaves the previous settings in force.
+        prior_cfg = step4loop_cfg
         step4loop_cfg = cfg
+        response = app.make_response(_step4loop_seed(cfg))
+        if response.status_code >= 300:
+            step4loop_cfg = prior_cfg
+        return response
 
+    def _step4loop_seed(cfg):
+        """Check the chosen inference run, seed its predictions and open the annotator.
+
+        cfg: the Refine panel settings (predictions_dir, conf_min, max_frames,
+        skip_empty). Returns the Flask answer: the launch result, or the
+        refusal that stopped it.
+        """
         predictions_dir = (cfg.get("predictions_dir") or "").strip()
         if not predictions_dir or not os.path.isdir(predictions_dir):
             return jsonify({"success": False,
