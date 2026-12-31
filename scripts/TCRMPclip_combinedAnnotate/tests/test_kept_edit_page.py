@@ -142,10 +142,45 @@ serverFrames['F1.jpg'].masks = serverFrames['F1.jpg'].masks.filter(m => m.id !==
 fetchLog = [];
 await sendAgain();
 want(posts('F1.jpg', 'draw_edit').length === 0, 'nothing is sent for a mask no longer on the frame');
-want(/Mask B is no longer on F1\.jpg, so its kept drawn edit was not sent: draw it again on the mask you want\./.test(line()),
-     'the line names the mask and says to draw it again (got: ' + line() + ')');
-want(statusEl().classList.contains('conflict') && kept().length === 0 && keptLine().hidden === true,
-     'in the lasting line, with nothing left kept');
+want(/^Mask B is no longer on F1\.jpg, so its kept drawn edit was not sent: press Drop, then draw it again on the mask you want\.$/.test(line()),
+     'the line names the mask and says to drop the edit and draw it again (got: ' + line() + ')');
+want(statusEl().classList.contains('conflict') && kept().length === 1 && keptLine().hidden === false,
+     'in the lasting line, with the edit still kept until Drop');
+dropKept(); await settle();
+want(kept().length === 0 && keptLine().hidden === true, 'Drop then discards it');
+
+// 5b (K3). Another window merged mask B away and a new OA mask took id 1: the
+// kept stroke made on B (PA) is not sent to that mask; it stays until Drop.
+start(); await openFrame(0);
+otherWindowSaves('F1.jpg');
+selectedMask = 1;
+await submitDrawEdit(stroke);
+want(kept().length === 1 && kept()[0].maskId === 1, 'the stroke on B is kept');
+serverFrames['F1.jpg'].masks = [mk(0, 'pending'), {id: 1, status: 'pending', species: 'OA', label: 'C'}];
+fetchLog = [];
+await sendAgain();
+want(posts('F1.jpg', 'draw_edit').length === 0, 'nothing is sent to the new mask that took id 1');
+want(/^Mask C on F1\.jpg is no longer the mask your stroke was drawn on, so its kept drawn edit was not sent: press Drop, then draw it again on the mask you want\.$/.test(line()),
+     'one sentence says the mask changed and what to do (got: ' + line() + ')');
+want(kept().length === 1 && keptLine().hidden === false && statusEl().classList.contains('conflict'),
+     'the edit stays kept, beside Drop');
+await sendAgain();
+want(posts('F1.jpg', 'draw_edit').length === 0 && kept().length === 1, 'a second Send again still sends nothing');
+dropKept(); await settle();
+want(kept().length === 0 && keptLine().hidden === true, 'Drop discards it');
+
+// 5c. The same mask relabelled from PA to OA by another window is not the
+// mask the stroke was drawn on either.
+start(); await openFrame(0);
+otherWindowSaves('F1.jpg');
+selectedMask = 1;
+await submitDrawEdit(stroke);
+serverFrames['F1.jpg'].masks = [mk(0, 'pending'), {id: 1, status: 'pending', species: 'OA', label: 'B'}];
+fetchLog = [];
+await sendAgain();
+want(posts('F1.jpg', 'draw_edit').length === 0 && kept().length === 1,
+     'a relabelled mask at the same id gets nothing, and the edit stays kept');
+dropKept(); await settle();
 
 // 6. Drop discards the kept edit, says so, and sends nothing.
 start(); await openFrame(0);
