@@ -286,6 +286,8 @@ def test_js_round_trip():
           "the non-matching catalog is hidden rather than left pickable")
     check("s6-model-detect-optgroup" in js,
           "orchestrator.js must know the detection optgroup id")
+    check("s6-model-detect26-optgroup" in js,
+          "orchestrator.js must know the YOLO26 detection optgroup id, so a segmentation run hides it")
 
 
 # ---------------------------------------------------------------------------
