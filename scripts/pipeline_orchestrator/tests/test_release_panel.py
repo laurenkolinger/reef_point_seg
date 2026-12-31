@@ -330,14 +330,14 @@ def test_build_freeze_and_verify():
         check(code == 200 and len(data['built']) == 1, f"its release built: {code} {data}")
         built = data['built'][0]
         code, data = w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
-                                        'by': 'AT'})
+                                        'by': 'AT', 'confirmed': 'thesis-v1'})
         check(code == 200 and data['file'] == 'freeze_thesis-v1.json' and data['images'] == len(TCRMP_FRAMES)
               and len(data['freeze_sha256']) == 64, f"frozen: {code} {data}")
         check(w.files('freezes') == ['freeze_thesis-v1.json', 'site_tables']
               and len(os.listdir(os.path.join(w.home, 'freezes', 'site_tables'))) == 2,
               f"the freeze and its kept site table are under the freezes folder: {w.files('freezes')}")
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
-                                    'by': 'AT'}), 400, ['thesis-v1'])
+                                    'by': 'AT', 'confirmed': 'thesis-v1'}), 400, ['thesis-v1'])
         refusal(*w.post('/freeze', {'releases': ['../' + built['release']], 'classes': ['PA'],
                                     'version': 'thesis-v2', 'by': 'AT'}), 404, ['release'])
         code, data = w.get('/releases')
@@ -352,6 +352,31 @@ def test_build_freeze_and_verify():
         refusal(*w.get('/verify', freeze='freeze_nothing.json'), 404, ['freeze_nothing.json'])
         refusal(*w.get('/verify', expect='abc'), 404, ['freeze'])
     _with(World('rp_build_'), body)
+
+
+def test_a_trial_freeze_spends_no_version_name():
+    """A trial freeze is made, verified and shown, then removed: it writes no freeze file and
+    spends no version name. A real freeze spends its name only on a confirmed press."""
+    def body(w):
+        QT.make_project(w.root, 'run_26-12-01_AT', TCRMP_FRAMES)
+        code, data = w.post('/decisions', {'owner': 'AT', 'by': 'AT', 'decisions': proposals(w.records()['records'])})
+        check(code == 200, f"saved: {data}")
+        code, data = w.post('/build', {'owner': 'AT', 'scopes': ['26-12-01_AT']})
+        check(code == 200 and len(data['built']) == 1, f"built: {data}")
+        rel = data['built'][0]['release']
+        ask = {'releases': [rel], 'classes': ['PA'], 'version': 'thesis-v1', 'by': 'AT'}
+        code, data = w.post('/freeze', {**ask, 'trial': True})
+        check(code == 200 and data.get('trial') is True and data['images'] == len(TCRMP_FRAMES)
+              and 'holdout sites' in data.get('holdout', '') and data.get('file') is None,
+              f"the trial shows the freeze it would make: {code} {data}")
+        check([f for f in w.files('freezes') if f.endswith('.json')] == [], "the trial wrote no freeze file")
+        refusal(*w.post('/freeze', ask), 400, ['thesis-v1', 'confirm', 'nothing was frozen'])
+        refusal(*w.post('/freeze', {**ask, 'confirmed': 'thesis-v2'}), 400, ['thesis-v1', 'confirm'])
+        check([f for f in w.files('freezes') if f.endswith('.json')] == [], "an unconfirmed press spends nothing")
+        code, data = w.post('/freeze', {**ask, 'confirmed': 'thesis-v1'})
+        check(code == 200 and data['file'] == 'freeze_thesis-v1.json', f"the confirmed press freezes: {data}")
+        refusal(*w.post('/freeze', {**ask, 'trial': True}), 400, ['thesis-v1', 'already used'])
+    _with(World('rp_trial_'), body)
 
 
 def test_a_home_inside_the_projects_folder_is_refused():
@@ -405,6 +430,19 @@ def test_the_initials_start_on_the_signed_in_initials():
     check('toUpperCase' in js and "addEventListener('input'" in js, "the field is upper-cased as it is typed")
     check(not re.search(r"""['"]LO['"]""", js), "no default initials")
     check('/^[A-Z]{2,4}$/' in js, "an invalid parameter is ignored")
+
+
+def test_make_freeze_asks_to_confirm_the_version_and_try_freeze_spends_nothing():
+    """The page sends a real freeze only after a confirm box that names the version, and its
+    Try freeze button sends a trial."""
+    with open(os.path.join(ORCH, 'static', 'release_panel.js'), encoding='utf-8') as fh:
+        js = fh.read()
+    with open(os.path.join(ORCH, 'templates', '_release_panel.html'), encoding='utf-8') as fh:
+        html = fh.read()
+    check('window.confirm(' in js and 'confirmed: version' in js and 'trial: true' in js,
+          "Make freeze confirms the version; Try freeze sends a trial")
+    check(re.search(r'id="rel-trial-btn"[^>]*title="[^"]+"', html) and 'Try freeze' in html,
+          "a Try freeze button with a tooltip")
 
 
 def test_a_code_with_no_name_says_so_on_screen():
