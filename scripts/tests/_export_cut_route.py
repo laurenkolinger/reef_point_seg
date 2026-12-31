@@ -318,3 +318,218 @@ def run_gone_cases(A, check, prefix):
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "gone: fixture removed")
+
+
+def _content_files(d):
+    """{sha256: path} of every image and label file with content under d
+    (links not followed), the images-never-deleted ledger of a case. Records
+    an export rewrites by design (its manifest, log, the saved store) are not
+    images or labels and are not in it."""
+    out = {}
+    for root, _dirs, files in os.walk(d):
+        for n in files:
+            p = os.path.join(root, n)
+            if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) == 0:
+                continue
+            if not (n.endswith('.jpg') or os.path.basename(root) == 'all_labels'):
+                continue
+            with open(p, 'rb') as fh:
+                out.setdefault(hashlib.sha256(fh.read()).hexdigest(), p)
+    return out
+
+
+def _gen(d):
+    import _export_release as R
+    return os.path.realpath(os.path.join(d, R.RELEASE_DIR, R.CURRENT))
+
+
+def _integrity_fails(d):
+    import check_project_integrity as cic
+    proj = cic.Project(d)
+    proj.exp, proj.seg_path = d, os.path.join(d, 'segmentations', 'segmentations.json')
+    return [f for rule in (cic.rule_r05, cic.rule_r06, cic.rule_r07) for f in (rule(proj) or []) if f[0] == cic.FAIL]
+
+
+def _restart(A, d):
+    """What a restart reads: the saved record, not the memory of the killed process."""
+    data = A.load_segmentations(d)
+    A.session['segmentations'] = data.get('segmentations', data) if isinstance(data, dict) else {}
+    A.session['review_offset'] = 0
+    A._build_review_list()
+
+
+def _frame_in(d, folder, name):
+    p = os.path.join(d, folder, name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    Image.new('RGB', (64, 48), (4, 5, 6)).save(p)
+    return {'image_path': name, 'image_path_abs': p, 'image_width': 64, 'image_height': 48, 'reviewed': True,
+            'label_outcomes': {'PA': _absent()},
+            'masks': [{'id': 1, 'status': 'accepted', 'species': 'PA', 'reviewer': 'AT', 'polygon_norm': POLY}]}
+
+
+def _left_one_out(A, d, client):
+    """Four images exported, POS2's file moved away, POS5 added and exported."""
+    _seed(A, d, {n: _positive(d, n) for n in ('POS1.jpg', 'POS2.jpg', 'POS3.jpg', 'POS4.jpg')})
+    client.post('/api/export_batch')
+    os.makedirs(os.path.join(d, 'moved_away'), exist_ok=True)
+    os.rename(os.path.join(d, 'pictures', 'POS2.jpg'), os.path.join(d, 'moved_away', 'POS2.jpg'))
+    _add(A, d, ['POS5.jpg'])
+
+
+def _put_back(d):
+    os.rename(os.path.join(d, 'moved_away', 'POS2.jpg'), os.path.join(d, 'pictures', 'POS2.jpg'))
+
+
+def _kill_child(A, kill_at):
+    import _export_release as R
+
+    def hook(name):
+        if name == kill_at:
+            os.kill(os.getpid(), signal.SIGKILL)
+    R.FAULT_HOOK = hook
+    A.app.test_client().post('/api/export_batch')
+    os._exit(0)
+
+
+KILL_STEPS = ('publish_started', 'release_written', 'switched', 'linked', 'rotated')
+
+
+def run_put_back_cases(A, check, prefix, queue_mode=None):
+    """The person does what the sentence says and puts the file back, through
+    the app's own export route: the export that left the image out took its
+    link and label entry out of the new generation only (every file with
+    content kept, the previous generation untouched), so with the file back
+    every export succeeds, inside or outside the exported batch, for a folder
+    larger than one batch, and after a cut at any step of the publish followed
+    by a restart; the integrity checker passes on an export that left an
+    image out. queue_mode(A, on) switches an app whose queue keeps exported
+    frames (Edit Masks' edit mode) to the annotator queue for the batch case."""
+    import _export_release as R
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _left_one_out(A, d, client)
+        old_gen = _gen(d)
+        kept = _content_files(d)
+        r = client.post('/api/export_batch')
+        check(r.status_code == 200 and 'POS2.jpg' in (_release(d).get('left_out') or {}),
+              f"put back: the export left POS2 out: {r.status_code} {(r.get_json() or {}).get('error')}")
+        new_gen = _gen(d)
+        check(not os.path.lexists(os.path.join(new_gen, 'all_images', 'POS2.jpg'))
+              and not os.path.lexists(os.path.join(new_gen, 'all_labels', 'POS2.txt')),
+              "put back: its link and label entry are out of the new generation")
+        check(os.path.islink(os.path.join(old_gen, 'all_images', 'POS2.jpg'))
+              and os.path.isfile(os.path.join(old_gen, 'all_labels', 'POS2.txt')),
+              "put back: the previous generation still holds them")
+        after = _content_files(d)
+        check(set(kept) <= set(after), f"put back: no file with content was removed: {sorted(set(kept) - set(after))[:3]}")
+        fails = _integrity_fails(d)
+        check(not fails, f"put back: the integrity checker passes on an export that left an image out: {fails}")
+
+        # The file put back, and the next export's batch does not hold it.
+        _put_back(d)
+        A.session['review_batch_size'] = 1
+        _add(A, d, ['POS0.jpg'])
+        r = client.post('/api/export_batch')
+        data = r.get_json() or {}
+        check(r.status_code == 200 and data.get('ok') and 'POS2.jpg' not in _release(d)['images'],
+              f"put back: an export whose batch does not hold it succeeds: {r.status_code} {data.get('error')}")
+        check((_release(d).get('left_out') or {}).get('POS2.jpg') == R.LEFT_OUT_FILE_GONE,
+              f"put back: the release still records it left out until it is exported: {_release(d).get('left_out')}")
+        fails = _integrity_fails(d)
+        check(not fails, f"put back: and the integrity checker still passes: {fails}")
+        check(os.path.islink(os.path.join(old_gen, 'all_images', 'POS2.jpg'))
+              or any('POS2.jpg' in files for _r, _d, files in os.walk(os.path.join(d, '_superseded'))),
+              "put back: the generation that held the link was moved aside, never deleted")
+        A.session['review_batch_size'] = 20
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        r = client.post('/api/export_batch')
+        rel = _release(d)
+        check(r.status_code == 200 and 'POS2.jpg' in rel['images'] and not rel.get('left_out'),
+              f"put back: the export that holds it publishes it again: {r.status_code} {(r.get_json() or {}).get('error')} {rel.get('left_out')}")
+        check(set(kept) <= set(_content_files(d)), "put back: still no file with content removed")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "put back: fixture removed")
+
+    # A moved folder larger than one batch comes back.
+    d = tempfile.mkdtemp(prefix=prefix + 'big_')
+    if queue_mode:
+        queue_mode(A, True)
+    try:
+        client = A.app.test_client()
+        segs = {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)}
+        segs['ZKEEP.jpg'] = _frame_in(d, 'other', 'ZKEEP.jpg')
+        _seed(A, d, segs)
+        for _ in range(2):
+            client.post('/api/export_batch')
+        check(len(_release(d)['images']) == 26, f"big: 26 images exported 20 at a time: {len(_release(d)['images'])}")
+        os.rename(os.path.join(d, 'pictures'), os.path.join(d, 'pictures_moved'))
+        A.session['segmentations']['ZNEW.jpg'] = _frame_in(d, 'other', 'ZNEW.jpg')
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        r = client.post('/api/export_batch')
+        rel = _release(d)
+        check(r.status_code == 200 and len(rel.get('left_out') or {}) == 25 and sorted(rel['images']) == ['ZKEEP.jpg', 'ZNEW.jpg'],
+              f"big: the folder gone, 25 are left out: {r.status_code} {(r.get_json() or {}).get('error')} {len(rel.get('left_out') or {})}")
+        os.rename(os.path.join(d, 'pictures_moved'), os.path.join(d, 'pictures'))
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        codes = []
+        for _ in range(2):
+            r = client.post('/api/export_batch')
+            codes.append((r.status_code, (r.get_json() or {}).get('error')))
+        rel = _release(d)
+        back = [n for n in segs if n.startswith('P') and n in rel['images']]
+        check(all(c == 200 for c, _e in codes) and len(back) == 25 and not rel.get('left_out'),
+              f"big: with the folder back every export succeeds and all 25 are in the release after two: {codes} {len(back)}")
+    finally:
+        if queue_mode:
+            queue_mode(A, False)
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "big: fixture removed")
+
+    # A cut at each step of the publish, a restart, the file put back.
+    for step in KILL_STEPS:
+        d = tempfile.mkdtemp(prefix=prefix + 'kill_')
+        try:
+            client = A.app.test_client()
+            _left_one_out(A, d, client)
+            ctx = multiprocessing.get_context('fork')
+            p = ctx.Process(target=_kill_child, args=(A, step))
+            p.start()
+            p.join(120)
+            _restart(A, d)
+            _put_back(d)
+            A._build_review_list()
+            check('POS2.jpg' in A.session['review_files'],
+                  f"kill at {step}: after a restart with the file back it is in the queue: {A.session['review_files']}")
+            r = client.post('/api/export_batch')
+            check(r.status_code == 200, f"kill at {step}: the next export succeeds: {r.status_code} {(r.get_json() or {}).get('error')}")
+            check('POS2.jpg' in _release(d)['images'], f"kill at {step}: and publishes it: {sorted(_release(d)['images'])}")
+            fails = _integrity_fails(d)
+            check(not fails, f"kill at {step}: the integrity checker passes: {fails}")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    # A hand-made label link that dangles: the sentence says what to do.
+    d = tempfile.mkdtemp(prefix=prefix + 'lbl_')
+    try:
+        client = A.app.test_client()
+        _seed(A, d, {n: _positive(d, n) for n in ('POS1.jpg', 'POS3.jpg')})
+        client.post('/api/export_batch')
+        lbl = os.path.join(_gen(d), 'all_labels', 'POS3.txt')
+        os.unlink(lbl)
+        os.symlink(os.path.join(d, 'nowhere', 'POS3.txt'), lbl)
+        A.session['review_batch_size'] = 1
+        _add(A, d, ['POS0.jpg'])
+        r = client.post('/api/export_batch')
+        err = (r.get_json() or {}).get('error') or ''
+        check(r.status_code == 500 and 'POS3.txt' in err and os.path.join(d, 'nowhere', 'POS3.txt') in err
+              and 'put the file back' in err and 'export again' in err,
+              f"label link: the stop names the label file, where it pointed, and what to do: {r.status_code} {err!r}")
+    finally:
+        A.session['review_batch_size'] = 20
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "label link: fixture removed")
