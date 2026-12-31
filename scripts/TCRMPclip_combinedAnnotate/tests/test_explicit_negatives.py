@@ -248,7 +248,13 @@ def test_export_route():
 
     section("6. once a person reviews a left-out frame, the next export takes it as a negative")
     seg = app.session['segmentations']['OCT.jpg']
-    r = client.put('/api/image/OCT.jpg/masks', json={'masks': {}})
+    # Open the frame the way the page does. Where the annotator binds a save
+    # to the decoded picture and the revision it was loaded from (A03), the
+    # GET carries both and the save sends them back; elsewhere none is sent.
+    opened = client.get('/api/image/OCT.jpg').get_json() or {}
+    bind = {h: opened[k] for h, k in (('X-Annotator-Image', 'image_id'), ('X-Annotator-Revision', 'revision'))
+            if opened.get(k)}
+    r = client.put('/api/image/OCT.jpg/masks', json={'masks': {}}, headers=bind)
     check(r.status_code == 200, f"the person's save of OCT answers 200: {r.status_code}")
     check(seg.get('reviewed') is True and seg.get('label_outcomes', {}).get('PA', {}).get('reviewer') == 'AT',
           "the save records PA absent by AT")
