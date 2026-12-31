@@ -124,8 +124,10 @@ def fixture():
     room; both are restored afterwards.
     """
     saved = B.device_of, B.free_bytes
+    saved_state = os.environ.get(B.STATE_ENV)
     with tempfile.TemporaryDirectory() as raw_tmp:
         tmp = Path(raw_tmp).resolve()
+        os.environ[B.STATE_ENV] = str(tmp / 'state')
         drive = tmp / 'drive'
         inprocess = drive / 'inprocess'
         outside = write(drive / 'hopper' / 'all_points.csv', 'x,y\n1,2\n')
@@ -170,6 +172,10 @@ def fixture():
             yield tmp, inprocess, target
         finally:
             B.device_of, B.free_bytes = saved
+            if saved_state is None:
+                os.environ.pop(B.STATE_ENV, None)
+            else:
+                os.environ[B.STATE_ENV] = saved_state
 
 
 def run(argv):
@@ -911,6 +917,175 @@ def test_log_holds_the_plan_and_set_is_rechecked():
               f'a file saved after its check is caught by the last sweep and copied again (exit {code})')
         log = (bk / 'backup.log').read_text()
         check('files:' in log and 'room:' in log, 'backup.log holds the plan summary written before the folder existed')
+        make_writable(bk)
+
+
+def status_of(tmp):
+    """The status file the tool writes for the desktop, parsed."""
+    return json.loads((tmp / 'state' / B.STATUS_NAME).read_text())
+
+
+def test_margin_floor():
+    with fixture() as (tmp, inprocess, target):
+        code, text = run(backup_args(inprocess, target, tmp, '--margin-gib', '5'))
+        check(code == 2 and 'margin' in text and not target.exists(), f'a margin below the floor is refused (exit {code})')
+        code, text = run(backup_args(inprocess, target, tmp, '--margin-gib', str(B.MIN_MARGIN_GIB)))
+        check(code == B.EXIT_OK, 'the floor itself is accepted')
+
+
+def test_room_checked_while_writing():
+    with fixture() as (tmp, inprocess, target):
+        def shrinking(path):
+            writing = target.is_dir() and any(p.name.endswith(B.PARTIAL_SUFFIX) for p in target.iterdir())
+            return B.MIN_MARGIN_GIB * B.GIB if writing else PLENTY
+        B.free_bytes = shrinking
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        partial = [p for p in target.iterdir() if p.name.endswith(B.PARTIAL_SUFFIX)]
+        check(code == B.EXIT_REFUSED and 'room' in text, f'a disk that fills during the copy stops the run (exit {code})')
+        check(len(partial) == 1 and (partial[0] / B.PARTIAL_MARKER).is_file(), 'the stopped run leaves a marked .partial')
+        st = status_of(tmp)
+        check(st['state'] == 'refused' and 'room' in st['message'] and st['exit'] == B.EXIT_REFUSED,
+              f'the status file says the run was refused and why ({st.get("state")})')
+
+
+def test_needed_bytes_count_the_manifests():
+    with fixture() as (tmp, inprocess, target):
+        roots, _, _ = B.discover(B.Places(inprocess, None, None, []), B.IMAGES_LIVE)
+        plan = B.build_plan(roots, [tmp / 'drive'])
+        check(B.needed_bytes(plan, {}) >= sum(f.size for f in plan.files) + len(plan.files) * B.MANIFEST_BYTES_PER_FILE,
+              'the bytes to write include the manifests and folders a run adds')
+
+
+def test_status_file():
+    with fixture() as (tmp, inprocess, target):
+        code, _ = run(backup_args(inprocess, target, tmp))
+        check(not (tmp / 'state' / B.STATUS_NAME).exists(), 'a dry run writes no status')
+        code, _ = run(backup_args(inprocess, target, tmp, '--run'))
+        st = status_of(tmp)
+        check(st['state'] == 'done' and st['exit'] == 0 and st['backup'] == str(only_backup(target)),
+              f'a finished run says done and names its backup ({st})')
+        B.free_bytes = lambda path: 0
+        code, _ = run(backup_args(inprocess, target, tmp, '--run'))
+        st = status_of(tmp)
+        check(st['state'] == 'refused' and st['last_good_backup'] == str(only_backup(target)),
+              'a refused run says refused and still names the last good backup')
+        B.free_bytes = lambda path: PLENTY
+        (tmp / 'state' / B.STATUS_NAME).write_text('{not json')
+        code, _ = run(backup_args(inprocess, target, tmp, '--run'))
+        check(status_of(tmp)['state'] == 'done', 'an unreadable status file is replaced')
+        for bk in B.finished_backups(target):
+            make_writable(bk)
+
+
+def make_backups(tmp, inprocess, target, names):
+    """Run small backups of run_A_AT and rename them to the given stamps, oldest first."""
+    for name in names:
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        assert code == B.EXIT_OK, text[-300:]
+        newest = sorted(p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name))[-1]
+        os.rename(newest, target / name)
+    return [target / n for n in names]
+
+
+def tree_state(folder):
+    """{relative path: (mode, bytes)} of every file under folder."""
+    out = {}
+    for root, dirs, files in os.walk(folder):
+        for name in files:
+            p = Path(root) / name
+            if not p.is_symlink():
+                out[str(p.relative_to(folder))] = (stat_mode(p), p.read_bytes())
+    return out
+
+
+def stat_mode(p):
+    return os.stat(p).st_mode & 0o7777
+
+
+def test_prune_keep_rule_and_safe_removal():
+    with fixture() as (tmp, inprocess, target):
+        names = ['20261101-000000', '20261201-000000', '20261215-000000', '20261231-000000']
+        backups = make_backups(tmp, inprocess, target, names)
+        kept_before = {b.name: tree_state(b) for b in backups[1::2]}
+        shared = os.stat(backups[3] / 'inprocess' / 'run_A_AT' / 'project.json')
+        check(shared.st_nlink >= 2, 'the fixture backups share hard-linked files')
+        args = ['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '1']
+        code, text = run(args)
+        check(code == B.EXIT_OK and str(backups[0]) in text and str(backups[2]) in text and 'bytes' in text,
+              f'prune lists what it would remove with paths and sizes (exit {code})')
+        check(all(b.is_dir() for b in backups), 'prune without --run removes nothing')
+        foreign = target / '20261001-000000'
+        foreign.mkdir()
+        (foreign / 'BACKUP.json').write_text('{"tool": "something else"}')
+        (foreign / 'SHA256SUMS').write_text('')
+        code, text = run(args + ['--run'])
+        check(code == B.EXIT_OK and not backups[0].exists() and not backups[2].exists(),
+              f'prune --run removes the two backups outside the keep rule (exit {code}): {text[-300:]}')
+        check(backups[1].is_dir() and backups[3].is_dir() and foreign.is_dir(),
+              'the kept backups and a folder this tool did not make stay')
+        after = {b.name: tree_state(b) for b in backups[1::2]}
+        check(after == kept_before, 'every file of the kept backups keeps its mode and bytes')
+        check(stat_mode(backups[3] / 'inprocess' / 'run_A_AT' / 'project.json') & 0o222 == 0,
+              'a shared file is still read-only after its other name was removed')
+        for b in backups[1::2]:
+            code, _ = run(['verify', str(b)])
+            check(code == B.EXIT_OK, f'{b.name} still verifies whole')
+        for b in backups[1::2]:
+            make_writable(b)
+
+
+def test_prune_never_removes_the_newest_verified_or_a_failed_one():
+    with fixture() as (tmp, inprocess, target):
+        names = ['20261101-000000', '20261102-000000', '20261103-000000']
+        backups = make_backups(tmp, inprocess, target, names)
+        for b in (backups[2], backups[0]):
+            os.chmod(b / 'inprocess' / 'run_A_AT', 0o755)
+            victim = b / 'inprocess' / 'run_A_AT' / 'project.json'
+            os.unlink(victim)
+            victim.write_text('{"damaged": true}')
+        code, text = run(['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '0', '--run'])
+        check(backups[2].is_dir(), 'the newest backup, failing verify, is kept')
+        check(backups[1].is_dir(), 'the newest backup that verifies is kept even outside the keep rule')
+        check(backups[0].is_dir() and code == B.EXIT_FINDINGS and 'verify' in text,
+              f'an old backup whose verify fails is kept and reported (exit {code})')
+        for b in backups:
+            make_writable(b)
+
+
+def test_prune_waits_for_a_running_backup():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
+        holder = open(target / B.LOCK_NAME, 'a')
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            code, text = run(['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '0', '--run'])
+        finally:
+            holder.close()
+        check(code == B.EXIT_REFUSED and backups[0].is_dir(), f'prune refuses while a run holds the lock (exit {code})')
+        code, text = run(['prune', '--target', str(target), '--keep-newest', '0', '--keep-months', '0'])
+        check(code == 2, 'a keep rule that keeps nothing is refused')
+        for b in backups:
+            make_writable(b)
+
+
+def test_clean_partial_sizes_and_restore_keeps_project_json():
+    with fixture() as (tmp, inprocess, target):
+        target.mkdir(parents=True)
+        partial = target / '20200101-000000.partial'
+        partial.mkdir()
+        (partial / B.PARTIAL_MARKER).write_text(B.PARTIAL_MARKER_TEXT)
+        (partial / 'x.bin').write_bytes(b'x' * 1000)
+        code, text = run(['clean-partial', '--target', str(target)])
+        check('bytes' in text and '1,0' in text, f'clean-partial names the size it would free ({text.strip()[-120:]})')
+    with fixture() as (tmp, inprocess, target):
+        run(backup_args(inprocess, target, tmp, '--run'))
+        bk = only_backup(target)
+        into = tmp / 'r'
+        code, _ = run(['restore-check', str(bk), '--into', str(into)])
+        restored = json.loads((into / 'inprocess' / 'run_A_AT' / 'project.json').read_text())
+        original = json.loads((bk / 'inprocess' / 'run_A_AT' / 'project.json').read_text())
+        check(code == B.EXIT_OK and restored == original,
+              'restore-check opens each project with VEGA and then puts its project.json back as restored')
         make_writable(bk)
 
 
