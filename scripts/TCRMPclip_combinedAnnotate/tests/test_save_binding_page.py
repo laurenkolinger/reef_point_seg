@@ -240,10 +240,14 @@ want(bindingRefused(null) === false, 'no answer is left to the caller');
 """
 
 
+# The annotator page under test: the combined annotator unless VEGA_ANNOTATOR
+# names another (Edit Masks runs this same suite through its own wrapper).
+ANNOTATOR = os.environ.get('VEGA_ANNOTATOR', 'combinedAnnotate')
+
+
 def main():
-    """Run the scenarios on the combined annotator page."""
-    page = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        'src', 'templates', 'index.html')
+    """Run the scenarios on the annotator page VEGA_ANNOTATOR names."""
+    page = H.template_path(ANNOTATOR)
     with open(page, encoding='utf-8') as fh:
         text = fh.read()
     check("window.addEventListener('beforeunload', warnBeforeClose);" in text,
@@ -252,7 +256,7 @@ def main():
           'the saving chip is in the page and starts hidden')
     root = tempfile.mkdtemp(prefix='save_binding_page_')
     try:
-        H.run(H.build('combinedAnnotate', SCENARIOS), root, subprocess.run, check)
+        H.run(H.build(ANNOTATOR, SCENARIOS), root, subprocess.run, check)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS" if _fail == 0 else "%d FAILED" % _fail)

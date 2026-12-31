@@ -39,7 +39,10 @@ from werkzeug.serving import make_server
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
+# The annotator under test: the combined annotator unless VEGA_ANNOTATOR
+# names another (Edit Masks runs this same suite through its own wrapper).
+ANNOTATOR = os.environ.get('VEGA_ANNOTATOR', 'combinedAnnotate')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(_HERE)), "TCRMPclip_" + ANNOTATOR, "src"))
 
 import _annotator_page_harness as H
 import app as A
@@ -179,7 +182,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     os.environ['A03_BASE'] = 'http://127.0.0.1:%d' % server.server_port
     try:
-        H.run(H.build('combinedAnnotate', SCENARIOS, extra_prelude=REAL_HTTP), root, subprocess.run, check)
+        H.run(H.build(ANNOTATOR, SCENARIOS, extra_prelude=REAL_HTTP), root, subprocess.run, check)
     finally:
         server.shutdown()
         shutil.rmtree(root, ignore_errors=True)

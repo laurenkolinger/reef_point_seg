@@ -47,7 +47,10 @@ import time
 from PIL import Image
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_SRC = os.path.join(os.path.dirname(_HERE), "src")
+# The annotator under test: the combined annotator unless VEGA_ANNOTATOR
+# names another (Edit Masks runs this same suite through its own wrapper).
+ANNOTATOR = os.environ.get('VEGA_ANNOTATOR', 'combinedAnnotate')
+_SRC = os.path.join(os.path.dirname(os.path.dirname(_HERE)), "TCRMPclip_" + ANNOTATOR, "src")
 sys.path.insert(0, _SRC)
 
 import app as A
