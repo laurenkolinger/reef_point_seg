@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-31 07:48 AST - Nothing removes a backup unattended; coverage is read from the files (LO)
+- **prune only lists (`scripts/independent_backup.py`, `run_prune`, `save_removal_list`).** It prints the backups that may go with exact paths and sizes and saves that list under `removal_lists/` in the status folder; `prune --run` is gone. Rationale: deleting anything is Lauren's, from a list of exact paths and sizes.
+- **remove takes paths from one saved list (`run_remove`, `read_removal_list`, `independent_backup_removal_status.json`).** It refuses a path not on the list, a list already used, a backup changed since the listing, and a backup the decision made again now would keep.
+- **Coverage by content (`decide_prune`, `own_manifest`, `BackupInfo.files`).** A backup's content is its own verified `SHA256SUMS`, agreeing with its `SOURCES.tsv`, never its `BACKUP.json` claims. An image copy or `_external` file is covered only by the same file with the same SHA-256; a record file by a newer copy at its path. A folder whose manifest is not the tool's own covers nothing; a malformed `BACKUP.json` is a finding in words. Rationale: a backup holding the only copy of an archived project's image was listed because newer backups were made with `--images live`, and a hand-made folder claiming every root covered everything.
+- **Order by sequence (`clock_after_newest`, `next_sequence`).** A run whose clock gives a stamp not after the newest backup is refused with a sentence; each backup records a `sequence` in `BACKUP.json`; when sequence and names disagree, nothing is listed. Rationale: with the clock in June 2026, two new backups were removed the same night as covered by January ones.
+- **The schedule is the backup line only (README).**
+- **Verification.** `scripts/tests/test_independent_backup.py` 229 checks; the new ones written first and seen failing (15).
+
 ## 2026-12-31 07:28 AST - Prune never leaves a project without a verified copy (LO)
 - **Removal is coverage-safe (`scripts/independent_backup.py`, `decide_prune`, `BackupInfo`).** A backup outside the keep rule is removed only when, for every project and store it holds, a newer kept backup that verifies holds it too. Rationale: the rule took the four-project backup `20261231-060417` as December's monthly copy and would have removed the only whole backup `20261231-063657` after 14 nights.
 - **The monthly copy is chosen among full-scope backups only (`keep_by_rule`).** `BACKUP.json` records `scope` (`all` or `selected`) and `selected_projects`; a backup made before that counts as full when it holds every project and store of every other such backup (`infer_legacy_full`).

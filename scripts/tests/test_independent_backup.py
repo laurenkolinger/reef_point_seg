@@ -1259,7 +1259,10 @@ def test_h2_clock_behind_is_refused():
         check(len([p for p in target.iterdir() if p.name.endswith(B.PARTIAL_SUFFIX)]) == 0, 'nothing is written')
         entries = [info('20270105-000000', 1, {'a': '1'}), info('20270101-000000', 2, {'a': '2'})]
         d = B.decide_prune(entries, 1, 0)
-        check(d.remove == ['20270105-000000'], 'prune orders by the recorded sequence, not by the name')
+        check(d.remove == [] and 'order' in ' '.join(d.findings),
+              'when the recorded sequence and the names disagree on the order, nothing may be removed')
+        entries = [info('20270101-000000', 1, {'a': '1'}), info('20270105-000000', 1, {'a': '2'})]
+        check(B.decide_prune(entries, 1, 0).remove == [], 'two backups with one sequence number: nothing may be removed')
         for b in B.finished_backups(target):
             make_writable(b)
 
