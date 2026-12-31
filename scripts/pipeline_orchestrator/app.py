@@ -810,7 +810,10 @@ def _build_detect_dataset(source_dir, dataset_dir, seed_name, *, valid_frac, tes
 
     Parameters:
         source_dir: the staged dataset (images/ beside labels/).
-        dataset_dir: where the split dataset goes, replaced whole.
+        dataset_dir: where the split dataset goes, replaced whole. Inside
+            a launch the split is built beside it and swapped in only when
+            the launch is accepted (_PendingLaunch.prepare_dataset), so a
+            refused Train leaves the earlier dataset exactly as it was.
         seed_name: the staged dataset's folder name; both callers (this
             window and the Bounding Boxes quick trainer) seed on it, so the
             same dataset splits the same way wherever it is trained.
@@ -823,8 +826,15 @@ def _build_detect_dataset(source_dir, dataset_dir, seed_name, *, valid_frac, tes
         staged split names a photo the dataset cannot train on (VEGA never
         re-draws a held-out photo in silence; _launch_step6 shows the reason).
     """
-    return _load_detect_dataset().build_detect_dataset(
+    builder = _load_detect_dataset()
+    pending = _pending_launch()
+    if pending is None:
+        return builder.build_detect_dataset(
+            source_dir, dataset_dir, seed_name, valid_frac=valid_frac, test_frac=test_frac)
+    staged, summary = builder.stage_detect_dataset(
         source_dir, dataset_dir, seed_name, valid_frac=valid_frac, test_frac=test_frac)
+    pending.prepare_dataset(builder, staged, os.path.abspath(dataset_dir))
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -5064,12 +5074,16 @@ class _PendingLaunch:
       - with hold_writes (a Start that carries settings), every save of a
         step entry the launch path makes through _save_step_entry is held in
         memory, so a refusal leaves project.json unwritten;
-      - every file a stage prepares for its process (prepare_file) is held
-        in memory, so a refusal leaves the step folder as it was.
-    At acceptance the on_accept actions run in order: the Start's settings
-    write first, then the prepared files. Each prepared file's earlier
-    state (absent, or its exact bytes) is kept, so a launch that fails
-    after acceptance without a process can put it back (undo_files).
+      - every change a stage prepares on disk for its process is held
+        (add): a file (prepare_file), an output folder (prepare_folder), a
+        staged box dataset swapped in (prepare_dataset).
+    At acceptance the held actions run in order: the Start's settings write
+    first, then the stage's own. Each records how to put its change back,
+    so a launch that fails after acceptance with no process is undone
+    exactly (settle_refused); a launch refused before acceptance only
+    discards what it staged. A launch whose process started runs the
+    follow-ups its actions left (settle_started), such as retiring the
+    dataset the swap replaced.
     """
 
     def __init__(self, step, hold_writes):
@@ -5078,8 +5092,9 @@ class _PendingLaunch:
         self.hold_writes = hold_writes
         self.accepted = False
         self.held_steps = []
-        self.on_accept = []
-        self._written_files = []
+        self._actions = []
+        self._undo = []
+        self._started = []
 
     def hold(self, step):
         """Hold back one save of step's entry; True when it is held, False to write it now."""
@@ -5090,48 +5105,118 @@ class _PendingLaunch:
             self.held_steps.append(key)
         return True
 
+    def add(self, accept, discard=None):
+        """Hold accept() until acceptance (run it now when already accepted).
+
+        accept: makes the change and may call push_undo and push_started.
+        discard: tidies what was staged for it, when the launch is refused
+        before accept ran.
+        """
+        if self.accepted:
+            accept()
+        else:
+            self._actions.append((accept, discard))
+
+    def push_undo(self, undo):
+        """Remember how to put back a change accept made, for settle_refused."""
+        self._undo.append(undo)
+
+    def push_started(self, follow_up):
+        """Remember a follow-up to run once the step's process started."""
+        self._started.append(follow_up)
+
     def prepare_file(self, path, data):
-        """Write data to path at acceptance (at once when already accepted)."""
+        """Write data to path at acceptance, keeping the earlier file's bytes (or its absence)."""
         def write():
             """Keep what path holds now, then write data over it."""
             previous = _read_file_or_none(path)
             _write_file_atomic(path, data)
-            self._written_files.append((path, previous))
-        if self.accepted:
-            write()
-        else:
-            self.on_accept.append(write)
+            self.push_undo(lambda: _put_file_back(path, previous))
+        self.add(write)
+
+    def prepare_folder(self, path):
+        """Make path, and its missing parents, at acceptance; undone by removing what was made."""
+        def make():
+            """Make the folders that are missing and remember them."""
+            made = _missing_folders(path)
+            os.makedirs(path, exist_ok=True)
+            self.push_undo(lambda: _remove_empty_folders(made))
+        self.add(make)
+
+    def prepare_dataset(self, builder, staged, final):
+        """Swap a staged box dataset into final at acceptance.
+
+        builder: the loaded detect_dataset module. staged: the build folder
+        stage_detect_dataset returned. final: the dataset folder. Refused
+        before acceptance, the staged build is discarded; refused after,
+        the earlier dataset is put back exactly; started, the earlier
+        dataset is retired the way a rebuild always retires it.
+        """
+        def swap():
+            """Put the build in place, the earlier dataset kept whole aside."""
+            old_dir = builder.swap_in_staged_dataset(staged, final)
+            self.push_undo(lambda: builder.restore_previous_dataset(final, old_dir))
+            self.push_started(lambda: builder.retire_previous_dataset(old_dir, final))
+        self.add(swap, lambda: builder.discard_staged_dataset(staged))
 
     def accept(self):
         """Run every held action once, in order; raises what an action raises.
 
         After a raise the launch counts as refused: nothing is spawned, and
-        the caller undoes what the actions before it wrote.
+        settle_refused discards what was staged for the actions not yet run
+        and undoes the ones that ran.
         """
         if self.accepted:
             return
-        actions, self.on_accept = self.on_accept, []
-        for action in actions:
-            action()
+        while self._actions:
+            accept, _discard = self._actions[0]
+            accept()
+            self._actions.pop(0)
         self.accepted = True
 
-    def undo_files(self):
-        """Put every prepared file back as it was before this launch wrote it.
+    def settle_refused(self):
+        """A launch with no process: discard what was staged, undo what was made, newest first.
 
-        An added file is removed, a rewritten one gets its exact earlier
-        bytes. A failure is a note and the next file is still put back.
+        Each failure is a note and the rest still runs.
         """
-        while self._written_files:
-            path, previous = self._written_files.pop()
+        tidy = [discard for _accept, discard in self._actions if discard is not None]
+        self._actions = []
+        tidy += list(reversed(self._undo))
+        self._undo, self._started = [], []
+        for step in tidy:
             try:
-                if previous is None:
-                    os.remove(path)
-                else:
-                    _write_file_atomic(path, previous)
-            except FileNotFoundError:
-                pass
+                step()
             except OSError as exc:
-                vic.note(f"[orch] a refused launch could not put back {path}: {exc}")
+                vic.note(f"[orch] a refused launch could not put back what it prepared: {exc}")
+
+    def settle_started(self):
+        """A launch whose process started: run the follow-ups, each failure a note."""
+        follow_ups, self._started, self._undo = self._started, [], []
+        for follow_up in follow_ups:
+            try:
+                follow_up()
+            except OSError as exc:
+                vic.note(f"[orch] after a launch: {exc}")
+
+
+def _put_file_back(path, previous):
+    """Put path back as it was: removed when previous is None, else its exact bytes."""
+    if previous is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    else:
+        _write_file_atomic(path, previous)
+
+
+def _remove_empty_folders(folders):
+    """Remove folders a refused launch made (deepest first), only while each is empty."""
+    for folder in folders:
+        try:
+            os.rmdir(folder)
+        except FileNotFoundError:
+            continue
 
 
 def _pending_launch():
@@ -5173,6 +5258,18 @@ def _prepare_launch_file(path, data):
         _write_file_atomic(path, data)
     else:
         pending.prepare_file(path, data)
+
+
+def _prepare_launch_folder(path):
+    """Have the folder path made once the current launch is accepted.
+
+    Outside a launch it is made at once. path: a stage's output folder.
+    """
+    pending = _pending_launch()
+    if pending is None:
+        os.makedirs(path, exist_ok=True)
+    else:
+        pending.prepare_folder(path)
 
 
 def _save_step_entry(step):
@@ -6082,9 +6179,11 @@ def create_app():
           3. Acceptance, right before the spawn (StageRunner.before_spawn):
              a rollback record with the exact earlier project.json is written
              beside it (pm.begin_settings_change), then the settings and the
-             held step entries in one atomic write, then the files the stage
-             prepared for its process. A failure here spawns nothing and
-             answers 409; what it wrote is put back.
+             held step entries in one atomic write, then what the stage
+             prepared for its process: Choose Images' prior screening file,
+             Evaluate's and Inference's output folder, Train's box dataset
+             built beside the old one and swapped in. A failure here spawns
+             nothing and answers 409; what it wrote is put back.
           4. The process is spawned and the record is settled: removed for an
              accepted Start.
         The rollback stays for the checks only the spawn itself can make,
@@ -6092,11 +6191,12 @@ def create_app():
         on settings the project does not record: the spawn raising (missing
         interpreter, unreadable working folder, no memory to fork), and an
         orchestrator stopped between the write and the spawn. Then
-        project.json and the prepared files are put back byte for byte;
+        project.json and what the stage prepared are put back exactly (the
+        earlier box dataset by rename, the same files);
         after a stop, the next load of the project puts the earlier file
         back from the record.
-        Without "config" the step starts on the saved settings, and the
-        files a stage prepares are still written only at acceptance.
+        Without "config" the step starts on the saved settings, and what a
+        stage prepares is still put in place only at acceptance.
         Answers what the step answers, plus config_revision and name on
         success, and settings_saved on every refusal; 413 for a body over
         CONFIG_BODY_MAX_BYTES; 409 for a stale revision or a failed write;
@@ -6137,7 +6237,7 @@ def create_app():
                    "record": None, "made_folders": _missing_folders(current_project["steps"][str(step)]["dir"]),
                    "written_name": None}
         pending = _PendingLaunch(step, hold_writes=True)
-        pending.on_accept.append(lambda: _commit_start_settings(pending, settings, supplied, refused))
+        pending.add(lambda: _commit_start_settings(pending, settings, supplied, refused))
         _launch_local.pending = pending
         try:
             current_project["steps"][str(step)]["config"].update(settings)
@@ -6154,7 +6254,7 @@ def create_app():
             body = response.get_json(silent=True)
             body = body if isinstance(body, dict) else {"error": f"Step {step} answered {response.status_code}."}
             _restore_memory(memory)
-            pending.undo_files()
+            pending.settle_refused()
             if refused["record"] is None:
                 # Refused before acceptance: project.json was never written.
                 _remove_made_folders(refused["made_folders"])
@@ -6223,6 +6323,7 @@ def create_app():
                 pending.accept()
             except Exception as exc:  # noqa: BLE001 - the process already runs; say so
                 vic.note(f"[orch] step {step} started, and its settings could not be saved: {exc}")
+        pending.settle_started()
         if refused["record"] is not None:
             _settle_accepted_start(refused["record"])
         body = response.get_json(silent=True)
@@ -6313,9 +6414,10 @@ def create_app():
 
         Runs inside step_run's _PendingLaunch when the Start carries settings;
         otherwise opens one of its own, which writes project.json as before
-        and holds only the files the stage prepares for its process
-        (_prepare_launch_file): they are written right before the spawn, and
-        put back when the launch is refused or raises with no process.
+        and holds only what the stage prepares on disk for its process (a
+        file, an output folder, a staged box dataset): it is put in place
+        right before the spawn, and put back when the launch is refused or
+        raises with no process.
         Parameters: the integer step. Returns the Flask answer: the step's
         launch result, or the refusal that stopped it.
         """
@@ -6330,14 +6432,15 @@ def create_app():
                     try:
                         pending.accept()
                     except Exception as exc:  # noqa: BLE001 - the process already runs
-                        vic.note(f"[orch] step {step} started, and its prepared files could "
-                                 f"not be written: {exc}")
+                        vic.note(f"[orch] step {step} started, and what it prepared could "
+                                 f"not be put in place: {exc}")
+                pending.settle_started()
             else:
-                pending.undo_files()
+                pending.settle_refused()
             return response
         except BaseException:
             if not runner.is_running(step):
-                pending.undo_files()
+                pending.settle_refused()
             raise
         finally:
             _launch_local.pending = None
@@ -8166,7 +8269,8 @@ def create_app():
             out_dir = os.path.join(step_dir, f"{EVAL_FOLDER_PREFIX}{run_name}")
         else:
             out_dir = _labruns.eval_out_dir(_inprocess_root(), run_name)
-        os.makedirs(out_dir, exist_ok=True)
+        # Made only once the launch is accepted, so a refusal leaves no folder.
+        _prepare_launch_folder(out_dir)
 
         # --------------------------------------------------------------
         # Image size: a blank field (the client sends an empty string) or 0
@@ -8349,7 +8453,8 @@ def create_app():
             safe = ""
             out_leaf = f"infer_{timestamp}"
         out_dir = os.path.join(step_dir, out_leaf)
-        os.makedirs(out_dir, exist_ok=True)
+        # Made only once the launch is accepted, so a refusal leaves no folder.
+        _prepare_launch_folder(out_dir)
 
         source_type = cfg.get("source_type", "unused")
         cmd = [

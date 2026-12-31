@@ -640,20 +640,28 @@ def test_box_train_refused_by_the_gpu_gate_leaves_the_dataset_exactly():
 
 
 def test_box_train_spawn_that_raises_puts_the_earlier_dataset_back():
-    """Box Train accepted, then the spawn raises: the earlier dataset is back, the same files."""
-    client, tmp, run_dir, _dataset = _open_bbox_project(pairs=12)
-    try:
-        _train_once(client)
-        before = _tree_state(run_dir)
-        r = _start_train_with_gate(client, {"decision": "granted"})
-        body = r.get_json() or {}
-        check(r.status_code == 500 and body.get("settings_saved") is False,
-              f"the failed spawn is answered, unsaved (got {r.status_code} {body})")
-        after = _tree_state(run_dir)
-        changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-        check(not changed, f"the run folder changed: {changed[:8]}")
-    finally:
-        _close(tmp)
+    """Box Train accepted, then the spawn raises: the earlier dataset is back, the same files, or none again."""
+    for has_old in (False, True):
+        client, tmp, run_dir, _dataset = _open_bbox_project(pairs=12)
+        try:
+            if has_old:
+                _train_once(client)
+            before = _tree_state(run_dir)
+            r = _start_train_with_gate(client, {"decision": "granted"})
+            what = "over an earlier dataset" if has_old else "with no dataset yet"
+            body = r.get_json() or {}
+            check(r.status_code == 500 and body.get("settings_saved") is False,
+                  f"{what}: the failed spawn is answered, unsaved (got {r.status_code} {body})")
+            after = _tree_state(run_dir)
+            # The settings written at acceptance are put back with the exact
+            # earlier bytes, so only project.json's inode may differ; every
+            # dataset file is the same file, renamed back.
+            for state in (before, after):
+                state["project.json"] = state["project.json"][0]
+            changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+            check(not changed, f"{what}: the run folder changed: {changed[:8]}")
+        finally:
+            _close(tmp)
 
 
 if __name__ == "__main__":
