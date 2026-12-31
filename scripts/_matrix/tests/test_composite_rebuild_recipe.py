@@ -143,6 +143,10 @@ def rebuild_keeps_the_recipe_and_drops_what_today_leaves_out():
         note = res.get("rebuild_sentence") or ""
         check(note.count(". ") == 0 and note.endswith(".") and "1 negative" in note and "_superseded" in note,
               f"one sentence says how many negatives left and where the old set is: {note!r}")
+        check("moved aside in _composite/_superseded in the projects folder, not deleted" in note,
+              f"the result says the old set is moved aside, not deleted, and where that folder is: {note!r}")
+        check(os.path.join(composite_root(root), "_superseded") in note,
+              f"and gives the old set's path in full: {note!r}")
         held = os.path.join(composite_root(root), "_superseded")
         check(any(os.path.basename(r) == "set_r" for r, _d, _f in os.walk(held)),
               "the set it replaced is in _superseded, not removed")
@@ -171,8 +175,42 @@ def the_preview_says_what_a_rebuild_would_do_and_writes_nothing():
               f"in one sentence: {note!r}")
         check(pv.get("left_out_lines") and "open each and save it" in pv["left_out_lines"][0],
               f"with the step that settles each reason: {pv.get('left_out_lines')}")
+        check(note.endswith("the set it replaces is then moved aside in _composite/_superseded in the projects "
+                            "folder, not deleted."),
+              f"the preview ends by saying the old set is moved aside, not deleted, and where: {note!r}")
+        line = pv["left_out_lines"][0]
+        check("nobody recorded every label of the set as absent on the frame" in line
+              and "absent answer" not in line, f"the reason is said in plain words: {line!r}")
+        check(pv.get("preview_warning") == "", f"a rebuild that keeps a negative carries no warning: {pv.get('preview_warning')!r}")
+        unfinish(root, N[102])
+        pz = preview_rebuild(root, "set_p")
+        warn = pz.get("preview_warning") or ""
+        check(warn.startswith("This rebuild keeps none of its 2 negatives"), f"keeping none is a warning: {warn!r}")
+        check("2 frames where nobody recorded every label of the set as absent on the frame" in warn,
+              f"which says why, with the count: {warn!r}")
+        check("training on the rebuilt set would then have no negative frames" in warn and warn.endswith("."),
+              f"and what it means for training: {warn!r}")
+        zs = pz.get("preview_sentence") or ""
+        check(zs.startswith("Nothing changes until Rebuild now is pressed") and "keeps 0" not in zs,
+              f"the nothing-changes sentence follows it, without repeating the count: {zs!r}")
+        check(view(d) == before, "and neither preview wrote anything")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def the_warning_names_the_biggest_reasons():
+    from _matrix.composite import _keeps_none_warning
+    counts = {"unanswered": 1438, "pending": 46, "unlabelled": 3, "unsigned": 17, "conflicting": 260}
+    w = _keeps_none_warning(1764, counts)
+    check(w.startswith("This rebuild keeps none of its 1764 negatives"), f"the count first: {w!r}")
+    i1 = w.find("1438 frames where nobody recorded")
+    i2 = w.find("260 frames whose record disagrees with its masks")
+    i3 = w.find("46 frames with a mask not yet accepted or rejected")
+    check(0 < i1 < i2 < i3, f"the three biggest reasons, largest first: {w!r}")
+    check("17 " not in w and " 3 " not in w, f"and no more than three: {w!r}")
+    check(w.endswith("training on the rebuilt set would then have no negative frames."), f"ending on training: {w!r}")
+    w1 = _keeps_none_warning(5, {"pending": 5})
+    check("5 frames with a mask not yet accepted or rejected" in w1, f"one reason reads whole: {w1!r}")
 
 
 def a_set_built_from_every_project_keeps_its_projects():
@@ -278,9 +316,27 @@ def the_route_and_the_page():
               "every set row posts its own rebuild route")
         i = js.find("Rebuild with current rules")
         check(i > 0, "the row's button reads Rebuild with current rules")
-        tip = js.rfind("title:", 0, i)
-        check(tip > 0 and js[tip:i].count("Press this to rebuild") == 1,
-              "and carries a tooltip that opens with what to press and what it does")
+        tip1 = ("Press this to see what rebuilding this training set under the current rules would do. "
+                "VICARIUS reports how many of its negatives the rebuild keeps and changes nothing yet.")
+        tip2 = ("Press this to replace the training set with the rebuild. VICARIUS moves the old set, whole, "
+                "into the _composite/_superseded folder of the projects folder, deletes nothing, and records "
+                "your initials as the builder.")
+        check(js.count("'" + tip1 + "'") == 1, "the preview button carries the reviewed tooltip, word for word")
+        check(js.count("'" + tip2 + "'") == 1, "Rebuild now carries the reviewed tooltip, word for word")
+        j = js.find('"Rebuild now"')
+        k = js.rfind("control('button'", 0, j)
+        check(k > 0 and "'class': 'btn is-prominent'" in js[k:j],
+              "Rebuild now takes the error-coloured is-prominent class")
+        check("if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);" in js
+              and "act3.appendChild(nowBtn)" not in js,
+              "and joins the row only after the preview is shown")
+        w = js.find("j.preview_warning")
+        check(w > 0 and "mx-rebuild-warn" in js[w:w + 400] and js.find("j.preview_sentence", w) > w,
+              "a warning line is drawn first, before the nothing-changes sentence")
+        with open(os.path.join(_SCRIPTS, "_matrix", "static", "matrix.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        check(".mx-rebuild-warn" in css and "var(--warning)" in css[css.find(".mx-rebuild-warn"):][:200],
+              "the warning line is warning-coloured")
         check("rebuild_sentence" in js, "the row shows the rebuild's sentence")
         check("preview: true" in js and "preview_sentence" in js,
               "the first press asks for the preview and shows its sentence")
@@ -292,6 +348,7 @@ def the_route_and_the_page():
 def main():
     for fn in (rebuild_keeps_the_recipe_and_drops_what_today_leaves_out,
                the_preview_says_what_a_rebuild_would_do_and_writes_nothing,
+               the_warning_names_the_biggest_reasons,
                a_set_built_from_every_project_keeps_its_projects, refusals_change_nothing,
                the_route_and_the_page):
         print(f"\n== {fn.__name__}")
