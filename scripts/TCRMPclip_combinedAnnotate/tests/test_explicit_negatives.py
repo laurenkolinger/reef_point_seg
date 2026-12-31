@@ -123,6 +123,9 @@ def test_export_batch():
     check(stats.get('review_only_skipped') == 1, "the review-only count still counts REV")
     check(stats.get('blocked_unlabeled') == 1, "the blocked count still counts UNLAB's mask")
     check('left out' in (stats.get('left_out_text') or ''), f"a plain sentence: {stats.get('left_out_text')}")
+    check(stats.get('left_out_heading', '').startswith('8 frames left out')
+          and len(stats.get('left_out_lines') or []) == len(stats.get('left_out') or {}),
+          f"a heading and one line per reason for the summary on screen: {stats.get('left_out_lines')}")
     log_line = open(os.path.join(out, 'export_log.txt')).read().strip().splitlines()[-1]
     check('8 left out' in log_line and 'unanswered 2' in log_line,
           f"the export log line names the left-out counts: {log_line}")
@@ -276,9 +279,10 @@ def test_summary_line_in_both_pages():
         src = open(page, encoding='utf-8').read()
         start = src.find('async function doExport(')
         body = src[start:src.find('\n}\n', start)] if start >= 0 else ''
-        check('data.left_out_total' in body and '${data.left_out_text}' in body
+        check('data.left_out_total' in body and 'data.left_out_heading' in body
+              and "(data.left_out_lines || []).join('<br>')" in body
               and 'They stay in the queue.' in body,
-              f"{name}: doExport shows the left-out sentence and says the frames stay in the queue")
+              f"{name}: doExport shows the heading, one line per reason, and says the frames stay in the queue")
 
 
 for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_summary_line_in_both_pages):

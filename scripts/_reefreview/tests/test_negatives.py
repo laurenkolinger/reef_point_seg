@@ -251,9 +251,21 @@ def main():
     check(list(N.count_left_out([N.PENDING, N.UNANSWERED])) == [N.UNANSWERED, N.PENDING],
           "keys follow the fixed reason order")
     text = N.left_out_sentence({N.UNANSWERED: 132, N.PENDING: 1})
-    check('133' in text and '132' in text and 'not reviewed' in text.lower(),
+    check('133' in text and '132' in text and 'never reviewed' in text.lower(),
           f"left_out_sentence names the total and each reason: {text}")
     check(N.left_out_sentence({}) == '', "nothing left out: no sentence")
+    counts = {N.UNANSWERED: 132, N.PENDING: 1}
+    check(N.left_out_heading(counts) == "133 frames left out, not exported as negatives:",
+          f"the heading names the total: {N.left_out_heading(counts)}")
+    check(N.left_out_lines(counts) == ["132 never reviewed or with no absent answer",
+                                       "1 with a mask not yet accepted or rejected"],
+          f"one line per reason, the count first, for the summary on screen: {N.left_out_lines(counts)}")
+    check(text == N.left_out_heading(counts) + " " + "; ".join(N.left_out_lines(counts)) + ".",
+          "the one-line sentence is the heading and the lines, separated by semicolons")
+    check(all(',' not in N.REASON_SHORT[r] for r in N.LEFT_OUT_REASONS),
+          "no reason phrase holds a comma, so the one-line sentence splits cleanly")
+    check(N.left_out_heading({N.PENDING: 1}).startswith("1 frame left out"), "one frame: singular")
+    check(N.left_out_heading({}) == '' and N.left_out_lines({}) == [], "nothing left out: no heading, no lines")
 
     section("14. labels_confirmed_absent: every label of a build recorded absent on the frame")
     two = frame(label_outcomes={'PA': absent(), 'MC': absent('MG')})
