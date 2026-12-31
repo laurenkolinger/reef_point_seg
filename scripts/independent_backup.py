@@ -1429,7 +1429,7 @@ def make_writable_tree(folder: Path) -> None:
 
 
 def remove_tree(folder: Path) -> None:
-    """Remove a backup or unfinished copy by unlinking its names, never changing a file.
+    """Remove an unfinished copy by unlinking its names, never changing a file.
 
     Folders are made writable (make_writable_tree); files and links are
     unlinked, so a file another backup shares keeps its mode and bytes there;
@@ -1487,7 +1487,7 @@ def own_backups(target: Path) -> tuple[list, list]:
 
 # ---------------------------------------------------------------- status for the desktop
 def state_dir() -> Path:
-    """The folder of the status files: location reef_point_seg/independent_backup_status."""
+    """The folder of the status file: location reef_point_seg/independent_backup_status."""
     return locate(STATE_LOCATION_KEY, STATE_ENV, DEFAULT_STATE_DIR)[0]
 
 
@@ -1618,7 +1618,7 @@ def mark_stale() -> str:
 
 
 def run_status(args) -> int:
-    """The status command: print the status files, marking a running backup status stale first when it is."""
+    """The status command: print the status file, marking a running backup status stale first when it is."""
     why = mark_stale()
     worst = EXIT_OK
     for name in (STATUS_NAME,):
