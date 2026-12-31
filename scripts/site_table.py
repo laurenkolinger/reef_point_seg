@@ -485,10 +485,11 @@ def _kept_path(folder, rel):
     return Path(folder) / KEPT_FOLDER / parts[1]
 
 
-def load_kept(record, folder):
+def load_kept(record, folder, run_reader=True):
     """(SiteTable, []) read from the copies kept beside a freeze, or (None, [problems]).
 
-    Both hashes are checked against the record before the reader runs.
+    Both hashes are checked against the record before the reader runs. With run_reader
+    False only the hashes are checked and no byte of the kept reader runs: (None, problems).
     """
     kept = record.get('kept') or {}
     found, problems = {}, []
@@ -508,7 +509,7 @@ def load_kept(record, folder):
                             f"{_sha(data)}" + (", so it was not run." if key == 'reader' else "."))
             continue
         found[key] = data
-    if problems:
+    if problems or not run_reader:
         return None, problems
     row = {'version': record.get('version'), 'zip_sha256': record.get('sha256'), 'zip_file': record.get('zip_file')}
     try:
@@ -519,10 +520,11 @@ def load_kept(record, folder):
         return None, [str(e)]
 
 
-def verify_record(record, folder):
+def verify_record(record, folder, run_reader=True):
     """(problems, SiteTable or None) for the site table a freeze in folder records.
 
-    A freeze that keeps its release is read from the kept copies. An older freeze
+    A freeze that keeps its release is read from the kept copies; with run_reader False
+    their hashes alone are checked and the kept reader never runs. An older freeze
     (schema 3) is checked as it was made: one made from a package folder cannot be
     re-verified against a release and is said to be so; one made from a release zip
     is checked against that zip where it was.
@@ -530,7 +532,7 @@ def verify_record(record, folder):
     if not record:
         return ["The freeze names no site table."], None
     if record.get('kept'):
-        table, problems = load_kept(record, folder)
+        table, problems = load_kept(record, folder, run_reader)
         return problems, table
     source, version = record.get('source'), record.get('version')
     if record.get('form') == FORM_FOLDER:

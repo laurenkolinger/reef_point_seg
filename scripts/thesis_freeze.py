@@ -743,11 +743,19 @@ def _verify_image(freeze, image, problems):
         problems.append(f"The frozen label text of {image['name']} cannot be made ({e}).")
 
 
-def _verify_site_table(freeze, folder, problems):
-    """Check the site table the freeze keeps, and read every code it recorded again from it."""
+def _verify_site_table(freeze, folder, problems, run_reader=True):
+    """Check the site table the freeze keeps, and read every code it recorded again from it.
+
+    With run_reader False (a freeze that is not the one cited) only the kept copies' hashes
+    are checked: no byte of the kept reader runs, and verify says the codes were not read again.
+    """
     record = freeze.get('site_table') or {}
-    found, table = ST.verify_record(record, folder)
+    found, table = ST.verify_record(record, folder, run_reader)
     problems.extend(found)
+    if not run_reader:
+        problems.append("The site codes were not read again from the site table the freeze keeps, because the "
+                        "freeze is not the one cited and its reader is not run.")
+        return
     if table is None:
         return
     for code, site in (record.get('codes_read') or {}).items():
@@ -768,7 +776,10 @@ def verify_freeze(path, expect=None):
     Args:
         path: the freeze file.
         expect: the freeze_sha256 a thesis cites, or None; a freeze whose own
-            hash differs is a different freeze, even when it is self-consistent.
+            hash differs is a different freeze, even when it is self-consistent,
+            and its kept reader never runs. Without a cited hash the freeze is
+            checked to hold together: its kept reader runs only once both kept
+            hashes equal the freeze's record.
 
     Returns:
         {'problems': [one sentence each], 'images': n, 'releases': n}.
@@ -778,7 +789,8 @@ def verify_freeze(path, expect=None):
     except FreezeError as e:
         return {'problems': [str(e)], 'images': 0, 'releases': 0}
     problems = []
-    if expect and freeze.get(HASH_FIELD) != expect:
+    cited = not expect or freeze.get(HASH_FIELD) == expect
+    if not cited:
         problems.append(f"The freeze file {path} is not the freeze cited: its {HASH_FIELD} is "
                         f"{freeze.get(HASH_FIELD)}, not {expect}.")
     try:
@@ -786,7 +798,7 @@ def verify_freeze(path, expect=None):
             _verify_release(rel, problems)
         for image in freeze['images']:
             _verify_image(freeze, image, problems)
-        _verify_site_table(freeze, os.path.dirname(os.path.abspath(path)), problems)
+        _verify_site_table(freeze, os.path.dirname(os.path.abspath(path)), problems, run_reader=cited)
         manifest = (freeze.get('split') or {}).get('manifest')
         if manifest and (not os.path.isfile(manifest) or sha_file(manifest) != freeze['split']['manifest_sha256']):
             problems.append(f"The split manifest {manifest} is missing or changed since the freeze.")
