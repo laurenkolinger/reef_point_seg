@@ -519,6 +519,7 @@ details.advanced > .form-row:first-of-type > :first-child { border-top: 0; }
 .cost-free  { color: var(--success); }
 .cost-minor { color: var(--warning); }
 #s6-data-notes { color: var(--warning); }
+.path-seg { white-space: nowrap; }
 .cost-major { color: var(--error); }
 
 /* A settings group inside a step panel: one surface, hairline-free, holding

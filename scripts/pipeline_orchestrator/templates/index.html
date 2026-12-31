@@ -1065,7 +1065,7 @@
                      class counts, then the split. -->
                 <div class="section-head" id="s6-section-data">
                     <span class="field-label section-label">Training data</span>
-                    {{ sec("Training data lists the images and labels this run learns from, and the split VEGA holds out to score it. VICARIUS rewrites the picture and split counts whenever the source, the ticked classes or the two split fractions change.", "the training data section") }}
+                    {{ sec("Training data lists the images and labels this run learns from and the split VEGA holds out to score it, and VICARIUS rewrites its counts whenever the source, the ticked classes or the split fractions change. A source's release is the list of images and label files its export or training set publishes once complete (release.json), and Train reads only the files it names.", "the training data section") }}
                 </div>
 
                 <!-- Training source (2026-08-26): this project's Step 4 export, or a
@@ -1106,7 +1106,7 @@
                      writes, rewritten whenever the source, the ticked classes or
                      the two fractions change. -->
                 <div class="form-group">
-                    {%- set t = "VICARIUS counts images that carry at least one ticked class, and says how many files Train leaves out because the source does not name them, or that Train reads a source whole when it names no files." -%}
+                    {%- set t = "VICARIUS counts the images that carry at least one ticked class. It also says how many files Train leaves out because the source's release does not name them, and when a source names no files, that Train reads it whole." -%}
                     <div class="field-head">
                         <span class="field-label">Pictures</span>
                         {{ q(t, "the picture count") }}

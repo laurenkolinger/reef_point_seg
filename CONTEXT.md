@@ -84,8 +84,12 @@ _Avoid_: password, admin mode (the desktop's admin mode never opens a lock), byp
 A cross-project YOLO-seg training set under `inprocess/_composite/<name>/`, assembled by the coverage matrix from preferred masks first and the strongest-outcome project otherwise.
 _Avoid_: export (unqualified), merged dataset, training set (a composite is one kind of training set).
 
+**Image**:
+One image file in a training set or a training source, with its label file. The coverage matrix's training sets and the Train panel count and name images: each is a frame of a project's export or of a composite, or an image of a standalone session or of a box dataset. A negative is an image whose label file is empty because a person recorded every label of the set absent on it.
+_Avoid_: picture, frame (on those two surfaces; the annotators keep frame).
+
 **Release**:
-The export Train reads: one finished generation of an annotator export, or one finished composite, named by its `release.json`, which lists every picture and its label file. Train reads only what a release names. An export or composite made before 2026-12-31 has no `release.json`; Train then reads the rows its `export_manifest.csv` marks exported, or the frames its `composite.json` and `composite_manifest.csv` name.
+The export Train reads: one finished generation of an annotator export, or one finished composite, named by its `release.json`, which lists every image and its label file. Train reads only what a release names. An export or composite made before 2026-12-31 has no `release.json`; Train then reads the rows its `export_manifest.csv` marks exported, or the images its `composite.json` and `composite_manifest.csv` name.
 _Avoid_: version, snapshot, bundle.
 
 **Generation**:

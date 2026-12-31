@@ -53,7 +53,7 @@ import host_open  # noqa: E402
 
 # Cache-bust for the shared assets (vicarius_workflow.css, vicarius_tooltips.js)
 # and this blueprint's own static/ files. Bump on any template or asset edit.
-MATRIX_ASSET_VERSION = "20261231-rebuild-account"
+MATRIX_ASSET_VERSION = "20261231-rebuild-one-term"
 
 # Reviewer initials accepted by the routes that record who acted
 # (create-project). composite.create_training_project applies the same rule,

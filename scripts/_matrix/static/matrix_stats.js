@@ -932,29 +932,40 @@
   // Rebuild a set under its own name from its own recipe (labels, mask
   // sources, the projects it drew from) under the current rules (2026-12-31).
   // The first press asks the server for the rebuild's whole account
-  // (pictures, outlined pictures, negatives) and writes nothing; only
+  // (images, outlined images, negatives) and writes nothing; only
   // Rebuild now, shown after it, replaces the set. The account and the
   // sentence the server sends are kept per set, so the row shows them after
   // the list is drawn again.
   var REBUILD_INITIALS_RE = /^[A-Za-z]{2,4}$/;
+  // Append text to el so that a path in it breaks only after a slash: each
+  // run between slashes is kept whole and a break opportunity follows every
+  // slash; words without a slash are plain text.
+  function appendPathText(el, text) {
+    String(text || '').split(/(\s+)/).forEach(function (tok) {
+      if (tok.indexOf('/') < 0) { el.appendChild(document.createTextNode(tok)); return; }
+      tok.split(/(?<=\/)/).forEach(function (part) {
+        el.appendChild(mk('span', { 'class': 'mx-path-seg' }, part));
+        if (part.charAt(part.length - 1) === '/') el.appendChild(document.createElement('wbr'));
+      });
+    });
+  }
   // Draw a rebuild's note: warning lines first, then one line per account
   // line, then the closing sentence.
   function drawRebuildNote(note, warnings, lines, sentence) {
     clear(note);
     (warnings || []).forEach(function (w) { note.appendChild(mk('span', { 'class': 'mx-rebuild-warn' }, w)); });
     (lines || []).forEach(function (l) { note.appendChild(mk('span', { 'class': 'mx-rebuild-line' }, l)); });
-    if (sentence) note.appendChild(document.createTextNode(sentence));
+    if (sentence) appendPathText(note, sentence);
   }
   function previewRebuild(c, btn, note, nowBtn) {
     btn.disabled = true;
     note.textContent = 'Reading what a rebuild of ' + c.name + ' would change...';
     postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { preview: true })
       .then(function (j) {
-        var left = (j.left_out_lines || []).join('; ');
-        // A rebuild that drops outlined pictures, or keeps none of the set's
-        // negatives, says so first, on its own warning-coloured lines.
-        drawRebuildNote(note, j.preview_warnings, (j.account_lines || []).concat(left ? ['Left out: ' + left + '.'] : []),
-                        j.preview_sentence || '');
+        // A rebuild that drops outlined images, or keeps none of the set's
+        // negatives, says so first, on its own warning-coloured lines; the
+        // account lines list each reason once, with the step that settles it.
+        drawRebuildNote(note, j.preview_warnings, j.account_lines, j.preview_sentence || '');
         // The page's button style sets display, which outranks [hidden], so
         // Rebuild now joins the row only once the preview has been read.
         if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);
@@ -1041,7 +1052,7 @@
       if (S.rebuildNotes[c.name]) drawRebuildNote(note3, [], S.rebuildNotes[c.name].lines, S.rebuildNotes[c.name].sentence);
       var rebuildBtn = control('button', {
         type: 'button', 'class': 'btn',
-        title: 'Press this to see what rebuilding this training set under the current rules would do. VICARIUS reports the pictures, outlined pictures and negatives the rebuild keeps, drops and adds, and changes nothing yet.'
+        title: 'Press this to see what rebuilding this training set under the current rules would do. VICARIUS reports the images, outlined images and negatives the rebuild keeps, drops and adds, and changes nothing yet.'
       }, "Rebuild with current rules");
       var nowBtn = control('button', {
         type: 'button', 'class': 'btn is-prominent',

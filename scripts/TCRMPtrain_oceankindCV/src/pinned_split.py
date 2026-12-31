@@ -273,19 +273,19 @@ def label_line_classes(label_path: str) -> list[int]:
 
 
 def build_image_index(src_dir):
-    """The pictures Train reads from src_dir, and the folders they are in.
+    """The images Train reads from src_dir, and the folders they are in.
 
     The source is resolved once by scripts/_export_release.training_view:
     an annotator export reads its current generation's release.json, a
     cross-project set its own release.json, and an export or set made
     before releases the rows its export_manifest.csv marks exported or the
-    frames its composite.json names. A picture or label file the source
+    images its composite.json names. An image or label file the source
     does not name is never read, and one line says how many there were. A
     source that names nothing (no release and no manifest) is read whole,
     as before, and one line says so.
 
     Returns:
-        (sorted picture names, all_images folder, all_labels folder), the
+        (sorted image names, all_images folder, all_labels folder), the
         folders being the release's own, so a switch to a newer release
         while this run reads cannot mix two releases.
 
@@ -296,13 +296,13 @@ def build_image_index(src_dir):
     """
     view = training_view(src_dir)
     if view.names is None:
-        print(f"[pinned_split] {src_dir} names no files (no release.json or export manifest); "
-              f"every picture in {view.image_dir} is read")
+        print(f"[pinned_split] {src_dir} names no files (no release.json or export manifest), "
+              f"so Train reads every image in {view.image_dir}.")
         images = sorted(os.listdir(view.image_dir))
     else:
         images = sorted(view.names)
     for line in view.warning_lines():
-        print(line)
+        print(f"WARNING: {line}")
     return images, view.image_dir, view.label_dir
 
 

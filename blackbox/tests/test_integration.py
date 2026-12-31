@@ -111,7 +111,7 @@ def test_rebuild_preview_writes_nothing(client, new_project, projects_dir):
     assert reply.status_code == 200, reply.text
     body = reply.json()
     # The set holds one negative; the fresh project holds no record of it, so a rebuild drops it.
-    assert body["account"]["pictures_before"] == 1 and body["account"]["negatives_before"] == 1, body
+    assert body["account"]["images_before"] == 1 and body["account"]["negatives_before"] == 1, body
     assert body["account"]["negatives_dropped"] == {"no_record": 1} and len(body["account_lines"]) == 3, body
     assert _tree(Path(projects_dir)) == before
     missing = http.post("/matrix/api/composite/bb_no_such_set/rebuild", json={"preview": True})

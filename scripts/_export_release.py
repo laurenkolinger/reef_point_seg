@@ -2,7 +2,7 @@
 Purpose: Publish a training export so that a cut at any point (the process
     killed, the disk full, an exception part way through) leaves the last
     complete export exactly as it was, and give Train a view that reads only
-    the pictures and label files a release names.
+    the images and label files a release names.
 Inputs: an annotator's export folder (step4test_combinedAnnotate, or an
     Annotate Images session folder); a training source folder for Train.
 Outputs: <export>/_export/g-<NNNN>-<YYYYMMDD-HHMMSS>/ generation folders, the
@@ -21,8 +21,8 @@ How a publish works:
      swapped for its link by one atomic exchange, the real folders then
      moved aside.
   3. A new generation is seeded from the current one with links only (hard
-     links to label files and copied pictures, new symbolic links for linked
-     pictures), so no picture is copied; the caller writes the batch into it,
+     links to label files and copied images, new symbolic links for linked
+     images), so no image is copied; the caller writes the batch into it,
      replacing every file it changes by rename.
   4. publish() writes release.json last, then switches the pointer with one
      rename. A generation without release.json, or one never switched to, is
@@ -256,7 +256,7 @@ def read_release(folder):
     except (OSError, ValueError) as e:
         raise ReleaseError(f"{path} cannot be read ({e}); export again to write a complete release") from e
     if not isinstance(data, dict) or not isinstance(data.get('images'), dict):
-        raise ReleaseError(f"{path} names no pictures; export again to write a complete release")
+        raise ReleaseError(f"{path} names no images; export again to write a complete release")
     return data
 
 
@@ -284,7 +284,7 @@ def current_generation(export_dir):
 
 
 def names_on_disk(folder):
-    """{picture name: label file name} for every picture under folder/all_images
+    """{image name: label file name} for every image under folder/all_images
     whose label file is under folder/all_labels."""
     images = os.path.join(folder, 'all_images')
     labels = os.path.join(folder, 'all_labels')
@@ -299,7 +299,7 @@ def names_on_disk(folder):
 
 
 def names_from_export_manifest(folder):
-    """{picture name: label file name} for every row export_manifest.csv marks
+    """{image name: label file name} for every row export_manifest.csv marks
     exported, or None when the folder has no manifest."""
     path = os.path.join(folder, EXPORT_MANIFEST)
     if not os.path.isfile(path):
@@ -313,8 +313,8 @@ def names_from_export_manifest(folder):
 
 
 def names_from_composite(folder):
-    """{picture name: label file name} for a set built before release.json:
-    its composite.json negatives and every picture composite_manifest.csv
+    """{image name: label file name} for a set built before release.json:
+    its composite.json negatives and every image composite_manifest.csv
     gives a mask. None when the folder has no composite.json."""
     path = os.path.join(folder, COMPOSITE_JSON)
     if not os.path.isfile(path):
@@ -346,11 +346,11 @@ class TrainingView:
     Attributes:
         root: the folder the release lives in (a generation, or the source).
         image_dir, label_dir: its all_images and all_labels folders.
-        names: {picture name: label file name} Train reads, or None when the
-            source names nothing (every picture is read, as before).
+        names: {image name: label file name} Train reads, or None when the
+            source names nothing (every image is read, as before).
         source: 'release', 'export_manifest', 'composite' or 'none'.
         unnamed_images, unnamed_labels: files on disk no release names.
-        missing: named pictures of an old export that are not on disk.
+        missing: named images of an old export that are not on disk.
     """
 
     def __init__(self, root, names, source):
@@ -364,18 +364,41 @@ class TrainingView:
         self.missing = []
 
     def warning_lines(self):
-        """One line per kind of file Train leaves out, or none."""
+        """One plain sentence per kind of file Train leaves out, or none; the
+        training log prints each after "WARNING: ", the Train panel as it is."""
         lines = []
+        where = _SOURCE_WORDS.get(self.source, self.source)
         if self.unnamed_images:
-            lines.append(f"WARNING: {len(self.unnamed_images)} picture(s) in {self.image_dir} are not named "
-                         f"by the export's {self.source}; they are not read.")
+            lines.append(_left_out_sentence(len(self.unnamed_images), "image", self.image_dir, where))
         if self.unnamed_labels:
-            lines.append(f"WARNING: {len(self.unnamed_labels)} label file(s) in {self.label_dir} are not named "
-                         f"by the export's {self.source}; they are not read.")
+            lines.append(_left_out_sentence(len(self.unnamed_labels), "label file", self.label_dir, where))
         if self.missing:
-            lines.append(f"WARNING: the export's {self.source} names {len(self.missing)} picture(s) "
-                         f"that are not in {self.image_dir}; they are skipped.")
+            n = len(self.missing)
+            lines.append(f"{where[0].upper()}{where[1:]} names {n} {'image' if n == 1 else 'images'} that "
+                         f"{'is' if n == 1 else 'are'} not in {self.image_dir}, so Train skips "
+                         f"{'it' if n == 1 else 'them'}.")
         return lines
+
+
+def _count(n, noun, plural=None):
+    """'1 image', '2 images': a count with its noun in the right number."""
+    return f"{n} {noun}" if n == 1 else f"{n} {plural or noun + 's'}"
+
+
+# How a left-out line names the record a source's files are checked against.
+_SOURCE_WORDS = {
+    'release': "the source's release",
+    'export_manifest': "the source's export manifest",
+    'composite': "the set's composite.json",
+}
+
+
+def _left_out_sentence(n, noun, folder, where):
+    """'1 image in <folder> is not named by <where>, so Train does not read it.'
+    with the plural for any other count."""
+    if n == 1:
+        return f"1 {noun} in {folder} is not named by {where}, so Train does not read it."
+    return f"{n} {noun}s in {folder} are not named by {where}, so Train does not read them."
 
 
 def training_view(src_dir):
@@ -390,7 +413,7 @@ def training_view(src_dir):
     Raises:
         FileNotFoundError: all_images or all_labels is missing.
         ReleaseError: the pointer or release.json is broken, or a release
-            names a picture or label file that is not there.
+            names an image or label file that is not there.
     """
     src = os.path.abspath(src_dir)
     gen = current_generation(src)
@@ -416,8 +439,8 @@ def training_view(src_dir):
     missing_images = sorted(n for n in view.names if n not in on_disk)
     missing_labels = sorted(lbl for n, lbl in view.names.items() if n in on_disk and lbl not in labels)
     if view.source == 'release' and (missing_images or missing_labels):
-        raise ReleaseError(f"the release in {view.root} names {len(missing_images)} picture(s) and "
-                           f"{len(missing_labels)} label file(s) that are missing; export again")
+        raise ReleaseError(f"the release in {view.root} names {_count(len(missing_images), 'image')} and "
+                           f"{_count(len(missing_labels), 'label file')} that are missing; export again")
     if missing_images or missing_labels:
         gone = set(missing_images) | {n for n, lbl in view.names.items() if lbl in missing_labels}
         view.missing = sorted(gone)
@@ -428,17 +451,18 @@ def training_view(src_dir):
 
 
 def write_release(folder, names, extra=None):
-    """Write folder/release.json naming exactly these pictures and labels.
+    """Write folder/release.json naming exactly these images and labels.
 
     Raises:
-        ReleaseError: a named picture or label file is not in folder.
+        ReleaseError: a named image or label file is not in folder.
     """
     images = os.path.join(folder, 'all_images')
     labels = os.path.join(folder, 'all_labels')
     missing = [n for n, lbl in names.items()
                if not os.path.lexists(os.path.join(images, n)) or not os.path.isfile(os.path.join(labels, lbl))]
     if missing:
-        raise ReleaseError(f"{len(missing)} named picture(s) or label file(s) are not in {folder}, "
+        raise ReleaseError(f"{_count(len(missing), 'named image or label file', 'named images or label files')} "
+                           f"{'is' if len(missing) == 1 else 'are'} not in {folder}, "
                            f"so it is not published: {', '.join(missing[:5])}")
     data = {'schema_version': RELEASE_SCHEMA_VERSION, 'published_at': ast_iso(),
             'n_images': len(names), 'n_empty': sum(1 for lbl in names.values()
@@ -450,7 +474,7 @@ def write_release(folder, names, extra=None):
 
 
 def _seed_entry(src, dst, retarget_from=None):
-    """Place one export entry in a new generation without copying a picture:
+    """Place one export entry in a new generation without copying an image:
     a symbolic link is made again (a relative one re-aimed when retarget_from
     names the folder it was relative to), a regular file is hard linked."""
     if os.path.islink(src):
@@ -688,7 +712,7 @@ class ExportAttempt:
         return self
 
     def publish(self):
-        """Name the finished generation's pictures in release.json and switch
+        """Name the finished generation's images in release.json and switch
         the pointer to it; then link the top names and move old generations aside.
 
         Returns:

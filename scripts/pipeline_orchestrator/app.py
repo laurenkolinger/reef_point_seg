@@ -97,7 +97,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a05-source-notes"
+ASSET_VERSION = "20261231-a05-one-term"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -4401,7 +4401,7 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
     outline entering counted with 0, because the splitter then keeps it as a
     background example. A source whose data.yaml names no class counts any
     integer class id, as the splitter does when it has no names to read.
-    "Every image" is every picture the source's release names
+    "Every image" is each one the source's release names
     (_step6_source_files), the same files the splitter reads.
 
     Parameters:
@@ -4440,12 +4440,12 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
 
 
 def _step6_source_files(src_dir):
-    """The pictures Train would read from a training source, and the folders
+    """The images Train would read from a training source, and the folders
     they are in, by the splitter's own reader (pinned_split.build_image_index):
     only what the source's release, or its older export manifest, names.
 
     Returns:
-        (sorted picture names, all_images folder, all_labels folder);
+        (sorted image names, all_images folder, all_labels folder);
         ([], <src>/all_images, <src>/all_labels) when the source cannot be
         read, which Start Training then refuses with the reason.
     """
@@ -4457,16 +4457,18 @@ def _step6_source_files(src_dir):
         return [], os.path.join(src_dir, "all_images"), os.path.join(src_dir, "all_labels")
 
 
-_PINNED_SPLIT_TAG = "[pinned_split] "
+# What the training log puts before a line that the Train panel shows bare.
+_LOG_PREFIXES = ("[pinned_split] ", "WARNING: ")
 
 
 def _step6_source_notes(src_dir):
     """The lines Train writes to its log about a source's files, in the same
     words, for the Train panel to show before Start Training: how many
-    pictures or label files the source's release (or older manifest) does
+    images or label files the source's release (or older manifest) does
     not name, which Train leaves out, and a source that names nothing, which
     Train reads whole. The splitter's own reader prints them
-    (pinned_split.build_image_index); the log's tag is dropped.
+    (pinned_split.build_image_index); the log's tag and WARNING prefix are
+    dropped, so each shows as a plain sentence.
 
     Returns:
         [str]: one entry per line, none when every file is named or the
@@ -4479,9 +4481,15 @@ def _step6_source_notes(src_dir):
             ps.build_image_index(src_dir)
     except (OSError, ValueError):
         return []
-    lines = (line.strip() for line in buf.getvalue().splitlines())
-    return [line[len(_PINNED_SPLIT_TAG):] if line.startswith(_PINNED_SPLIT_TAG) else line
-            for line in lines if line]
+    out = []
+    for line in buf.getvalue().splitlines():
+        line = line.strip()
+        for prefix in _LOG_PREFIXES:
+            if line.startswith(prefix):
+                line = line[len(prefix):]
+        if line:
+            out.append(line)
+    return out
 
 
 def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):

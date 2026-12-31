@@ -272,7 +272,7 @@ paths:
       tags: [matrix]
       summary: Say what a rebuild of a training set under the current rules would change, or rebuild it.
       description: >-
-        {"preview": true} returns the whole account (pictures now and after, outlined pictures
+        {"preview": true} returns the whole account (images now and after, outlined images
         kept, dropped with reasons and added, negatives kept and dropped) and writes nothing.
         {"by": "XX"} rebuilds the set under its own name from its own labels, mask sources and
         source projects, and moves the set it replaces, whole and not deleted, to

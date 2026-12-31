@@ -506,7 +506,7 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
            "files, that Train reads it whole.")
     check(tpl.count(tip) == 1, "and the Pictures tooltip says what the lines mean, in the reviewed words")
     sec_at = tpl.find('id="s6-section-data"')
-    check("A release is" in tpl[sec_at:sec_at + 1200] and "release.json" in tpl[sec_at:sec_at + 1200],
+    check("release is the list of images and label files" in tpl[sec_at:sec_at + 1200] and "release.json" in tpl[sec_at:sec_at + 1200],
           "the Training data heading's glyph says once what a release is")
     check(not other_terms.search(tpl[sec_at:sec_at + 1200]),
           "and that tooltip says image, never frame or picture")

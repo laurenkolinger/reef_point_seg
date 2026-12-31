@@ -5526,6 +5526,24 @@ let _s6CardTagsReq = 0;
  * never overwrite what a newer one already wrote.
  * @returns {Promise<void>}
  */
+/**
+ * Append text to el so that a path in it breaks only after a slash: each run
+ * between slashes is kept whole and a break opportunity follows every slash;
+ * words without a slash are plain text.
+ */
+function appendPathText(el, text) {
+    for (const tok of String(text || '').split(/(\s+)/)) {
+        if (!tok.includes('/')) { el.appendChild(document.createTextNode(tok)); continue; }
+        for (const part of tok.split(/(?<=\/)/)) {
+            const seg = document.createElement('span');
+            seg.className = 'path-seg';
+            seg.textContent = part;
+            el.appendChild(seg);
+            if (part.endsWith('/')) el.appendChild(document.createElement('wbr'));
+        }
+    }
+}
+
 async function refreshStep6DataSummary() {
     const picEl = document.getElementById('s6-data-pictures');
     const splitEl = document.getElementById('s6-data-split');
@@ -5539,7 +5557,7 @@ async function refreshStep6DataSummary() {
         notesEl.textContent = '';
         for (const line of lines || []) {
             const div = document.createElement('div');
-            div.textContent = line;
+            appendPathText(div, line);
             notesEl.appendChild(div);
         }
     };
