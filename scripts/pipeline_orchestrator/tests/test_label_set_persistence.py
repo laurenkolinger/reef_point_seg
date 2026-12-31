@@ -12,9 +12,21 @@ configuration the annotator would be launched with (GET /api/project/state).
 
 Covers:
   start press      - POST /api/step/<n>/run carrying the panel settings saves
-                     them and runs in one request; when the run is refused the
-                     project is byte for byte unchanged and the in-memory
-                     project still holds MC.
+                     them and runs in one request; every launch check runs on
+                     the requested settings in memory, so a refusal before the
+                     spawn never writes project.json (same inode, mtime and
+                     bytes, and no writer called), and the in-memory project
+                     still holds MC.
+  pre-launch       - the GPU right-of-way gate, the runner's busy check and
+                     the own checks of Choose Images, Train, Evaluate and
+                     Inference each refuse with project.json never written.
+  prepared file    - Choose Images' prior_screening_input.json is written only
+                     once the launch is accepted: a refusal leaves it absent
+                     or byte for byte as it was; a spawn that raises after
+                     acceptance puts it and project.json back; an acceptance
+                     write that fails spawns nothing.
+  two Starts       - two Starts at once from one revision: one is saved and
+                     runs, the other writes nothing.
   annotation lock  - once the export holds class_map.json, data.yaml or label
                      files, a change of target labels is refused before any
                      write, including a reorder of the fixed codes (each
@@ -36,7 +48,8 @@ Covers:
                      write; a failing running-stamp save, a failing event
                      record and a lock check that raises inside the launch
                      answer 500 with settings_saved false and change nothing.
-  killed Start     - an orchestrator killed inside the launch leaves a
+  killed Start     - an orchestrator killed before acceptance wrote nothing;
+                     one killed after acceptance, before the spawn, leaves a
                      rollback record; the next open puts the earlier
                      project.json back byte for byte and removes the record.
                      Killed after an accepted launch, or with a record that
@@ -95,11 +108,8 @@ os.makedirs(os.environ["VICARIUS_ROOT"], exist_ok=True)
 # itself); keep the real spawn for that before every other spawn is stubbed.
 _REAL_RUN = subprocess.run
 _REAL_POPEN = subprocess.Popen
-# Files a stage prepares for itself in its own step folder before its launch
-# is refused. They are rebuilt on every press and are not the label set, so a
-# refusal may leave one behind; every file that existed before must still be
-# byte for byte the same.
-STAGE_PREPARED_FILES = {"step3_chooseImages/prior_screening_input.json"}
+# The file Choose Images prepares for its process in its own step folder.
+PRIOR_SCREENING_REL = "step3_chooseImages/prior_screening_input.json"
 
 
 class _FakeCompleted:
@@ -195,7 +205,7 @@ def assert_unchanged(client, project_dir, before, rev_before, what):
     after = tree_digest(project_dir)
     changed = sorted(k for k in before if before[k] != after.get(k))
     check(not changed, f"{what}: files changed or removed on a refusal: {changed}")
-    added = sorted(set(after) - set(before) - STAGE_PREPARED_FILES)
+    added = sorted(set(after) - set(before))
     check(not added, f"{what}: files added on a refusal: {added}")
     check(served_labels(client) == SAVED_LABELS,
           f"{what}: the open project now serves {served_labels(client)!r}")
@@ -233,38 +243,142 @@ def _with_runner(fake, body):
             setattr(appmod.runner, n, f)
 
 
+# Every writer of project.json and of its rollback records in project_manager.
+_PROJECT_WRITERS = ("update_project_file", "save_project", "begin_settings_change",
+                    "roll_back_project_file", "_write_json_atomic", "_write_bytes_atomic")
+
+
+class _WriteWatch:
+    """Watch project.json through a block: every writer call, and its inode, mtime and bytes.
+
+    Used as a context manager around one request. A writer call counts when its
+    first argument is the project folder, a path inside it, or a project state
+    whose folder it is.
+    """
+
+    def __init__(self, project_dir):
+        """project_dir: the made-up project's folder."""
+        self.project_dir = os.path.abspath(project_dir)
+        self.path = Path(project_dir, "project.json")
+        self.calls = []
+        self._saved = {}
+
+    def _stamp(self):
+        """(inode, mtime in nanoseconds, bytes) of project.json now."""
+        st = self.path.stat()
+        return st.st_ino, st.st_mtime_ns, self.path.read_bytes()
+
+    def _ours(self, first):
+        """True when a writer's first argument points into the project folder."""
+        if isinstance(first, dict):
+            first = first.get("project_dir", "")
+        return isinstance(first, (str, os.PathLike)) and os.path.abspath(str(first)).startswith(self.project_dir)
+
+    def _wrap(self, name, real):
+        """real, recording name whenever it is called for this project."""
+        def counted(*args, **kwargs):
+            """Record the call, then make it."""
+            if args and self._ours(args[0]):
+                self.calls.append(name)
+            return real(*args, **kwargs)
+        return counted
+
+    def __enter__(self):
+        self.before = self._stamp()
+        self._saved = {n: getattr(pm, n) for n in _PROJECT_WRITERS}
+        for name, real in self._saved.items():
+            setattr(pm, name, self._wrap(name, real))
+        return self
+
+    def __exit__(self, *exc):
+        for name, real in self._saved.items():
+            setattr(pm, name, real)
+        return False
+
+    def assert_never_written(self, what):
+        """No writer ran for the project and project.json is the same file, unchanged."""
+        check(not self.calls, f"{what}: project.json writers ran: {self.calls}")
+        check(self._stamp() == self.before,
+              f"{what}: project.json changed inode, mtime or bytes")
+
+
+def _accept_like_runner(step, pid=4242):
+    """Accept a launch the way StageRunner does: ask the acceptance hook, then 'spawn'.
+
+    Returns the hook's refusal, or {"pid": pid} once the hook accepted.
+    """
+    hook = getattr(appmod.runner, "before_spawn", None)
+    refusal = hook(step) if hook is not None else None
+    return refusal if refusal is not None else {"pid": pid}
+
+
+def _accept_like_runner_cli(step, cmd, cwd=None, env_extra=None):
+    """A stand-in for run_cli_stage / run_flask_stage that accepts like the real one."""
+    return _accept_like_runner(step)
+
+
+class _FakeProcess:
+    """What a stubbed Popen hands back: a live process with no output streams."""
+
+    def __init__(self, pid=4242):
+        """pid: the process id the runner records."""
+        self.pid, self.stdout, self.stderr = pid, None, None
+
+    def poll(self):
+        """Answer None: the process has not exited."""
+        return None
+
+
+def _with_popen(fake, body):
+    """Run body() with subprocess.Popen replaced by fake, as the real runner calls it."""
+    subprocess.Popen = fake
+    try:
+        return body()
+    finally:
+        subprocess.Popen = _NO_POPEN
+
+
 # ── start press: settings and run in one request ───────────────────────────
 
 def test_refused_start_with_new_labels_changes_nothing():
-    """Start on Choose Images with PA, refused by the stage: MC stays, byte for byte."""
+    """Start on Choose Images with PA, refused at launch: project.json is never written."""
     client, project_dir = make_project()
     try:
         before, rev = tree_digest(project_dir), revision()
         fake = _RefusingRunner()
-        r = _with_runner(fake, lambda: client.post(
-            "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
+        with _WriteWatch(project_dir) as watch:
+            r = _with_runner(fake, lambda: client.post(
+                "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
         check(r.status_code == 400, f"the refusal answers 400 (got {r.status_code} {r.get_json()})")
-        check(fake.calls == 1, "the stage was asked once, with the new labels in place")
+        check(r.get_json().get("settings_saved") is False, "the answer says nothing was saved")
+        check(fake.calls == 1, "the launch was checked once")
+        watch.assert_never_written("refused Start on step 3")
+        check(not pm.rollback_record_paths(project_dir), "no rollback record was ever needed")
         assert_unchanged(client, project_dir, before, rev, "refused Start on step 3")
     finally:
         _done(project_dir)
 
 
-def test_refused_start_saw_the_requested_labels():
-    """The refused stage was launched with PA, so the refusal is about PA, then MC is put back."""
+def test_refused_start_is_decided_on_the_requested_labels_in_memory():
+    """The refusal is decided on PA in memory: the launch check saw PA while project.json held MC."""
     client, project_dir = make_project()
     seen = {}
 
     def fake(step, cmd, cwd=None, env_extra=None):
-        """Record the species the stage was given, then refuse."""
+        """Record the labels the check was given and the labels on disk, then refuse."""
         seen["species"] = cmd[cmd.index("--species") + 1]
+        seen["on_disk"] = json.loads(Path(project_dir, "project.json").read_text())[
+            "steps"]["3"]["config"]["target_species"]
         return {"error": "refused", "http_status": 409}
     try:
         rev = revision()
-        r = _with_runner(fake, lambda: client.post(
-            "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
+        with _WriteWatch(project_dir) as watch:
+            r = _with_runner(fake, lambda: client.post(
+                "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
         check(r.status_code == 409, f"refusal status (got {r.status_code})")
-        check(seen.get("species") == REQUESTED_LABELS, f"the stage saw {seen.get('species')!r}")
+        check(seen.get("species") == REQUESTED_LABELS, f"the check ran on {seen.get('species')!r}")
+        check(seen.get("on_disk") == SAVED_LABELS, f"project.json held {seen.get('on_disk')!r} during the check")
+        watch.assert_never_written("refused Start checked on PA")
         check(appmod.current_project["steps"]["3"]["config"]["target_species"] == SAVED_LABELS,
               "the in-memory project is back on MC")
     finally:
@@ -313,7 +427,7 @@ def test_accepted_start_keeps_the_new_settings():
 
         def ok(step, cmd, cwd=None, env_extra=None):
             """Accept the launch the way run_cli_stage does."""
-            return {"pid": 4242}
+            return _accept_like_runner(step)
         r = _with_runner(ok, lambda: client.post(
             "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
         body = r.get_json()
@@ -467,7 +581,7 @@ def test_write_error_keeps_file_and_memory():
         pm.os.replace = broken
         try:
             r = client.put("/api/project/config/3", json={"_revision": rev, "target_species": REQUESTED_LABELS})
-            r2 = _with_runner(_RefusingRunner(), lambda: client.post(
+            r2 = _with_runner(_accept_like_runner_cli, lambda: client.post(
                 "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
         finally:
             pm.os.replace = real_replace
@@ -569,10 +683,12 @@ def test_stale_save_never_overwrites_another_process():
         theirs = Path(project_dir, "project.json").read_bytes()
         r = client.put("/api/project/config/3", json={"_revision": rev, "target_species": REQUESTED_LABELS})
         check(r.status_code == 409, f"refused (got {r.status_code} {r.get_json()})")
-        r = _with_runner(_RefusingRunner(), lambda: client.post(
+        r = _with_runner(_accept_like_runner_cli, lambda: client.post(
             "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
-        check(r.status_code == 409, f"Start refused (got {r.status_code} {r.get_json()})")
+        check(r.status_code == 409, f"Start refused at acceptance (got {r.status_code} {r.get_json()})")
+        check(r.get_json().get("settings_saved") is False, "the answer says nothing was saved")
         check(Path(project_dir, "project.json").read_bytes() == theirs, "the other process's bytes stay")
+        check(not pm.rollback_record_paths(project_dir), "no record is left")
     finally:
         _done(project_dir)
 
@@ -819,12 +935,22 @@ def test_lock_check_that_raises_inside_the_launch_puts_the_settings_back():
 
 KILL_CHILD_FLAG = "--killed-start"
 KILLED_EXIT_CODE = 137
-# How the child orchestrator dies: inside the launch, before anything is
-# accepted; after an accepted launch, where the record is removed; or after an
-# accepted launch whose acceptance could not be marked either.
+# How the child orchestrator dies: inside the launch before it is accepted,
+# so nothing was written; inside the launch after acceptance wrote the
+# settings and before the process spawned; after an accepted launch, where
+# the record is removed; or after an accepted launch whose acceptance could
+# not be marked either.
+KILL_BEFORE_ACCEPT = "before-accept"
 KILL_INSIDE_LAUNCH = "inside"
 KILL_AFTER_ACCEPT = "accepted"
 KILL_AFTER_UNMARKED_ACCEPT = "accepted-unmarked"
+# Stops after acceptance that leave a stage's prepared change behind: Choose
+# Images after its prior screening file is written, Choose Images after the
+# file is noted in the record and before it is written, and Inference after
+# its output folder is made.
+KILL_PREPARED_FILE = "prepared-file"
+KILL_BEFORE_FILE_WRITE = "before-file-write"
+KILL_PREPARED_FOLDER = "prepared-folder"
 ACCEPTED_PID = 4242
 
 
@@ -843,12 +969,32 @@ def _killed_start(project_dir, mode):
         """Stop the orchestrator the way a kill does: no cleanup, no answer."""
         os._exit(KILLED_EXIT_CODE)
 
-    def accept(*args, **kwargs):
+    def accept_then_die(step, *args, **kwargs):
+        """Pass the acceptance the runner asks for, then die before the spawn."""
+        _accept_like_runner(step)
+        os._exit(KILLED_EXIT_CODE)
+
+    def accept(step, *args, **kwargs):
         """Accept the launch the way run_cli_stage does."""
-        return {"pid": ACCEPTED_PID}
-    if mode == KILL_INSIDE_LAUNCH:
+        return _accept_like_runner(step, ACCEPTED_PID)
+    appmod._screening.screened_by_stem = _screened
+    if mode in (KILL_PREPARED_FILE, KILL_BEFORE_FILE_WRITE, KILL_PREPARED_FOLDER):
+        appmod.runner.run_cli_stage = accept_then_die
+        appmod.runner.run_flask_stage = accept_then_die
+        if mode == KILL_BEFORE_FILE_WRITE:
+            appmod._write_file_atomic = die
+        if mode == KILL_PREPARED_FOLDER:
+            appmod.PYTHON_PATHS[8] = sys.executable
+            run_dir = os.path.join(state["steps"]["6"]["dir"], "runs", "r1")
+            client.post("/api/step/8/run", json={"_revision": revision(), "config": {
+                "run_dir": run_dir, "source_type": "dir", "source_dir": project_dir}})
+            os._exit(1)
+    elif mode == KILL_BEFORE_ACCEPT:
         appmod.runner.run_cli_stage = die
         appmod.runner.run_flask_stage = die
+    elif mode == KILL_INSIDE_LAUNCH:
+        appmod.runner.run_cli_stage = accept_then_die
+        appmod.runner.run_flask_stage = accept_then_die
     else:
         appmod.runner.run_cli_stage = accept
         pm.end_settings_change = die
@@ -879,8 +1025,25 @@ def _finish_step3(project_dir):
         status="completed", outputs={"selected_frames": "selected_frames.csv"}))
 
 
+def test_killed_before_acceptance_wrote_nothing():
+    """The orchestrator dies inside the launch before acceptance: project.json was never written."""
+    client, project_dir = make_project()
+    try:
+        path = Path(project_dir, "project.json")
+        st = path.stat()
+        before = (st.st_ino, st.st_mtime_ns, path.read_bytes())
+        _run_killed_child(project_dir, KILL_BEFORE_ACCEPT)
+        st = path.stat()
+        check((st.st_ino, st.st_mtime_ns, path.read_bytes()) == before,
+              "project.json is the same file, unwritten")
+        check(not pm.rollback_record_paths(project_dir), "no rollback record was written")
+        check(not Path(project_dir, PRIOR_SCREENING_REL).exists(), "no prepared Step 3 file was written")
+    finally:
+        _done(project_dir)
+
+
 def test_killed_orchestrator_is_put_back_on_the_next_open():
-    """The orchestrator dies inside the launch: the next open restores MC byte for byte."""
+    """The orchestrator dies after acceptance, before the spawn: the next open restores MC byte for byte."""
     client, project_dir = make_project()
     try:
         path = Path(project_dir, "project.json")
@@ -929,9 +1092,9 @@ def test_accepted_start_whose_record_cannot_be_removed():
         """Fail as a folder remounted read only does."""
         raise OSError(30, "Read-only file system")
 
-    def accept(*args, **kwargs):
+    def accept(step, *args, **kwargs):
         """Accept the launch the way run_cli_stage does."""
-        return {"pid": ACCEPTED_PID}
+        return _accept_like_runner(step, ACCEPTED_PID)
     for broken in (("end_settings_change",), ("end_settings_change", "accept_settings_change")):
         what = " and ".join(broken)
         client, project_dir = make_project()
@@ -1030,7 +1193,7 @@ def test_rollback_record_rules():
               f"a Start beside a leftover record is judged on its own (got {r.status_code} {r.get_json()})")
         after = tree_digest(project_dir)
         moved = sorted(k for k in set(before) | set(after)
-                       if before.get(k) != after.get(k) and k not in STAGE_PREPARED_FILES)
+                       if before.get(k) != after.get(k))
         check(not moved and revision() == rev, f"and the refusal wrote nothing ({moved})")
         for bad in ((None, {}), ("text", {}), (previous, "settings"), (previous, None)):
             try:
@@ -1147,6 +1310,627 @@ def test_refused_refine_seeding_keeps_its_settings():
         check(appmod.step4loop_cfg == prior, f"the seeding settings are unchanged ({appmod.step4loop_cfg})")
     finally:
         appmod.step4loop_cfg = {}
+        _done(project_dir)
+
+
+# ── every pre-launch refusal is decided before project.json is written ─────
+
+def _gpu_refused(*args, **kwargs):
+    """What the GPU right-of-way gate answers while a higher tier holds the cards."""
+    return {"decision": "refused", "message": "A Metashape run holds every card."}
+
+
+def test_gpu_gate_refusal_is_decided_before_any_write():
+    """Point fetch (a GPU stage) refused by the GPU gate: project.json is never written."""
+    import stage_runner
+    client, project_dir = make_project()
+    real_check = stage_runner.gpu_claim.check
+    try:
+        before, rev = tree_digest(project_dir), revision()
+        stage_runner.gpu_claim.check = _gpu_refused
+        try:
+            with _WriteWatch(project_dir) as watch:
+                r = client.post("/api/step/4/run",
+                                json={"_revision": rev, "config": {"review_batch_size": "20"}})
+        finally:
+            stage_runner.gpu_claim.check = real_check
+        body = r.get_json() or {}
+        check(r.status_code == appmod.HTTP_CONFLICT and body.get(stage_runner.GPU_REFUSED_KEY),
+              f"the GPU gate refuses (got {r.status_code} {body})")
+        check(body.get("settings_saved") is False, f"nothing was saved ({body})")
+        watch.assert_never_written("GPU gate refusal")
+        assert_unchanged(client, project_dir, before, rev, "GPU gate refusal")
+    finally:
+        stage_runner.gpu_claim.check = real_check
+        _done(project_dir)
+
+
+def test_runner_busy_refusal_is_decided_before_any_write():
+    """The runner finds the step's process alive after the in-memory checks passed: nothing is written."""
+    client, project_dir = make_project()
+    real_is_running = appmod.runner.is_running
+    try:
+        before, rev = tree_digest(project_dir), revision()
+        appmod.runner.processes[3] = _FakeProcess()
+        appmod.runner.is_running = lambda step: False  # the in-memory probe misses it
+        try:
+            with _WriteWatch(project_dir) as watch:
+                r = _start_with_new_labels(client)
+        finally:
+            appmod.runner.is_running = real_is_running
+        body = r.get_json() or {}
+        check(r.status_code == appmod.HTTP_CONFLICT and body.get("busy"),
+              f"the runner refuses as busy (got {r.status_code} {body})")
+        check(body.get("settings_saved") is False, f"nothing was saved ({body})")
+        watch.assert_never_written("runner busy refusal")
+        assert_unchanged(client, project_dir, before, rev, "runner busy refusal")
+    finally:
+        appmod.runner.is_running = real_is_running
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+def test_each_steps_own_precondition_refusal_writes_nothing():
+    """Train, Evaluate and Inference refuse on their own checks: project.json is never written."""
+    cases = ((6, {"task": "not-a-task"}, appmod.HTTP_BAD_REQUEST),
+             (7, {"run_dir": ""}, appmod.HTTP_BAD_REQUEST),
+             (8, {"run_dir": ""}, None),
+             (3, {"target_species": REQUESTED_LABELS}, appmod.HTTP_BAD_REQUEST))
+    for step, config, status in cases:
+        client, project_dir = make_project()
+        try:
+            before, rev = tree_digest(project_dir), revision()
+            with _WriteWatch(project_dir) as watch:
+                r = _with_runner(_RefusingRunner(), lambda: client.post(
+                    f"/api/step/{step}/run", json={"_revision": rev, "config": config}))
+            body = r.get_json() or {}
+            check(r.status_code >= 400 and (status is None or r.status_code == status),
+                  f"step {step}: refused (got {r.status_code} {body})")
+            check(body.get("settings_saved") is False, f"step {step}: nothing was saved ({body})")
+            watch.assert_never_written(f"step {step} precondition refusal")
+            assert_unchanged(client, project_dir, before, rev, f"step {step} precondition refusal")
+        finally:
+            _done(project_dir)
+
+
+# ── Choose Images: the prepared prior_screening_input.json ────────────────
+
+PRIOR_SCREENING_EARLIER = b'{\n  "IMG_earlier": [\n    "MC"\n  ]\n}'
+
+
+def _screened(*args, **kwargs):
+    """A screening matrix that names one frame screened elsewhere."""
+    return {"IMG_x": ["PA"]}
+
+
+def _with_screening(body):
+    """Run body() with the screening matrix answering _screened."""
+    real = appmod._screening.screened_by_stem
+    appmod._screening.screened_by_stem = _screened
+    try:
+        return body()
+    finally:
+        appmod._screening.screened_by_stem = real
+
+
+def _prior_file(project_dir, present):
+    """Make Step 3's prepared file present with earlier bytes, or absent; its path."""
+    path = Path(project_dir, PRIOR_SCREENING_REL)
+    if present:
+        path.write_bytes(PRIOR_SCREENING_EARLIER)
+    elif path.exists():
+        path.unlink()
+    return path
+
+
+def test_refused_choose_images_leaves_prior_screening_input_as_it_was():
+    """Choose Images refused, with the prepared file absent and then present: it stays absent or byte for byte."""
+    for present in (False, True):
+        client, project_dir = make_project()
+        try:
+            path = _prior_file(project_dir, present)
+            stamp = (path.stat().st_ino, path.stat().st_mtime_ns) if present else None
+            before, rev = tree_digest(project_dir), revision()
+            r = _with_screening(lambda: _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client)))
+            what = f"prepared file {'present' if present else 'absent'}"
+            check(r.status_code == 400, f"{what}: refused (got {r.status_code} {r.get_json()})")
+            if present:
+                check(path.read_bytes() == PRIOR_SCREENING_EARLIER, f"{what}: the bytes are unchanged")
+                check((path.stat().st_ino, path.stat().st_mtime_ns) == stamp, f"{what}: never rewritten")
+            else:
+                check(not path.exists(), f"{what}: the file was not added")
+            assert_unchanged(client, project_dir, before, rev, what)
+        finally:
+            _done(project_dir)
+
+
+def test_bare_choose_images_start_refused_leaves_prior_screening_input():
+    """A Start with no settings refused by the stage leaves the prepared file absent."""
+    client, project_dir = make_project()
+    try:
+        path = _prior_file(project_dir, False)
+        r = _with_screening(lambda: _with_runner(_RefusingRunner(), lambda: client.post("/api/step/3/run")))
+        check(r.status_code == 400, f"refused (got {r.status_code} {r.get_json()})")
+        check(not path.exists(), "the file was not added")
+    finally:
+        _done(project_dir)
+
+
+def test_accepted_choose_images_writes_settings_and_file_before_the_spawn():
+    """An accepted Start writes PA and the prepared file before its process is spawned."""
+    client, project_dir = make_project()
+    seen = {}
+
+    def spawn(*args, **kwargs):
+        """Record what is on disk at the moment of the spawn."""
+        seen["labels"] = json.loads(Path(project_dir, "project.json").read_text())[
+            "steps"]["3"]["config"]["target_species"]
+        prior = Path(project_dir, PRIOR_SCREENING_REL)
+        seen["prior"] = json.loads(prior.read_text()) if prior.exists() else None
+        return _FakeProcess()
+    try:
+        r = _with_screening(lambda: _with_popen(spawn, lambda: _start_with_new_labels(client)))
+        check(r.status_code == 200, f"accepted (got {r.status_code} {r.get_json()})")
+        check(seen.get("labels") == REQUESTED_LABELS, f"PA was on disk at the spawn ({seen})")
+        check(seen.get("prior") == {"IMG_x": ["PA"]}, f"the prepared file was on disk at the spawn ({seen})")
+        check(not pm.rollback_record_paths(project_dir), "the record is removed once accepted")
+    finally:
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+def test_spawn_that_raises_after_acceptance_is_rolled_back():
+    """Accepted, then the spawn raises: project.json and the prepared file are put back byte for byte."""
+    for present in (False, True):
+        client, project_dir = make_project()
+        seen = {}
+
+        def broken_spawn(*args, **kwargs):
+            """Record what acceptance wrote, then fail as a missing interpreter does."""
+            seen["labels"] = json.loads(Path(project_dir, "project.json").read_text())[
+                "steps"]["3"]["config"]["target_species"]
+            raise FileNotFoundError(2, "No such file or directory", "python3")
+        try:
+            path = _prior_file(project_dir, present)
+            before, rev = tree_digest(project_dir), revision()
+            r = _with_screening(lambda: _with_popen(broken_spawn, lambda: _start_with_new_labels(client)))
+            what = f"spawn raises, prepared file {'present' if present else 'absent'}"
+            _check_refused_and_unchanged(client, project_dir, before, rev, r, what, appmod.HTTP_SERVER_ERROR)
+            check(seen.get("labels") == REQUESTED_LABELS, f"{what}: acceptance had written PA ({seen})")
+            if present:
+                check(path.read_bytes() == PRIOR_SCREENING_EARLIER, f"{what}: earlier bytes back")
+            else:
+                check(not path.exists(), f"{what}: the added file is removed")
+        finally:
+            _done(project_dir)
+
+
+def test_acceptance_write_that_fails_spawns_nothing():
+    """The settings write at acceptance fails: nothing is spawned, 409, and nothing changes."""
+    client, project_dir = make_project()
+    real_replace = pm.os.replace
+    spawned = []
+
+    def broken(src, dst):
+        """A rename that fails as a full disk does."""
+        raise OSError(28, "No space left on device")
+    try:
+        path = _prior_file(project_dir, False)
+        before, rev = tree_digest(project_dir), revision()
+        pm.os.replace = broken
+        try:
+            r = _with_screening(lambda: _with_popen(lambda *a, **k: spawned.append(a) or _FakeProcess(),
+                                                    lambda: _start_with_new_labels(client)))
+        finally:
+            pm.os.replace = real_replace
+        _check_refused_and_unchanged(client, project_dir, before, rev, r, "acceptance write fails",
+                                     appmod.HTTP_CONFLICT)
+        check(not spawned, "no process was spawned")
+        check(not path.exists(), "the prepared file was not written")
+    finally:
+        pm.os.replace = real_replace
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+def test_two_starts_at_once():
+    """Two Starts from one revision at the same moment: one is saved and runs, the other writes nothing."""
+    client, project_dir = make_project()
+    rev = revision()
+    gate = threading.Barrier(2)
+    answers = {}
+    records = []
+    real_begin = pm.begin_settings_change
+
+    def counted_begin(*args, **kwargs):
+        """Count every rollback record a Start writes."""
+        records.append(args[2])
+        return real_begin(*args, **kwargs)
+
+    def press(labels):
+        """Press Start with labels from a second window."""
+        other = client.application.test_client()
+        gate.wait()
+        r = other.post("/api/step/3/run", json={"_revision": rev, "config": {"target_species": labels}})
+        answers[labels] = (r.status_code, r.get_json() or {})
+    try:
+        pm.begin_settings_change = counted_begin
+        subprocess.Popen = lambda *a, **k: _FakeProcess()
+        threads = [threading.Thread(target=press, args=(labels,)) for labels in ("PA", "SS")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        subprocess.Popen = _NO_POPEN
+        statuses = sorted(code for code, _ in answers.values())
+        check(statuses == [200, appmod.HTTP_CONFLICT], f"one is accepted, one refused ({answers})")
+        winner = next(k for k, (code, _) in answers.items() if code == 200)
+        loser = next(k for k, (code, _) in answers.items() if code != 200)
+        check(answers[loser][1].get("settings_saved") is False, f"the refused one saved nothing ({answers})")
+        on_disk = json.loads(Path(project_dir, "project.json").read_text())
+        check(on_disk["steps"]["3"]["config"]["target_species"] == winner, f"the winner's labels are saved ({on_disk['steps']['3']['config']})")
+        check(len(records) == 1, f"only the accepted Start wrote a rollback record ({records})")
+        check(not pm.rollback_record_paths(project_dir), "no record is left")
+    finally:
+        subprocess.Popen = _NO_POPEN
+        pm.begin_settings_change = real_begin
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+def test_runner_acceptance_hook_refuses_the_spawn():
+    """StageRunner asks before_spawn after its own checks: a refusal or a raise spawns nothing."""
+    import stage_runner
+    spawned = []
+    fresh = stage_runner.StageRunner()
+    fresh.gpu_stages = {"8": "vega"}
+    real_check, real_claim = stage_runner.gpu_claim.check, stage_runner.gpu_claim.claim
+
+    def raises(step):
+        """A hook that fails outright."""
+        raise OSError(28, "No space left on device")
+    try:
+        stage_runner.gpu_claim.check = lambda *a, **k: {"decision": "granted"}
+        stage_runner.gpu_claim.claim = lambda *a, **k: {"decision": "unregistered"}
+        subprocess.Popen = lambda *a, **k: spawned.append(a) or _FakeProcess()
+        for hook, what in ((lambda step: {"error": "not now", "http_status": 409}, "refuses"),
+                           (raises, "raises")):
+            fresh.before_spawn = hook
+            r = fresh.run_cli_stage(8, ["python3", "x.py"], cwd=_TMP_ROOT)
+            check("error" in r and not spawned, f"a hook that {what} spawns nothing ({r}, {spawned})")
+            check(8 not in fresh._gpu_answers, f"a hook that {what} drops the GPU answer")
+            r = fresh.run_flask_stage(8, ["python3", "x.py"], 5999, cwd=_TMP_ROOT)
+            check("error" in r and not spawned and 8 not in fresh.ports,
+                  f"a Flask stage whose hook {what} spawns nothing ({r})")
+        fresh.before_spawn = None
+        r = fresh.run_cli_stage(8, ["python3", "x.py"], cwd=_TMP_ROOT)
+        check(r.get("pid") == 4242 and len(spawned) == 1, f"no hook: the stage spawns ({r})")
+    finally:
+        fresh.processes.clear()  # its atexit kill_all must find no stand-in process
+        stage_runner.gpu_claim.check, stage_runner.gpu_claim.claim = real_check, real_claim
+        subprocess.Popen = _NO_POPEN
+
+
+# ── Evaluate and Inference: the output folder is made only at acceptance ──
+
+def tree_entries(root):
+    """Every folder and file under root, as relative paths (a refusal adds none)."""
+    return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+
+def _evaluate_fixture(project_dir):
+    """A trained run of the project's own and its dataset; the run's folder."""
+    step6 = Path(appmod.current_project["steps"]["6"]["dir"])
+    run_dir = step6 / "runs" / "r1"
+    (run_dir / "weights").mkdir(parents=True)
+    (run_dir / "weights" / "best.pt").write_bytes(b"weights")
+    (step6 / "dataset").mkdir()
+    return str(run_dir)
+
+
+def _with_step8_python(body):
+    """Run body() with Inference's interpreter set to one that exists."""
+    real = appmod.PYTHON_PATHS.get(8)
+    appmod.PYTHON_PATHS[8] = sys.executable
+    try:
+        return body()
+    finally:
+        if real is None:
+            appmod.PYTHON_PATHS.pop(8, None)
+        else:
+            appmod.PYTHON_PATHS[8] = real
+
+
+def _with_gpu_answer(answer, body):
+    """Run body() with the GPU right-of-way gate answering answer."""
+    import stage_runner
+    real = stage_runner.gpu_claim.check
+    stage_runner.gpu_claim.check = lambda *a, **k: answer
+    try:
+        return body()
+    finally:
+        stage_runner.gpu_claim.check = real
+
+
+def test_refused_evaluate_and_inference_make_no_output_folder():
+    """Evaluate and Inference refused after their own checks or at the GPU gate: no folder, no file, no write."""
+    granted_gate = {"decision": "granted"}
+    refused_gate = {"decision": "refused", "message": "A Metashape run holds every card."}
+    cases = (("evaluate, bad image size", 7, lambda run, src: {"run_dir": run, "imgsz": "abc"},
+              granted_gate, appmod.HTTP_BAD_REQUEST),
+             ("evaluate, GPU gate", 7, lambda run, src: {"run_dir": run}, refused_gate, appmod.HTTP_CONFLICT),
+             ("inference, no source folder", 8, lambda run, src: {"run_dir": run, "source_type": "dir"},
+              granted_gate, appmod.HTTP_SERVER_ERROR),
+             ("inference, GPU gate", 8, lambda run, src: {"run_dir": run, "source_type": "dir", "source_dir": src},
+              refused_gate, appmod.HTTP_CONFLICT))
+    for what, step, config, gate, status in cases:
+        client, project_dir = make_project()
+        try:
+            run_dir = _evaluate_fixture(project_dir)
+            entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+            with _WriteWatch(project_dir) as watch:
+                r = _with_gpu_answer(gate, lambda: _with_step8_python(lambda: client.post(
+                    f"/api/step/{step}/run",
+                    json={"_revision": rev, "config": config(run_dir, project_dir)})))
+            body = r.get_json() or {}
+            check(r.status_code == status, f"{what}: refused with {status} (got {r.status_code} {body})")
+            check(body.get("settings_saved") is False, f"{what}: nothing was saved ({body})")
+            check(tree_entries(project_dir) == entries,
+                  f"{what}: folders added {sorted(set(tree_entries(project_dir)) - set(entries))}")
+            watch.assert_never_written(what)
+            assert_unchanged(client, project_dir, before, rev, what)
+        finally:
+            appmod.runner.processes.pop(step, None)
+            _done(project_dir)
+
+
+def test_inference_spawn_that_raises_removes_the_folder_it_made():
+    """Inference accepted, then the spawn raises: the output folder it made is gone, the project as it was."""
+    client, project_dir = make_project()
+    seen = {}
+
+    def broken_spawn(*args, **kwargs):
+        """Record the folders at the spawn, then fail as a missing interpreter does."""
+        seen["entries"] = tree_entries(project_dir)
+        raise FileNotFoundError(2, "No such file or directory", "python3")
+    try:
+        run_dir = _evaluate_fixture(project_dir)
+        entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+        config = {"run_dir": run_dir, "source_type": "dir", "source_dir": project_dir}
+        r = _with_gpu_answer({"decision": "granted"}, lambda: _with_step8_python(lambda: _with_popen(
+            broken_spawn, lambda: client.post("/api/step/8/run", json={"_revision": rev, "config": config}))))
+        _check_refused_and_unchanged(client, project_dir, before, rev, r, "inference spawn raises",
+                                     appmod.HTTP_SERVER_ERROR)
+        made = sorted(set(seen.get("entries", [])) - set(entries))
+        check(any(m.startswith("step8_") and "infer_" in m for m in made),
+              f"the output folder existed at the spawn ({made})")
+        check(tree_entries(project_dir) == entries,
+              f"the folder is removed ({sorted(set(tree_entries(project_dir)) - set(entries))})")
+    finally:
+        appmod.runner.processes.pop(8, None)
+        _done(project_dir)
+
+
+# ── a Start with no settings: refused, it writes nothing either ───────────
+
+def test_bare_start_refusals_write_nothing():
+    """Starts with no settings, as the Coral Intel driver sends them, refused three ways: nothing written."""
+    import stage_runner
+    cases = ("point fetch at the GPU gate", "choose images by its stage", "choose images as busy")
+    for what in cases:
+        client, project_dir = make_project()
+        real_check, real_is_running = stage_runner.gpu_claim.check, appmod.runner.is_running
+        try:
+            entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+            with _WriteWatch(project_dir) as watch:
+                if what.startswith("point fetch"):
+                    stage_runner.gpu_claim.check = _gpu_refused
+                    r = client.post("/api/step/4/run", json={"_revision": rev})
+                elif what.endswith("stage"):
+                    r = _with_screening(lambda: _with_runner(_RefusingRunner(), lambda: client.post(
+                        "/api/step/3/run", json={"_revision": rev})))
+                else:
+                    appmod.runner.processes[3] = _FakeProcess()
+                    appmod.runner.is_running = lambda step: False
+                    r = _with_screening(lambda: client.post("/api/step/3/run"))
+            check(r.status_code >= 400, f"{what}: refused (got {r.status_code} {r.get_json()})")
+            watch.assert_never_written(what)
+            check(tree_entries(project_dir) == entries, f"{what}: folders or files added")
+            assert_unchanged(client, project_dir, before, rev, what)
+        finally:
+            stage_runner.gpu_claim.check, appmod.runner.is_running = real_check, real_is_running
+            appmod.runner.processes.pop(3, None)
+            _done(project_dir)
+
+
+def test_accepted_bare_start_records_its_launch():
+    """A Start with no settings that is accepted still records its launch stamp, before the spawn."""
+    client, project_dir = make_project(step_status="pending")
+    seen = {}
+
+    def accept(step, cmd, cwd=None, env_extra=None):
+        """Accept like the runner, then read what is on disk at the spawn."""
+        refusal = _accept_like_runner(step)
+        seen["status"] = json.loads(Path(project_dir, "project.json").read_text())["steps"]["3"]["status"]
+        return refusal
+    try:
+        r = _with_runner(accept, lambda: client.post("/api/step/3/run", json={"_revision": revision()}))
+        check(r.status_code == 200, f"accepted (got {r.status_code} {r.get_json()})")
+        check(seen.get("status") == "running", f"the launch stamp was on disk at the spawn ({seen})")
+        check(not pm.rollback_record_paths(project_dir), "the record is removed")
+    finally:
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+# ── a stop after acceptance: the reopen undoes every prepared change ──────
+
+def _recover_after_kill(project_dir, mode, what):
+    """Run the killed child, check its record, then recover as a reopen does."""
+    _run_killed_child(project_dir, mode)
+    records = pm.rollback_record_paths(project_dir)
+    check(len(records) == 1, f"{what}: one record survived the kill ({records})")
+    pm._ACTIVE_CHANGES.clear()
+    check(pm.recover_settings_change(project_dir) == pm.RECOVERY_RESTORED, f"{what}: the reopen restores")
+    check(not pm.rollback_record_paths(project_dir), f"{what}: the record is removed")
+
+
+def test_stop_after_acceptance_undoes_the_prepared_file():
+    """Killed after the prior screening file is written, or before: the reopen puts it back, absent or byte for byte."""
+    for mode in (KILL_PREPARED_FILE, KILL_BEFORE_FILE_WRITE):
+        for present in (False, True):
+            client, project_dir = make_project()
+            what = f"{mode}, file {'present' if present else 'absent'}"
+            try:
+                path = _prior_file(project_dir, present)
+                entries, before = tree_entries(project_dir), tree_digest(project_dir)
+                _recover_after_kill(project_dir, mode, what)
+                check(tree_entries(project_dir) == entries,
+                      f"{what}: entries differ {sorted(set(tree_entries(project_dir)) ^ set(entries))}")
+                after = tree_digest(project_dir)
+                check(after == before, f"{what}: files differ {sorted(k for k in before if before[k] != after.get(k))}")
+                if present:
+                    check(path.read_bytes() == PRIOR_SCREENING_EARLIER, f"{what}: the earlier bytes are back")
+            finally:
+                pm._ACTIVE_CHANGES.clear()
+                _done(project_dir)
+
+
+def test_stop_after_acceptance_removes_the_output_folder():
+    """Inference killed after its output folder is made: the reopen removes the folder and puts project.json back."""
+    client, project_dir = make_project()
+    try:
+        _evaluate_fixture(project_dir)
+        entries, before = tree_entries(project_dir), tree_digest(project_dir)
+        _recover_after_kill(project_dir, KILL_PREPARED_FOLDER, "inference folder")
+        check(tree_entries(project_dir) == entries,
+              f"the folder is gone ({sorted(set(tree_entries(project_dir)) ^ set(entries))})")
+        check(tree_digest(project_dir) == before, "every file is as before")
+    finally:
+        pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+# ── the undo of a box dataset swap, from every point a stop can leave ─────
+
+def _swap_fixture():
+    """A step folder with an earlier dataset and a staged build; (folder, final, staged, aside)."""
+    root = Path(tempfile.mkdtemp(dir=_TMP_ROOT))
+    final, staged, aside = root / "dataset", root / ".dataset_build_x", root / ".dataset_old_y"
+    for folder, names in ((final, ("a.jpg", "a.txt")), (staged, ("b.jpg", "b.txt"))):
+        (folder / "train").mkdir(parents=True)
+        for name in names:
+            (folder / "train" / name).write_bytes(name.encode() * 3)
+    return root, str(final), str(staged), str(aside)
+
+
+def _folder_state(root):
+    """Every folder and file under root: files by bytes and inode."""
+    out = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = str(path.relative_to(root))
+        out[rel] = (path.read_bytes(), path.stat().st_ino) if path.is_file() else "folder"
+    return out
+
+
+def test_dataset_swap_undo_from_every_stop():
+    """Each state a stop can leave mid swap is undone to the earlier dataset, the same files; twice is the same."""
+    def nothing_done(final, staged, aside):
+        """The stop came before the swap."""
+
+    def aside_made(final, staged, aside):
+        """The stop came after the aside folder was made."""
+        os.mkdir(aside)
+
+    def old_moved_aside(final, staged, aside):
+        """The stop came after the earlier dataset was moved aside."""
+        os.mkdir(aside)
+        os.rename(final, os.path.join(aside, "dataset"))
+
+    def swapped(final, staged, aside):
+        """The stop came after the build was moved in."""
+        old_moved_aside(final, staged, aside)
+        os.rename(staged, final)
+    for stop in (nothing_done, aside_made, old_moved_aside, swapped):
+        root, final, staged, aside = _swap_fixture()
+        try:
+            earlier = _folder_state(final)
+            entry = {"kind": "dataset", "final": final, "staged": staged, "aside": aside, "had_previous": True}
+            stop(final, staged, aside)
+            for attempt in (1, 2):
+                errors = pm.undo_prepared_changes([entry])
+                check(not errors, f"{stop.__name__}, attempt {attempt}: no error ({errors})")
+                check(_folder_state(final) == earlier, f"{stop.__name__}, attempt {attempt}: the earlier dataset is back")
+                check(sorted(os.listdir(root)) == ["dataset"], f"{stop.__name__}: nothing else is left ({os.listdir(root)})")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_dataset_swap_undo_with_no_earlier_dataset():
+    """No earlier dataset: before or after the build moved in, the undo leaves no dataset and no build."""
+    for moved in (False, True):
+        root, final, staged, aside = _swap_fixture()
+        try:
+            shutil.rmtree(final)
+            if moved:
+                os.rename(staged, final)
+            entry = {"kind": "dataset", "final": final, "staged": staged, "aside": aside, "had_previous": False}
+            for attempt in (1, 2):
+                check(not pm.undo_prepared_changes([entry]), f"moved {moved}, attempt {attempt}: no error")
+                check(not os.listdir(root), f"moved {moved}: the folder is empty again ({os.listdir(root)})")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_dataset_swap_undo_whose_build_removal_fails_keeps_the_dataset():
+    """The unused build cannot be removed: the earlier dataset is still back in place, the build left as a stray folder."""
+    root, final, staged, aside = _swap_fixture()
+    real_rmtree = pm.shutil.rmtree
+
+    def busy(path, *args, **kwargs):
+        """Fail as a busy file does."""
+        raise OSError(16, "Device or resource busy", str(path))
+    try:
+        earlier = _folder_state(final)
+        os.mkdir(aside)
+        os.rename(final, os.path.join(aside, "dataset"))
+        os.rename(staged, final)
+        pm.shutil.rmtree = busy
+        try:
+            errors = pm.undo_prepared_changes([{"kind": "dataset", "final": final, "staged": staged,
+                                                "aside": aside, "had_previous": True}])
+        finally:
+            pm.shutil.rmtree = real_rmtree
+        check(errors and "busy" in errors[0], f"the failed removal is reported ({errors})")
+        check(_folder_state(final) == earlier, "the earlier dataset is in place, the same files")
+        check(os.path.isdir(staged), "the unused build is left beside it, never in its place")
+    finally:
+        pm.shutil.rmtree = real_rmtree
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_spawn_marks_the_record_accepted_at_once():
+    """The moment the process exists, the Start's record is marked accepted, so a stop then undoes nothing."""
+    client, project_dir = make_project()
+    seen = {}
+    real_claim = appmod.runner._gpu_claim_after_spawn
+
+    def after_spawn(step, pid):
+        """Read the records right after the spawn, as a stop there would leave them."""
+        seen["records"] = [os.path.basename(p) for p in pm.rollback_record_paths(project_dir)]
+        return real_claim(step, pid)
+    try:
+        appmod.runner._gpu_claim_after_spawn = after_spawn
+        r = _with_screening(lambda: _with_popen(lambda *a, **k: _FakeProcess(),
+                                                lambda: _start_with_new_labels(client)))
+        check(r.status_code == 200, f"accepted (got {r.status_code} {r.get_json()})")
+        records = seen.get("records") or []
+        check(len(records) == 1 and records[0].endswith(pm.ROLLBACK_ACCEPTED_SUFFIX),
+              f"the record was marked accepted at the spawn ({records})")
+        check(not pm.rollback_record_paths(project_dir), "and removed once the Start was answered")
+    finally:
+        appmod.runner._gpu_claim_after_spawn = real_claim
+        appmod.runner.processes.pop(3, None)
         _done(project_dir)
 
 

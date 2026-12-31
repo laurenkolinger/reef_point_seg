@@ -517,7 +517,11 @@ def test_image_falls_back_to_the_pointer_without_run_dir():
 # ---------------------------------------------------------------------------
 
 def _evaluate(client, config):
-    """PUT the Step 7 config, POST the run with the runner stubbed; (response, argv)."""
+    """PUT the Step 7 config, POST the run with the runner stubbed; (response, argv).
+
+    The save checks what Evaluate checks, so a save it refuses is the answer
+    and nothing is pressed.
+    """
     captured = {}
     real = appmod.runner.run_cli_stage
 
@@ -528,7 +532,8 @@ def _evaluate(client, config):
     appmod.runner.run_cli_stage = _fake
     try:
         r = client.put("/api/project/config/7", json=config)
-        check(r.status_code == 200, f"config PUT failed: {r.get_json()}")
+        if r.status_code != 200:
+            return r, []
         return client.post("/api/step/7/run"), captured.get("cmd") or []
     finally:
         appmod.runner.run_cli_stage = real

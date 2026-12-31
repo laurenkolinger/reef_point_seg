@@ -70,6 +70,7 @@ import random
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -432,9 +433,42 @@ def _swap_into_place(tmp_dir: str, final: str) -> None:
     moved to <parent of final>/_superseded/<stamp>/ instead (see
     _retire_previous_dataset).
     """
+    retire_previous_dataset(swap_in_staged_dataset(tmp_dir, final), final)
+
+
+def aside_folder_for(final: str) -> str:
+    """A fresh, unused path beside ``final`` for its previous dataset during a swap.
+
+    Named with _OLD_DIR_PREFIX, the time in nanoseconds and the process id,
+    so a caller can record where the previous dataset will go before the
+    swap moves it there. Nothing is made.
+    """
+    parent = os.path.dirname(os.path.abspath(final)) or "."
+    return os.path.join(parent, f"{_OLD_DIR_PREFIX}{time.time_ns()}_{os.getpid()}")
+
+
+def swap_in_staged_dataset(tmp_dir: str, final: str, aside: str = "") -> str:
+    """Move a staged build into ``final``, keeping the previous dataset whole aside.
+
+    The first half of a swap: the previous dataset at ``final`` (if any) is
+    renamed into a .dataset_old_ folder beside it (``aside`` when given, made
+    here; a fresh one otherwise), then the build is renamed into ``final``.
+    Nothing is copied or removed, so the earlier folder can be put back
+    exactly (the same files, the same inodes; project_manager's
+    undo_prepared_changes does) and retire_previous_dataset can retire it.
+    Parameters: tmp_dir, the staged build (stage_detect_dataset); final, the
+    dataset folder; aside, the folder for the previous dataset
+    (aside_folder_for). Returns the folder holding the previous dataset, or
+    "" when there was none. Raises OSError naming the paths when a rename
+    fails; the previous dataset is then put back.
+    """
     old_dir = ""
     if os.path.isdir(final):
-        old_dir = _make_build_dir(final, _OLD_DIR_PREFIX)
+        if aside:
+            os.mkdir(aside)
+            old_dir = aside
+        else:
+            old_dir = _make_build_dir(final, _OLD_DIR_PREFIX)
         try:
             os.rename(final, os.path.join(old_dir, "dataset"))
         except OSError as e:
@@ -449,6 +483,17 @@ def _swap_into_place(tmp_dir: str, final: str) -> None:
         os.rename(tmp_dir, final)
     except OSError as e:
         raise _rollback_after_failed_swap(e, tmp_dir, final, old_dir) from e
+    return old_dir
+
+
+def retire_previous_dataset(old_dir: str, final: str) -> None:
+    """The second half of a swap: retire the previous dataset kept at ``old_dir``.
+
+    Parameters: old_dir, what swap_in_staged_dataset returned ("" is a
+    no-op); final, the dataset folder now holding the new build. Returns
+    None. Raises OSError naming the folder when it cannot be retired (it
+    stays beside the new dataset for Lauren to delete by hand).
+    """
     if not old_dir:
         return
     try:
@@ -457,6 +502,16 @@ def _swap_into_place(tmp_dir: str, final: str) -> None:
         raise type(e)(f"the new dataset is in place at {final}, but its previous copy could "
                       f"not be removed from {old_dir}: {e.strerror or e}; delete that folder "
                       "by hand") from e
+
+
+def discard_staged_dataset(tmp_dir: str) -> None:
+    """Remove a staged build that never went into place (its launch was refused).
+
+    Parameters: tmp_dir, what stage_detect_dataset returned. Returns None.
+    The staged dataset it was built from is not touched.
+    """
+    if tmp_dir and os.path.isdir(tmp_dir) and not os.path.islink(tmp_dir):
+        shutil.rmtree(tmp_dir)
 
 
 def _retire_previous_dataset(old_dir: str, final: str) -> None:
@@ -964,9 +1019,32 @@ def refuse_pins_for_absent_images(pins: Mapping, names: Iterable[str], pins_path
 def build_detect_dataset(source_dir: str, dataset_dir: str, seed_name: str,
                          valid_frac: float = DEFAULT_VALID_FRAC,
                          test_frac: float = DEFAULT_TEST_FRAC) -> dict:
-    """Build <dataset_dir>/ (train/valid/test, data.yaml, test.yaml,
-    split_manifest.json) from a staged detection dataset and return the
-    manifest that was written.
+    """Build <dataset_dir>/ in place: stage_detect_dataset, then the swap into place.
+
+    Parameters, pins, the manifest and every refusal are those of
+    stage_detect_dataset; the swap (swap_in_staged_dataset, then
+    retire_previous_dataset) can raise OSError as well. Returns the manifest
+    that was written.
+    """
+    tmp_dir, summary = stage_detect_dataset(source_dir, dataset_dir, seed_name,
+                                            valid_frac=valid_frac, test_frac=test_frac)
+    try:
+        _swap_into_place(tmp_dir, os.path.abspath(dataset_dir))
+        tmp_dir = ""
+    finally:
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return summary
+
+
+def stage_detect_dataset(source_dir: str, dataset_dir: str, seed_name: str,
+                         valid_frac: float = DEFAULT_VALID_FRAC,
+                         test_frac: float = DEFAULT_TEST_FRAC) -> "tuple[str, dict]":
+    """Build the split for <dataset_dir>/ (train/valid/test, data.yaml, test.yaml,
+    split_manifest.json) from a staged detection dataset in a build folder
+    beside it, leaving <dataset_dir> untouched, and return (build folder,
+    manifest). swap_in_staged_dataset puts the build in place;
+    discard_staged_dataset removes it.
 
     Parameters: source_dir, the staged dataset (images/ beside labels/ or
     labels_localized/, with classes.txt or data.yaml for the class names);
@@ -1103,16 +1181,16 @@ def build_detect_dataset(source_dir: str, dataset_dir: str, seed_name: str,
         "pins": pins,
     }
     tmp_dir = _make_build_dir(final, _BUILD_DIR_PREFIX)
+    staged = ""
     try:
         _place_pairs(tmp_dir, pairs, pins)
         _write_yaml_pair(tmp_dir, _data_yaml_doc(final, source_dir))
         _write_json(os.path.join(tmp_dir, "split_manifest.json"), summary)
-        _swap_into_place(tmp_dir, final)
-        tmp_dir = ""
+        staged, tmp_dir = tmp_dir, ""
     finally:
         if tmp_dir and os.path.isdir(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
-    return summary
+    return staged, summary
 
 
 # ── Split record: what a manifest says about its split ───────────────────
