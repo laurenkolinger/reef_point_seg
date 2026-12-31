@@ -1154,11 +1154,16 @@
           fmtN(j.n_images) + ' images, ' + fmtN(j.n_masks) + ' masks, '));
         el.compResult.appendChild(mk('span', {
           'class': 'term', tabindex: '0',
-          title: 'Negatives are images in the set with no mask for these labels. The model learns from them what the labels do not look like.'
+          title: 'Negatives are images a person reviewed and recorded every label of the set absent, signed and dated. The model learns from them what the labels do not look like.'
         }, fmtN(j.n_negatives) + ' negatives'));
-        if (j.skipped_review_only) {
-          el.compResult.appendChild(mk('div', { 'class': 'mx-cell-dim' },
-            fmtN(j.skipped_review_only) + ' image(s) skipped (pending review only).'));
+        // Images left out of the set, by reason: they stay in their
+        // annotator's queue until someone answers them.
+        if (j.left_out_heading) {
+          var left = mk('div', { 'class': 'mx-cell-dim' }, j.left_out_heading);
+          (j.left_out_lines || []).forEach(function (line) {
+            left.appendChild(mk('div', null, line));
+          });
+          el.compResult.appendChild(left);
         }
         var act = mk('span', { 'class': 'result-act' });
         var note = mk('span', { 'class': 'mx-cell-dim' });
