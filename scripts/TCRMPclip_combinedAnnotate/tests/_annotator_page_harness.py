@@ -19,7 +19,7 @@ top-level function can be lifted out verbatim and run against:
     held request fails as an abort when the caller's AbortController fires,
     as a browser's fetch does.
 
-Inputs: an app name ('combinedAnnotate' or 'editMasks') and a block of
+Inputs: an app name ('combinedAnnotate', 'editMasks' or 'segmentImages') and a block of
 scenario JavaScript. Outputs: the assembled harness text, and the node run's
 PASS/FAIL lines.
 
@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-APPS = ('combinedAnnotate', 'editMasks')
+APPS = ('combinedAnnotate', 'editMasks', 'segmentImages')
 NODE_CANDIDATES = ('node', '/usr/bin/node')
 NODE_TIMEOUT_S = 120
 
@@ -56,6 +56,8 @@ CONSTANT_FALLBACKS = {
     '_frameSendChain': "const _frameSendChain = new Map();",
     # A page that keeps no refused edit still runs the shared reset().
     'keptEdits': "let keptEdits = [];",
+    # A page with no per-mask write queue (segmentImages) still runs quiet().
+    '_maskWritesInFlight': "const _maskWritesInFlight = new Map();",
 }
 KEYDOWN_OPENER = "document.addEventListener('keydown', e => {"
 KEYDOWN_CLOSER = "});"
