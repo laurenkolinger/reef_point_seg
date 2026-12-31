@@ -170,10 +170,10 @@ def run(fn):
     import traceback
     try:
         fn()
-        _RESULTS.append((fn.__name__, True, ""))
+        _RESULTS.append((f"{fn.__name__} [{_PATH['now']}]", True, ""))
         print(f"  PASS {fn.__name__}")
     except Exception as e:
-        _RESULTS.append((fn.__name__, False, f"{e}\n{traceback.format_exc()}"))
+        _RESULTS.append((f"{fn.__name__} [{_PATH['now']}]", False, f"{e}\n{traceback.format_exc()}"))
         print(f"  FAIL {fn.__name__}: {e}")
 
 
@@ -290,12 +290,25 @@ def _close(fx):
     shutil.rmtree(fx["tmp"], ignore_errors=True)
 
 
+# The two ways a client starts Evaluate. The page sends the settings with
+# the Start; the Coral Intel driver saves them (PUT /api/project/config/7)
+# and then presses a Start with none. Every test runs on both paths.
+SAVE_THEN_START = "save-then-start"
+START_CARRIES = "start-carries-settings"
+_PATH = {"now": SAVE_THEN_START}
+
+
 def _evaluate(client, config, launch_result=None):
-    """Press Evaluate with the Step 7 config, as the page does, the stage runner captured.
+    """Press Evaluate with the Step 7 config on the path in force, the stage runner captured.
+
+    On SAVE_THEN_START the settings are saved first (PUT
+    /api/project/config/7), and a bare Start follows; a save that is refused
+    is the answer, and nothing is pressed. On START_CARRIES the Start
+    carries the settings.
 
     Parameters:
         client: the Flask test client.
-        config: the Step 7 config dict the Start carries.
+        config: the Step 7 config dict.
         launch_result: what the stage runner answers when the route hands it
             the command; None means a launch that started (a pid). Pass a
             busy result to model a press while the step's process is alive.
@@ -312,7 +325,12 @@ def _evaluate(client, config, launch_result=None):
 
     appmod.runner.run_cli_stage = _fake
     try:
-        return client.post("/api/step/7/run", json={"config": config}), captured.get("cmd") or []
+        if _PATH["now"] == START_CARRIES:
+            return client.post("/api/step/7/run", json={"config": config}), captured.get("cmd") or []
+        r = client.put("/api/project/config/7", json=config)
+        if r.status_code != 200:
+            return r, []
+        return client.post("/api/step/7/run"), captured.get("cmd") or []
     finally:
         appmod.runner.run_cli_stage = real
 
@@ -1317,9 +1335,8 @@ def test_a_launch_is_still_readable_when_its_own_project_comes_back():
         _close(fx)
 
 
-if __name__ == "__main__":
-    print("TASKS 9 + 11 -- Evaluate follows the run you picked, and only the "
-          "project's own evaluation is recorded as its work\n")
+def _run_every_test():
+    """Run the whole suite once, on the Evaluate path in force (_PATH)."""
     print("OWN RUN (regression guard):")
     run(test_own_run_command_and_pointers_are_unchanged)
     run(test_own_run_gets_no_foreign_warning)
@@ -1359,6 +1376,15 @@ if __name__ == "__main__":
     run(test_detector_family_note_still_appears_for_a_lab_run)
     print("END TO END:")
     run(test_the_report_card_finds_a_lab_runs_evaluation_where_it_was_written)
+
+
+if __name__ == "__main__":
+    print("TASKS 9 + 11 -- Evaluate follows the run you picked, and only the "
+          "project's own evaluation is recorded as its work\n")
+    for path in (SAVE_THEN_START, START_CARRIES):
+        _PATH["now"] = path
+        print(f"\n== Evaluate pressed by {path}")
+        _run_every_test()
 
     leftovers = [p for p in _FIXTURES if os.path.exists(p)]
     if leftovers:
