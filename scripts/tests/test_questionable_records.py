@@ -236,6 +236,15 @@ def decide_all(rows, overrides=None):
     return out
 
 
+def decide_to_build(rows, overrides=None):
+    """decide_all with the source, its integrity findings and its set members kept."""
+    out = decide_all(rows, overrides)
+    for r in out:
+        if r['kind'] in ('integrity', 'source', 'test_project_in_set'):
+            r['decision'] = 'keep'
+    return out
+
+
 # ---------------------------------------------------------------- list
 def test_list_finds_each_kind_with_evidence_and_a_proposal_only():
     root, _ = stand_in('a06_list_')
@@ -491,6 +500,53 @@ def test_apply_refuses_a_source_changed_since_it_was_listed():
     with open(os.path.join(gen, 'all_labels', 'K1.txt'), 'a') as fh:
         fh.write(PA + '\n')
     _refused(path, os.path.join(proj, 'step4test_combinedAnnotate'), os.path.join(d, 'release'), ['changed', 'list'])
+
+
+def _rewrite(path, rows):
+    """Write rows back over a decisions file as a spreadsheet would save them."""
+    with open(path, encoding='utf-8', newline='') as fh:
+        header = next(csv.reader(fh))
+    with open(path, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=header, lineterminator='\n', extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_a_decision_is_bound_to_its_image_label_and_kind():
+    """D1: a row whose image, label or kind was edited, or a sheet sorted on
+    some columns only, is refused naming the row; a whole-row sort builds."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_bound_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    for column, match, value in [('image', ('pending_mask', 'D1.jpg', ''), 'K1.jpg'),
+                                 ('label', ('unasked_label', 'U1.jpg', 'OFRA'), 'PA'),
+                                 ('kind', ('pending_mask', 'D1.jpg', ''), 'edited_after_export')]:
+        d = tmpdir('a06_bound_out_')
+        path = _write(decide_to_build(listed(root)), d)
+        rows = Q.read_decisions(path)
+        i = [n for n, r in enumerate(rows) if (r['kind'], r['image'], r['label']) == match][0]
+        rows[i][column] = value
+        _rewrite(path, rows)
+        _refused(path, src, os.path.join(d, 'release'), ['row', str(i + 2), rows[i]['record_id']])
+    d = tmpdir('a06_bound_out_')
+    path = _write(decide_to_build(listed(root)), d)
+    rows = Q.read_decisions(path)
+    check('content_key' in rows[0] and all(r['content_key'] for r in rows),
+          f"every listed row carries its content key: {sorted(rows[0])}")
+    ids = [r['record_id'] for r in rows]
+    moved = sorted(rows, key=lambda r: (r['image'], r['kind']), reverse=True)
+    _rewrite(path, [{**r, 'record_id': rid} for r, rid in zip(moved, ids)])
+    _refused(path, src, os.path.join(d, 'release'), ['row', 'record'])
+    whole = os.path.join(d, 'whole.csv')
+    shutil.copy(os.path.join(d, 'decisions.csv'), whole)
+    _rewrite(whole, sorted(Q.read_decisions(_write(decide_to_build(listed(root)), d, 'again.csv')),
+                           key=lambda r: r['image'], reverse=True))
+    Q.apply_decisions(whole, src, os.path.join(d, 'sorted_release'))
+    Q.apply_decisions(os.path.join(d, 'again.csv'), src, os.path.join(d, 'plain_release'))
+    check(R.read_release(os.path.join(d, 'sorted_release'))['images']
+          == R.read_release(os.path.join(d, 'plain_release'))['images'],
+          "a sheet sorted with every column together builds the same release")
 
 
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
