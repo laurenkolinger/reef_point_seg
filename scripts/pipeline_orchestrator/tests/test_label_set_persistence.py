@@ -312,6 +312,11 @@ def _accept_like_runner(step, pid=4242):
     return refusal if refusal is not None else {"pid": pid}
 
 
+def _accept_like_runner_cli(step, cmd, cwd=None, env_extra=None):
+    """A stand-in for run_cli_stage / run_flask_stage that accepts like the real one."""
+    return _accept_like_runner(step)
+
+
 class _FakeProcess:
     """What a stubbed Popen hands back: a live process with no output streams."""
 
@@ -576,7 +581,7 @@ def test_write_error_keeps_file_and_memory():
         pm.os.replace = broken
         try:
             r = client.put("/api/project/config/3", json={"_revision": rev, "target_species": REQUESTED_LABELS})
-            r2 = _with_runner(_RefusingRunner(), lambda: client.post(
+            r2 = _with_runner(_accept_like_runner_cli, lambda: client.post(
                 "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
         finally:
             pm.os.replace = real_replace
@@ -678,10 +683,12 @@ def test_stale_save_never_overwrites_another_process():
         theirs = Path(project_dir, "project.json").read_bytes()
         r = client.put("/api/project/config/3", json={"_revision": rev, "target_species": REQUESTED_LABELS})
         check(r.status_code == 409, f"refused (got {r.status_code} {r.get_json()})")
-        r = _with_runner(_RefusingRunner(), lambda: client.post(
+        r = _with_runner(_accept_like_runner_cli, lambda: client.post(
             "/api/step/3/run", json={"_revision": rev, "config": {"target_species": REQUESTED_LABELS}}))
-        check(r.status_code == 409, f"Start refused (got {r.status_code} {r.get_json()})")
+        check(r.status_code == 409, f"Start refused at acceptance (got {r.status_code} {r.get_json()})")
+        check(r.get_json().get("settings_saved") is False, "the answer says nothing was saved")
         check(Path(project_dir, "project.json").read_bytes() == theirs, "the other process's bytes stay")
+        check(not pm.rollback_record_paths(project_dir), "no record is left")
     finally:
         _done(project_dir)
 
@@ -1550,6 +1557,38 @@ def test_two_starts_at_once():
         pm.begin_settings_change = real_begin
         appmod.runner.processes.pop(3, None)
         _done(project_dir)
+
+
+def test_runner_acceptance_hook_refuses_the_spawn():
+    """StageRunner asks before_spawn after its own checks: a refusal or a raise spawns nothing."""
+    import stage_runner
+    spawned = []
+    fresh = stage_runner.StageRunner()
+    fresh.gpu_stages = {"8": "vega"}
+    real_check, real_claim = stage_runner.gpu_claim.check, stage_runner.gpu_claim.claim
+
+    def raises(step):
+        """A hook that fails outright."""
+        raise OSError(28, "No space left on device")
+    try:
+        stage_runner.gpu_claim.check = lambda *a, **k: {"decision": "granted"}
+        stage_runner.gpu_claim.claim = lambda *a, **k: {"decision": "unregistered"}
+        subprocess.Popen = lambda *a, **k: spawned.append(a) or _FakeProcess()
+        for hook, what in ((lambda step: {"error": "not now", "http_status": 409}, "refuses"),
+                           (raises, "raises")):
+            fresh.before_spawn = hook
+            r = fresh.run_cli_stage(8, ["python3", "x.py"], cwd=_TMP_ROOT)
+            check("error" in r and not spawned, f"a hook that {what} spawns nothing ({r}, {spawned})")
+            check(8 not in fresh._gpu_answers, f"a hook that {what} drops the GPU answer")
+            r = fresh.run_flask_stage(8, ["python3", "x.py"], 5999, cwd=_TMP_ROOT)
+            check("error" in r and not spawned and 8 not in fresh.ports,
+                  f"a Flask stage whose hook {what} spawns nothing ({r})")
+        fresh.before_spawn = None
+        r = fresh.run_cli_stage(8, ["python3", "x.py"], cwd=_TMP_ROOT)
+        check(r.get("pid") == 4242 and len(spawned) == 1, f"no hook: the stage spawns ({r})")
+    finally:
+        stage_runner.gpu_claim.check, stage_runner.gpu_claim.claim = real_check, real_claim
+        subprocess.Popen = _NO_POPEN
 
 
 def main():
