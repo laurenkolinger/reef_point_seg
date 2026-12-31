@@ -22,6 +22,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from _reefreview import negatives as NEG  # noqa: E402
+from _superseded import stamp_now, supersede  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -243,6 +244,44 @@ def _export_labels(segmentations, class_map, labels):
     return sorted(codes)
 
 
+def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir):
+    """Move the earlier training files of every left-out frame aside.
+
+    A frame exported before and left out now (sent back for review and still
+    undecided, say) must leave the training set: its old label file, which
+    trains as a negative when empty, and its image entry move unchanged into
+    <export_dir>/_superseded/<YYYYMMDD-HHMMSS>/, since images and annotation
+    files are never deleted. A frame never exported before moves nothing.
+
+    Args:
+        left_out: {filename: reason} of this export.
+        images_dir: the export's all_images folder.
+        labels_dir: the export's all_labels folder.
+        export_dir: the folder the holding folder hangs from.
+
+    Returns:
+        How many frames had earlier files to move.
+
+    Raises:
+        OSError: a move failed; that file stays where it was.
+    """
+    stamp = None
+    withdrawn = 0
+    for filename in sorted(left_out):
+        if not isinstance(filename, str) or os.path.basename(filename) != filename:
+            log.warning("Not withdrawing %r: not a plain file name", filename)
+            continue
+        paths = (os.path.join(labels_dir, Path(filename).stem + '.txt'), os.path.join(images_dir, filename))
+        present = [p for p in paths if os.path.lexists(p)]
+        if not present:
+            continue
+        stamp = stamp or stamp_now()
+        for path in present:
+            supersede(path, base_dir=export_dir, stamp=stamp, log=log.info)
+        withdrawn += 1
+    return withdrawn
+
+
 def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer='', labels=None):
     """Export a batch of segmented images to YOLO format.
 
@@ -265,16 +304,18 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     the export's label set absent with initials and a time. A frame with an
     outline is left out while a mask nobody decided is, or could be, one of
     those labels, or a mask waits for an expert ID. Every other frame without
-    a mask to export is
-    left out and counted by reason; its record is never rewritten here.
+    a mask to export is left out and counted by reason; its record is never
+    rewritten here, and the label file and image an earlier export wrote for
+    it move into the export's _superseded folder (_withdraw_earlier_exports).
 
     Returns:
         dict with export stats; 'left_out' is {reason: count} in the fixed
         reason order, 'left_out_total' their sum and 'left_out_text' one
         plain sentence ('' when nothing was left out), 'left_out_heading'
         and 'left_out_lines' the same split for the summary on screen;
-        'left_out_frames' is
-        {filename: reason} for the caller's own bookkeeping.
+        'left_out_frames' is {filename: reason} for the caller's own
+        bookkeeping, and 'withdrawn' the count of left-out frames whose
+        earlier files were moved aside.
     """
     reviewer = str(reviewer or '').strip().upper()[:8]
     images_dir = os.path.join(export_dir, 'all_images')
@@ -409,6 +450,8 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
             exported_empty += 1
             exported_images += 1  # negatives count as exported frames
 
+    withdrawn = _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir)
+
     # Save updated class map and data.yaml
     save_class_map(export_dir, class_map)
     update_data_yaml(export_dir, class_map)
@@ -424,7 +467,8 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                 f'{exported_masks} masks, {exported_empty} negatives, '
                 f'{blocked_unlabeled} blocked-unlabeled, '
                 f'{new_classes} new classes, '
-                f'{left_total} left out' + (f' ({left_detail})' if left_detail else '') + '\n')
+                f'{left_total} left out' + (f' ({left_detail})' if left_detail else '')
+                + (f', {withdrawn} withdrawn to _superseded' if withdrawn else '') + '\n')
 
     stats = {
         'exported_images': exported_images,
@@ -440,6 +484,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'left_out_heading': NEG.left_out_heading(left_counts),
         'left_out_lines': NEG.left_out_lines(left_counts),
         'left_out_frames': left_out,
+        'withdrawn': withdrawn,
     }
     log.info("Export complete: %s", stats)
     _write_export_eml(export_dir, stats)

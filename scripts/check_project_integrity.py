@@ -74,6 +74,7 @@ from typing import Callable, Optional
 sys.dont_write_bytecode = True  # importing app code must not write __pycache__
 
 import run_snapshots_home as home  # noqa: E402 - the one setting for the report and snapshot folders
+from _reefreview import negatives as NEG  # noqa: E402 - the one rule that names a left-out frame's reason
 
 # ---------------------------------------------------------------- constants
 AST = timezone(timedelta(hours=-4))  # Atlantic Standard Time, no DST
@@ -135,7 +136,11 @@ MASK_KEYS = ('id', 'species', 'status')
 MANIFEST_BASE = ['basename', 'n_masks', 'label_file', 'image_file', 'outcome',
                  'preview_file', 'batch_name', 'image_path']
 EXPORTED_OUTCOMES = ('exported_with_masks', 'exported_empty')
-MANIFEST_OUTCOMES = EXPORTED_OUTCOMES + ('scrapped', 'review_only', 'image_missing')
+# A frame the export left out of the training set: its manifest row reads
+# left_out_<reason> and the frame stays unexported, in its annotator's queue.
+# A frame waiting for an expert ID keeps its review_only row instead.
+LEFT_OUT_OUTCOMES = tuple('left_out_' + r for r in NEG.LEFT_OUT_REASONS if r != NEG.AWAITING_EXPERT)
+MANIFEST_OUTCOMES = EXPORTED_OUTCOMES + ('scrapped', 'review_only', 'image_missing') + LEFT_OUT_OUTCOMES
 LEDGER_HEADER = ['basename', 'label', 'outcome', 'source', 'reviewer', 'at', 'project_id']
 LEDGER_OUTCOMES = ('found_expert', 'found_manual', 'found_ai', 'pending_expert', 'not_found')
 MIN_POLYGON_COORDS = 6
@@ -961,7 +966,11 @@ def expected_counts(seg):
 
 
 def rule_r07(p):
-    """export_manifest.csv matches the exported frames, mask counts and label files."""
+    """export_manifest.csv matches the exported frames, mask counts and label files.
+
+    A left_out_<reason> row is for a frame the export kept out of the
+    training set, so it stands for a frame that is not marked exported.
+    """
     path = os.path.join(p.exp, 'export_manifest.csv')
     header, rows, err = load_csv(path)
     if err == 'file not found':
@@ -979,8 +988,9 @@ def rule_r07(p):
     if dups:
         out.append((FAIL, path, f'{len(dups)} manifest basenames repeat: {_examples(dups)}.'))
     exported = p.exported_stems()
+    left_out = {r.get('basename', '') for r in rows if r.get('outcome') in LEFT_OUT_OUTCOMES}
     if p.segs[1] is None:
-        only_m, only_f = sorted(set(stems) - exported), sorted(exported - set(stems))
+        only_m, only_f = sorted(set(stems) - exported - left_out), sorted(exported - set(stems))
         only_m, sent_back = split_excepted(only_m, p.returned)
         out += returned_findings(sent_back, path, 'manifest rows are for frames not marked exported')
         if only_m:
