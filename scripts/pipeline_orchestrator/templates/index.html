@@ -1256,13 +1256,17 @@
                         </optgroup>
                         <!-- Detection weights. Hidden while the Training task
                              is Segmentation (the default), shown when it is
-                             set to Detector in the advanced settings. -->
+                             set to Detector in the advanced settings. The
+                             YOLO26 box models sit in their own group, as the
+                             YOLO26 outline models do. -->
                         <optgroup label="YOLO11 box models: nano is fastest, x-large is strongest, medium is recommended" id="s6-model-detect-optgroup" hidden>
                             <option value="yolo11n.pt">YOLO11 nano, boxes</option>
                             <option value="yolo11s.pt">YOLO11 small, boxes</option>
                             <option value="yolo11m.pt">YOLO11 medium, boxes</option>
                             <option value="yolo11l.pt">YOLO11 large, boxes</option>
                             <option value="yolo11x.pt">YOLO11 x-large, boxes</option>
+                        </optgroup>
+                        <optgroup label="YOLO26, boxes (verify deployment export)" id="s6-model-detect26-optgroup" hidden>
                             <option value="yolo26n.pt">YOLO26 nano, boxes</option>
                             <option value="yolo26s.pt">YOLO26 small, boxes</option>
                             <option value="yolo26m.pt">YOLO26 medium, boxes</option>

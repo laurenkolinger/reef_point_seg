@@ -306,6 +306,7 @@ def test_pictures_and_split_lines_present():
 _OUTLINE_VALUES = ("yolo11n-seg.pt", "yolo11s-seg.pt", "yolo11m-seg.pt", "yolo11l-seg.pt", "yolo11x-seg.pt")
 _BOX_VALUES = ("yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "yolo11l.pt", "yolo11x.pt")
 _YOLO26_VALUES = ("yolo26n-seg.pt", "yolo26s-seg.pt", "yolo26m-seg.pt", "yolo26l-seg.pt", "yolo26x-seg.pt")
+_BOX26_VALUES = ("yolo26n.pt", "yolo26s.pt", "yolo26m.pt", "yolo26l.pt", "yolo26x.pt")
 
 
 def _model_select_block(panel):
@@ -357,6 +358,25 @@ def test_starting_model_offers_only_yolo11_and_yolo26_no_runs_optgroup():
     check(tuple(found26) == _YOLO26_VALUES, f"the YOLO26 group must keep its five values, got {tuple(found26)}")
     check('id="s6-model-seg26-optgroup"' in block and "YOLO26, outlines" in block,
           "the YOLO26 group must be labelled per the spec")
+
+    # The YOLO26 box models sit in their own group, as the YOLO26 outline
+    # models do, so the YOLO11 box group's label stays true and the YOLO26
+    # export caution reaches a detector run too. Hidden until the task is
+    # Detector, like the YOLO11 box group.
+    check('id="s6-model-detect26-optgroup"' in block, "the YOLO26 box models need their own group")
+    d26 = block[block.index('id="s6-model-detect26-optgroup"'):block.index("</optgroup>", block.index('id="s6-model-detect26-optgroup"'))]
+    found_d26 = re.findall(r'value="([a-z0-9_.-]+)"', d26)
+    check(tuple(found_d26) == _BOX26_VALUES, f"the YOLO26 box group must offer exactly {_BOX26_VALUES}, got {tuple(found_d26)}")
+    tag26 = re.search(r'<optgroup label="([^"]*)" id="s6-model-detect26-optgroup"([^>]*)>', block)
+    check(tag26 is not None and tag26.group(1).startswith("YOLO26, boxes"),
+          f"the YOLO26 box group must be labelled 'YOLO26, boxes ...': {tag26.group(1) if tag26 else None!r}")
+    check(tag26 is not None and "hidden" in tag26.group(2), "the YOLO26 box group is hidden until the task is Detector")
+    check(tag26 is not None and "verify deployment export" in tag26.group(1),
+          "the YOLO26 box group carries the same export caution as the YOLO26 outline group")
+    check("selected" not in d26, "no YOLO26 box option is statically selected")
+    texts26 = re.findall(r'<option value="[a-z0-9_.-]+"[^>]*>([^<]*)</option>', d26)
+    check(len(texts26) == 5 and all(t.startswith("YOLO26 ") and t.endswith(", boxes") and len(t) <= 27 for t in texts26),
+          f"every YOLO26 box option reads 'YOLO26 <size>, boxes' within the 946 px budget: {texts26}")
 
     label_block = panel[panel.index('for="s6-model"'):panel.index('for="s6-model"') + 60]
     check(">Starting model<" in label_block, "the field label must read Starting model, not Base model")
