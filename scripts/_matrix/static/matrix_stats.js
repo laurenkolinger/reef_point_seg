@@ -1024,7 +1024,7 @@
       act2.appendChild(note2);
       row.appendChild(act2);
 
-      var act3 = mk('span', { 'class': 'row-act' });
+      var act3 = mk('span', { 'class': 'row-act row-rebuild' });
       var note3 = mk('span', { 'class': 'mx-cell-dim' }, S.rebuildNotes[c.name] || '');
       var rebuildBtn = control('button', {
         type: 'button', 'class': 'btn',
