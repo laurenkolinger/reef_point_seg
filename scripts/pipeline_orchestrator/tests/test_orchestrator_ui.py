@@ -162,8 +162,9 @@ def test_nav_order_phase2_reorder():
     # step4loop (Refine loop) is a non-chain tile appended after Inference (8) and
     # before the Review divider (Wave 3, 2026-07-09). editmasks (Edit Masks) is a
     # non-chain tile in the Review group, after the divider (Task 10, 2026-07-10).
+    # release (Decide + Release) follows it in the Review group (2026-12-31).
     check(
-        order == ["1", "2", "3", "step4test", "6", "7", "8", "step4loop", "editmasks"],
+        order == ["1", "2", "3", "step4test", "6", "7", "8", "step4loop", "editmasks", "release"],
         f"unexpected nav order: {order}",
     )
 

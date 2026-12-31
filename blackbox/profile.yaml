@@ -27,6 +27,12 @@
 #   paths.vicarius_logging_lib          -> {run}/root/_logging/src  (see above)
 #   paths.review_dir                   -> {run}/data/review  (production is
 #                                          /mnt/rip/vicarius_data/reef_point_seg/review_site)
+#   paths.decisions_releases_dir       -> {run}/data/release_home  (production is blank:
+#                                          VEGA's folder of the data home,
+#                                          /mnt/rip/vicarius_data/reef_point_seg)
+#   paths.site_metadata                -> {run}/data/site_metadata  (never read by the
+#                                          kit: no test makes a freeze; named so the
+#                                          blank default never reaches the platform tree)
 #   VICARIUS_LOCKS_PATH                -> {run}/root/_METADATA/module_locks.json
 #                                          (a committed fixture with reef_point_seg
 #                                          explicitly unlocked, read fresh by
@@ -95,6 +101,8 @@ config_copy:
     paths.vicarius_root: "{run}/root"
     paths.vicarius_logging_lib: "{run}/root/_logging/src"
     paths.review_dir: "{run}/data/review"
+    paths.decisions_releases_dir: "{run}/data/release_home"
+    paths.site_metadata: "{run}/data/site_metadata"
 
 root_skeleton:
   - {from: "{src}/blackbox/fixtures/platform/module_locks.json", to: _METADATA/module_locks.json}
@@ -109,6 +117,7 @@ root_skeleton:
 setup:
   - "{run}/inprocess"
   - "{run}/data/review"
+  - "{run}/data/release_home"
   - "{run}/root/_METADATA/logs"
 
 expose:

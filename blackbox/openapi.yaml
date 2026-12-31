@@ -1,13 +1,15 @@
 openapi: 3.1.0
 info:
   title: VEGA (reef_point_seg orchestrator)
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     The subset of the reef_point_seg pipeline orchestrator's HTTP API this black-box
     kit covers: the project state and open routes, the Step 6 and Step 7 preset and
     training-data-summary reads, the project-free training record route, and the two
     dashboard pages the orchestrator mounts natively (Coverage Matrix, Label
-    Manager). Every route answers JSON unless noted. A refusal is {error: one
+    Manager), and the Decide + Release panel's routes (questionable records, signed
+    decisions files, releases, the thesis freeze and its check). Every route answers
+    JSON unless noted. A refusal is {error: one
     sentence} with a 4xx or 5xx status. Project and configuration writes are tested
     only against a project the test itself mints inside the throwaway run folder.
     While the platform lock registry marks the module locked, every route answers
@@ -31,6 +33,12 @@ tags:
   description: The orchestrator's own page and the two dashboards it mounts natively.
 - name: matrix
   description: "Training sets on the Coverage Matrix page: the rebuild of a set from its own recipe."
+- name: release
+  description: >-
+    The Decide + Release panel: the questionable records of a person's projects and the
+    training sets, decisions saved as new signed files, releases built from a fully decided
+    file, the thesis freeze made from releases, and its check. Every file goes to the folder
+    paths.decisions_releases_dir names; no project or training set is changed.
 paths:
   /:
     get:
@@ -331,6 +339,204 @@ paths:
           $ref: '#/components/responses/Locked'
         '500':
           $ref: '#/components/responses/ServerError'
+  /release/api/records:
+    get:
+      operationId: list_questionable_records
+      tags: [release]
+      summary: Every questionable record of a person's projects and of the training sets, with the newest saved decisions carried forward.
+      parameters:
+      - {name: owner, in: query, required: true, schema: {type: string, pattern: '^[A-Z]{2,4}$'}}
+      responses:
+        '200':
+          description: The records, one per row, with the choices each kind allows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '423':
+          $ref: '#/components/responses/Locked'
+  /release/api/decisions:
+    post:
+      operationId: save_decisions
+      tags: [release]
+      summary: Save the decisions as a new decisions file signed with the given initials.
+      description: >-
+        Each decision names its record by the content key the list gave. Only changed records
+        are signed. A save that changes nothing writes nothing and says so. A key the list no
+        longer holds is stale; a save whose every key is stale is refused with 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner, by, decisions]
+              properties:
+                owner: {type: string}
+                by: {type: string, description: "Two to four capital letters."}
+                decisions:
+                  type: array
+                  items:
+                    type: object
+                    required: [key, decision]
+                    properties:
+                      key: {type: string}
+                      decision: {type: string}
+                      relabel_to: {type: string}
+                      note: {type: string}
+      responses:
+        '200':
+          description: The file written, or a sentence that nothing changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner, by, file, unchanged, stale, decided, undecided]
+                properties:
+                  owner: {type: string}
+                  by: {type: string}
+                  file: {type: string}
+                  unchanged: {type: boolean}
+                  signed: {type: integer}
+                  stale: {type: integer}
+                  stale_text: {type: string}
+                  decided: {type: integer}
+                  undecided: {type: integer}
+                  message: {type: string}
+                  sources: {type: array, items: {type: object}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Every decision names a record the list no longer holds; nothing was saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          $ref: '#/components/responses/Locked'
+  /release/api/build:
+    post:
+      operationId: build_releases
+      tags: [release]
+      summary: Build one new release from each named source with the newest decisions file, once every record in it is decided.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner, scopes]
+              properties:
+                owner: {type: string}
+                scopes: {type: array, items: {type: string}}
+      responses:
+        '200':
+          description: The releases built, and any source refused with its sentence.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [file, built, refused]
+                properties:
+                  file: {type: string}
+                  built: {type: array, items: {type: object}}
+                  refused: {type: array, items: {type: object}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '423':
+          $ref: '#/components/responses/Locked'
+  /release/api/releases:
+    get:
+      operationId: list_releases_and_freezes
+      tags: [release]
+      summary: The releases and the thesis freezes in VEGA's folder for them, newest first.
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [releases, freezes, home]
+                properties:
+                  releases: {type: array, items: {type: object}}
+                  freezes: {type: array, items: {type: object}}
+                  home: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '423':
+          $ref: '#/components/responses/Locked'
+  /release/api/freeze:
+    post:
+      operationId: make_freeze
+      tags: [release]
+      summary: Make a thesis freeze from named releases and classes, then read it back and check it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [releases, classes, version, by]
+              properties:
+                releases: {type: array, items: {type: string}}
+                classes: {type: array, items: {type: string}}
+                version: {type: string}
+                by: {type: string}
+                supersedes: {type: string}
+                split_manifest: {type: string, description: "The full path of a split manifest by transect, or empty."}
+      responses:
+        '200':
+          description: The freeze file made, its counts and its hash.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [file, version, images, splits, exclusions, not_asked, freeze_sha256]
+                properties:
+                  file: {type: string}
+                  version: {type: string}
+                  images: {type: integer}
+                  splits: {type: object}
+                  exclusions: {type: integer}
+                  not_asked: {type: object}
+                  freeze_sha256: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '423':
+          $ref: '#/components/responses/Locked'
+  /release/api/verify:
+    get:
+      operationId: verify_freeze
+      tags: [release]
+      summary: Read a freeze again and check every picture, label file and table it names, optionally against the hash a thesis cites.
+      parameters:
+      - {name: freeze, in: query, required: true, schema: {type: string}}
+      - {name: expect, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: The problems found, none when the freeze holds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [freeze, images, releases, problems, ok]
+                properties:
+                  freeze: {type: string}
+                  images: {type: integer}
+                  releases: {type: integer}
+                  problems: {type: array, items: {type: string}}
+                  ok: {type: boolean}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '423':
+          $ref: '#/components/responses/Locked'
 
 components:
   schemas:
@@ -356,6 +562,19 @@ components:
       properties:
         loaded: {type: boolean}
         state: {type: object}
+    RecordList:
+      type: object
+      required: [owner, records, kinds, labels, sources, carried_from, decided, undecided]
+      properties:
+        owner: {type: string}
+        records: {type: array, items: {type: object, required: [key, scope, kind, decision]}}
+        kinds: {type: object}
+        labels: {type: object}
+        sources: {type: array, items: {type: object}}
+        carried_from: {type: [string, 'null']}
+        carry_problem: {type: [string, 'null']}
+        decided: {type: integer}
+        undecided: {type: integer}
     Preset:
       type: object
       required: [id, name, description, params]
