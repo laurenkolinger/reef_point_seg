@@ -269,6 +269,51 @@ def test_export_route():
           f"the reviewed frame exports as a confirmed negative: {data.get('exported_empty')} {data.get('left_out')}")
 
 
+def test_export_labels_and_open_frames():
+    """A04-1 and A04-3: an empty label file only when every label of the
+    export is answered absent on the frame; a frame with an outline and an
+    undecided mask of an export label stays out as pending."""
+    section("8. every label of the export answered absent, and no undecided mask beside an outline")
+    d = tempfile.mkdtemp(prefix='a04_labels_')
+    out = os.path.join(d, 'out')
+
+    def f(name, **kw):
+        seg = {'image_path': name, 'image_path_abs': img(d, name), 'image_width': 64,
+               'image_height': 48, 'masks': [], 'reviewed': True,
+               'label_outcomes': {'PA': absent()}}
+        seg.update(kw)
+        return seg
+
+    oa = {'id': 1, 'status': 'accepted', 'species': 'OA', 'reviewer': 'AT', 'polygon_norm': POLY}
+    segs = {
+        'XX.jpg': f('XX.jpg', label_outcomes={'XX': absent()}),
+        'PAONLY.jpg': f('PAONLY.jpg'),
+        'BOTH.jpg': f('BOTH.jpg', label_outcomes={'PA': absent(), 'OA': absent()}),
+        'M1.jpg': f('M1.jpg', masks=[oa, {'id': 2, 'status': 'pending', 'species': 'PA', 'polygon_norm': POLY}]),
+        'M2.jpg': f('M2.jpg', masks=[oa, {'id': 2, 'status': 'pending', 'species': '', 'polygon_norm': POLY}]),
+        'M3.jpg': f('M3.jpg', masks=[oa, {'id': 2, 'status': 'pending', 'species': 'ZZ', 'polygon_norm': POLY}]),
+    }
+    st = EY.export_batch(segs, out, {'PA': 0, 'OA': 1}, symlink=False, reviewer='AT', labels=['PA', 'OA'])
+    written = sorted(os.listdir(os.path.join(out, 'all_labels')))
+    check(written == ['BOTH.txt', 'M3.txt'],
+          f"label files only for BOTH (PA and OA absent) and M3 (its open mask is no export label): {written}")
+    check(st.get('exported_empty') == 1, f"one negative, BOTH: {st.get('exported_empty')}")
+    check(st.get('left_out') == {'unanswered': 2, 'pending': 2},
+          f"XX and PAONLY unanswered, M1 and M2 pending: {st.get('left_out')}")
+    check(set(st.get('left_out_frames') or {}) == {'XX.jpg', 'PAONLY.jpg', 'M1.jpg', 'M2.jpg'},
+          f"the left-out frames are named: {sorted(st.get('left_out_frames') or {})}")
+
+    out2 = os.path.join(d, 'out2')
+    seg = {'PA.jpg': f('PA.jpg')}
+    st2 = EY.export_batch(seg, out2, {}, symlink=False, labels=['PA', 'OA'])
+    check(st2.get('exported_empty') == 0 and st2.get('left_out') == {'unanswered': 1},
+          f"a label added to the set after the review makes the old frame unanswered, not a negative: {st2.get('left_out')}")
+    out3 = os.path.join(d, 'out3')
+    st3 = EY.export_batch({'N.jpg': f('N.jpg')}, out3, {}, symlink=False)
+    check(st3.get('exported_empty') == 0 and st3.get('left_out') == {'unanswered': 1},
+          f"an export that names no label confirms no negative: {st3.get('left_out')}")
+
+
 def test_summary_line_in_both_pages():
     """Both annotators' export summary shows the left-out sentence (markup
     only: the line is rendered by doExport from the route's answer)."""
@@ -285,7 +330,8 @@ def test_summary_line_in_both_pages():
               f"{name}: doExport shows the heading, one line per reason, and says the frames stay in the queue")
 
 
-for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_summary_line_in_both_pages):
+for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_export_labels_and_open_frames,
+           test_summary_line_in_both_pages):
     try:
         fn()
     except Exception:

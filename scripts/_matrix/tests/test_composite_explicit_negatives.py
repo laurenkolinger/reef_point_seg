@@ -120,8 +120,67 @@ def main():
         shutil.rmtree(root, ignore_errors=True)
 
 
+T = {n: f"TCRMP20161003_clip_BPT_T{n}.jpg" for n in range(201, 205)}
+
+
+def accepted_polygon_blocks_and_open_frames_stay_out():
+    """A04-2: an accepted polygon of a build label in any project blocks the
+    negative, whatever the source filter or the outline length kept. A04-3:
+    an image written with one label's outline while an undecided mask of a
+    build label sits on it is left out as pending."""
+    root = tempfile.mkdtemp(prefix="a04_composite2_")
+    short = [[0.1, 0.1, 0.2, 0.2]]
+    try:
+        project(root, "run_a_20261004_aaaaaa", "a", {
+            T[201]: ([mask(0, "PA", source_type="model")], {}),
+            T[202]: ([mask(0, "PA", rings=short)], {}),
+            T[203]: ([mask(0, "OA"), mask(1, "PA", status="pending")], {}),
+            T[204]: ([mask(0, "OA"), mask(1, "", status="pending")], {}),
+        })
+        project(root, "run_b_20261110_bbbbbb", "b", {
+            T[201]: ([], {"label_outcomes": {"PA": absent("MG")}}),
+            T[202]: ([], {"label_outcomes": {"PA": absent("MG")}}),
+        })
+        res = build_composite(root, "a04_manual", ["PA"], by="lo", source_types=["manual_click"])
+        negs = sorted(os.path.splitext(s)[0][-4:] for s in res["negatives"])
+        check("T201" not in negs, f"T201 holds an accepted PA polygon the source filter dropped: no negative ({negs})")
+        check("T202" not in negs, f"T202 holds an accepted PA polygon too short to write: no negative ({negs})")
+        check((res.get("left_out") or {}).get("conflicting") == 2,
+              f"both are left out as conflicting: {res.get('left_out')}")
+
+        res2 = build_composite(root, "a04_pa_oa", ["PA", "OA"], by="lo")
+        out2 = os.path.join(root, "_composite", "a04_pa_oa")
+        written = sorted(os.path.splitext(n)[0][-4:] for n in os.listdir(os.path.join(out2, "all_labels")))
+        check(written == ["T201"], f"T203 and T204 carry an undecided mask beside their OA outline: only T201 is written ({written})")
+        check((res2.get("left_out") or {}).get("pending") == 2, f"T203 and T204 are left out as pending: {res2.get('left_out')}")
+        check(res2.get("by_label") == {"PA": 1, "OA": 0}, f"no outline of a left-out image is counted: {res2.get('by_label')}")
+        check(res2.get("n_negatives") == 0, f"no negative: {res2.get('n_negatives')}")
+        readme = open(os.path.join(out2, "README.md")).read()
+        check("skipped" not in readme.split("## Counts")[1].split("##")[0],
+              "the README counts use one term, left out")
+        check("3 images left out" in readme or "3 frames left out" in readme,
+              "the README names the three images left out in one line")
+        check(res2.get("left_out_heading", "").startswith("3 ") and len(res2.get("left_out_lines") or []) == 2,
+              f"the build answer carries the heading and one line per reason for the page: {res2.get('left_out_lines')}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def page_says_left_out():
+    """A04-5: the label matrix's build result states the rule and shows the left-out count."""
+    js = open(os.path.join(_HERE, "..", "static", "matrix_stats.js"), encoding="utf-8").read()
+    check("Negatives are images in the set with no mask for these labels" not in js,
+          "the old definition of a negative is gone from the page")
+    check("Negatives are images a person reviewed and recorded every label of the set absent, signed and dated." in js,
+          "the negatives tooltip says what counts as a confirmed negative")
+    check("j.left_out_heading" in js and "j.left_out_lines" in js and "skipped (pending review only)" not in js,
+          "the result line shows the left-out heading and lines in place of the skipped line")
+
+
 try:
     main()
+    accepted_polygon_blocks_and_open_frames_stay_out()
+    page_says_left_out()
 except Exception:
     traceback.print_exc()
     _fail += 1

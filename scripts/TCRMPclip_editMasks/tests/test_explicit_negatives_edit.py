@@ -105,6 +105,35 @@ def main():
     labels = sorted(os.listdir(os.path.join(d, 'all_labels')))
     check(labels == ['CONF.txt', 'POS.txt'], f"label files only for CONF and POS: {labels}")
 
+    # A04-1 and A04-3: the export names its labels (PA and OA here), so a frame
+    # answered absent only for PA is unanswered, and a frame with an OA
+    # outline beside an undecided PA mask is pending.
+    d2 = tempfile.mkdtemp(prefix='a04_edit2_')
+    oa = {'id': 1, 'status': 'accepted', 'species': 'OA', 'reviewer': 'AT', 'polygon_norm': POLY}
+    fresh = {}
+    for name, kw in (('PAONLY.jpg', {}),
+                     ('MIXED.jpg', {'masks': [oa, {'id': 2, 'status': 'pending', 'species': 'PA',
+                                                   'polygon_norm': POLY}]})):
+        p = os.path.join(d2, name)
+        Image.new('RGB', (64, 48), (1, 2, 3)).save(p)
+        seg = {'image_path': name, 'image_path_abs': p, 'image_width': 64, 'image_height': 48,
+               'masks': [], 'reviewed': True, 'label_outcomes': {'PA': absent()}}
+        seg.update(kw)
+        fresh[name] = seg
+    A.session['segmentations'] = fresh
+    A.session['export_dir'] = d2
+    A.session['input_dir'] = d2
+    A.session['class_map'] = {}
+    A.session['target_labels'] = [{'code': 'PA'}, {'code': 'OA'}]
+    A._build_review_list()
+    r2 = A.app.test_client().post('/api/export_batch')
+    data2 = r2.get_json() or {}
+    check(data2.get('left_out') == {'unanswered': 1, 'pending': 1},
+          f"with PA and OA as the export's labels, PAONLY is unanswered and MIXED pending: {data2.get('left_out')}")
+    check(not os.path.exists(os.path.join(d2, 'all_labels')) or os.listdir(os.path.join(d2, 'all_labels')) == [],
+          "no label file is written for either")
+    A.session['target_labels'] = []
+
 
 try:
     main()
