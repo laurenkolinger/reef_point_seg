@@ -1,0 +1,256 @@
+"""The one rule for when a frame counts as a confirmed negative.
+
+Module: _reefreview.negatives
+Purpose: a frame with no outline to export becomes a negative (an image with
+    an empty label file) only when a person reviewed it and recorded "absent"
+    with their initials and a time. A missing, pending or unanswered case
+    stays what it is and is left out, with its reason counted. Every place
+    that writes or reads negatives (the annotators' YOLO export and label
+    ledger, the composite builder, the Train step's split) asks this module,
+    so the same frame never reads negative in one file and unanswered in
+    another.
+Inputs: one frame record from segmentations.json (a dict).
+Outputs: negative_status() names the frame's state; can_record_absent() says
+    whether a save may write an absent answer for one label; count_left_out()
+    and left_out_sentence() summarise the frames an export left out.
+
+The absent answer is the label outcome `not_found` that a person's save
+writes (provenance.compute_label_outcomes, called by the annotator when the
+reviewer saves the frame). The record is read, never rewritten: an old frame
+with no absent answer on record reads as unanswered.
+
+This module imports only the standard library, so any package can import it
+without a cycle.
+"""
+
+import re
+from datetime import datetime
+
+POSITIVE = 'positive'
+CONFIRMED_NEGATIVE = 'confirmed_negative'
+SCRAPPED = 'scrapped'
+
+# Reasons a frame is left out of an export, in the order every summary lists
+# them. Each has one plain sentence in REASON_TEXT.
+UNREADABLE = 'unreadable'
+AWAITING_EXPERT = 'awaiting_expert'
+PENDING = 'pending'
+UNLABELLED = 'unlabelled'
+UNANSWERED = 'unanswered'
+CONFLICTING = 'conflicting'
+UNSIGNED = 'unsigned'
+LEFT_OUT_REASONS = (UNANSWERED, PENDING, AWAITING_EXPERT, UNLABELLED,
+                    UNSIGNED, CONFLICTING, UNREADABLE)
+
+REASON_TEXT = {
+    UNANSWERED: "Nobody reviewed the frame, or nobody recorded the label absent on it.",
+    PENDING: "A mask on the frame is still waiting to be accepted or rejected.",
+    AWAITING_EXPERT: "A mask on the frame is waiting for an expert ID.",
+    UNLABELLED: "An accepted mask on the frame has no label.",
+    UNSIGNED: "The absent answer on record has no reviewer initials or no time.",
+    CONFLICTING: "The frame's record says a label is present or pending, but no accepted mask of it is on the frame.",
+    UNREADABLE: "The frame's record cannot be read.",
+}
+
+# Short words for the one-line export summary, one per reason.
+REASON_SHORT = {
+    UNANSWERED: "not reviewed or no absent answer",
+    PENDING: "a mask not yet accepted or rejected",
+    AWAITING_EXPERT: "a mask waiting for an expert ID",
+    UNLABELLED: "an accepted mask with no label",
+    UNSIGNED: "an absent answer with no initials or time",
+    CONFLICTING: "a record that disagrees with the masks",
+    UNREADABLE: "a record that cannot be read",
+}
+
+ABSENT_OUTCOME = 'not_found'
+ACCEPTED = 'accepted'
+REJECTED = 'rejected'
+REVIEW_SPECIES = 'REVIEW'
+
+# Reviewer initials as the annotators store them: one to four letters.
+_INITIALS_RE = re.compile(r'^[A-Za-z]{1,4}$')
+
+
+def _species(mask):
+    """The mask's label code, stripped; '' when missing, null or blank."""
+    value = mask.get('species')
+    return value.strip() if isinstance(value, str) else ''
+
+
+def _is_review(mask):
+    """True for a mask flagged for an expert ID."""
+    return bool(mask.get('review')) or mask.get('species') == REVIEW_SPECIES
+
+
+def _masks(seg):
+    """The frame's masks as a list of dicts, or None when the list is unreadable.
+
+    A frame with no 'masks' key holds no masks. A 'masks' value that is not a
+    list, or a list holding anything but records, cannot be read.
+    """
+    masks = seg.get('masks')
+    if masks is None:
+        return []
+    if not isinstance(masks, list) or not all(isinstance(m, dict) for m in masks):
+        return None
+    return masks
+
+
+def _outcomes(seg):
+    """The frame's label_outcomes as {code: record}, or None when unreadable.
+
+    Missing or null reads as no outcomes recorded.
+    """
+    outcomes = seg.get('label_outcomes')
+    if outcomes is None:
+        return {}
+    if not isinstance(outcomes, dict) or not all(isinstance(r, dict) for r in outcomes.values()):
+        return None
+    return outcomes
+
+
+def _is_signed(record):
+    """True when an outcome record names a person and a time with its offset.
+
+    Args:
+        record: one label_outcomes entry.
+
+    Returns:
+        True when 'reviewer' is one to four letters and 'at' is an ISO time
+        that carries its UTC offset.
+    """
+    reviewer = record.get('reviewer')
+    at = record.get('at')
+    if not isinstance(reviewer, str) or not _INITIALS_RE.match(reviewer.strip()):
+        return False
+    if not isinstance(at, str) or not at.strip():
+        return False
+    try:
+        stamp = datetime.fromisoformat(at.strip())
+    except ValueError:
+        return False
+    return stamp.tzinfo is not None
+
+
+def _undecided(mask):
+    """True for a mask nobody has accepted or rejected (and not an expert flag)."""
+    return mask.get('status') not in (ACCEPTED, REJECTED) and not _is_review(mask)
+
+
+def negative_status(seg):
+    """Name the state of one frame for an export.
+
+    Args:
+        seg: one frame record from segmentations.json.
+
+    Returns:
+        POSITIVE when an accepted, labelled mask is on the frame (it exports
+        with that mask); CONFIRMED_NEGATIVE when a person reviewed the frame,
+        no mask on it is undecided, and every label on record was recorded
+        absent with initials and a time; SCRAPPED for a scrapped frame; else
+        the reason in LEFT_OUT_REASONS the frame is left out.
+
+    Raises:
+        TypeError: when seg is not a dict.
+
+    Example:
+        >>> negative_status({'masks': [], 'reviewed': False,
+        ...                  'label_outcomes': {'PA': {'outcome': 'not_found',
+        ...                  'reviewer': 'AT', 'at': '2026-10-05T20:37:00-04:00'}}})
+        'unanswered'
+    """
+    if not isinstance(seg, dict):
+        raise TypeError(f"a frame record must be a dict, not {type(seg).__name__}")
+    if seg.get('scrapped'):
+        return SCRAPPED
+    masks = _masks(seg)
+    outcomes = _outcomes(seg)
+    if masks is None or outcomes is None:
+        return UNREADABLE
+    live = [m for m in masks if m.get('status') != REJECTED]
+    if any(m.get('status') == ACCEPTED and not _is_review(m) and _species(m) for m in live):
+        return POSITIVE
+    if any(_is_review(m) for m in live):
+        return AWAITING_EXPERT
+    if any(_undecided(m) for m in live):
+        return PENDING
+    if any(m.get('status') == ACCEPTED for m in live):
+        return UNLABELLED
+    if seg.get('reviewed') is not True or not outcomes:
+        return UNANSWERED
+    if any(r.get('outcome') != ABSENT_OUTCOME for r in outcomes.values()):
+        return CONFLICTING
+    if not all(_is_signed(r) for r in outcomes.values()):
+        return UNSIGNED
+    return CONFIRMED_NEGATIVE
+
+
+def is_confirmed_negative(seg):
+    """True only when negative_status(seg) is CONFIRMED_NEGATIVE."""
+    return negative_status(seg) == CONFIRMED_NEGATIVE
+
+
+def can_record_absent(seg, code):
+    """Whether a save may write an absent answer for one label on this frame.
+
+    Args:
+        seg: one frame record from segmentations.json.
+        code: the label code, e.g. 'PA'.
+
+    Returns:
+        True only when a person reviewed the frame (its review flag is True),
+        the frame is readable and not scrapped, and no mask on it is the label
+        or could be it: no accepted or undecided mask of that code, and no
+        accepted or undecided mask with no label.
+    """
+    if not isinstance(seg, dict) or not isinstance(code, str) or not code.strip():
+        return False
+    if seg.get('scrapped') or seg.get('reviewed') is not True:
+        return False
+    masks = _masks(seg)
+    if masks is None:
+        return False
+    code = code.strip()
+    for m in masks:
+        if m.get('status') == REJECTED or _is_review(m):
+            continue
+        if _species(m) in (code, ''):
+            return False
+    return True
+
+
+def count_left_out(statuses):
+    """Count the left-out reasons among frame states, in the fixed order.
+
+    Args:
+        statuses: iterable of negative_status() results.
+
+    Returns:
+        {reason: count} holding only reasons that occur, ordered as
+        LEFT_OUT_REASONS.
+    """
+    seen = {}
+    for status in statuses:
+        if status in LEFT_OUT_REASONS:
+            seen[status] = seen.get(status, 0) + 1
+    return {r: seen[r] for r in LEFT_OUT_REASONS if r in seen}
+
+
+def left_out_sentence(counts):
+    """One plain sentence naming how many frames were left out and why.
+
+    Args:
+        counts: {reason: count} as count_left_out() returns.
+
+    Returns:
+        '' when nothing was left out, else e.g. "133 frames left out, not
+        exported as negatives: 132 not reviewed or no absent answer, 1 a mask
+        not yet accepted or rejected."
+    """
+    total = sum(counts.values())
+    if not total:
+        return ''
+    parts = [f"{n} {REASON_SHORT.get(r, r)}" for r, n in counts.items()]
+    noun = 'frame' if total == 1 else 'frames'
+    return f"{total} {noun} left out, not exported as negatives: {', '.join(parts)}."
