@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-31 07:11 AST - The backup status is a declared location and says when a run stopped (LO)
+- **The status file is a declared location (`module.yaml`, `locations.independent_backup_status`, kind state; `scripts/independent_backup.py`, `locate`, `state_dir`).** `independent_backup_status.json` sits in `/home/bizon/.local/state/vicarius/reef_point_seg` by default, resolved through the locations library like the backup folder. Rationale: the folder was undeclared and not named by the module id.
+- **A stopped run is marked stale (`stale_reason`, `mark_stale`, command `status`).** A `running` status carries `stale_after`, 6 hours on; `status` and the next run mark it `stale` when its process is gone or that time has passed. A rejected command line of a real run writes `refused`.
+- **`last_good_backup` names only a backup on this run's target** (`newest_backup_on`), the backup just written or the newest finished one there.
+- **`prune` reports a newest backup that does not verify**, and says when no backup verifies.
+- **The manual** states that no schedule is installed, gives the backup line with its prune line, and says that nothing reads the status file yet.
+- **Verification.** `scripts/tests/test_independent_backup.py` 199 checks; the new ones written first and seen failing (8).
+
 ## 2026-12-31 07:01 AST - The independent backup keeps room on the disk, prunes by a keep rule and says when it fails (LO)
 - **A margin floor, checked while writing (`scripts/independent_backup.py`, `_margin`, `write_backup`, `needed_bytes`).** `--margin-gib` below 10 GiB is refused; free space is read before every file as well as before the copy, and a disk that falls under the margin stops the run with its marked `.partial`; the bytes to write count the manifest rows and folders. Rationale: the target is the operating system disk, 99 percent full.
 - **Retention: `prune` and a keep rule (`KEEP_NEWEST` 14, `KEEP_MONTHS` 12, `run_prune`, `remove_tree`).** It lists the backups outside the rule with paths, sizes and the bytes freed, and removes them only with `--run`; never the newest backup that verifies, never one whose verify fails, never a folder this tool did not make, never while a run holds the lock. Removal unlinks names and chmods folders only, so a file shared with another backup keeps its mode and bytes. Rationale: nothing removed old backups, and the usual `chmod -R u+w` before removal made the other backup's shared files writable.

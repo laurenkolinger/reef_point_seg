@@ -78,11 +78,16 @@ files that are not hard links, plus their manifest rows and folders) and
 before the copy and again before every file; a disk that falls under the
 margin stops the run, which leaves its marked .partial for clean-partial.
 
-Status. Every real backup run writes status.json in
-~/.local/state/vicarius/vega_independent_backup/ (VEGA_INDEPENDENT_BACKUP_STATE_DIR
-moves it): running when it starts, then done, findings, refused or failed,
-with the message, the exit code and the last good backup, for the desktop and
-the run board to show.
+Status. Every real backup run writes independent_backup_status.json in the
+location reef_point_seg/independent_backup_status (kind state, declared in
+module.yaml: /home/bizon/.local/state/vicarius/reef_point_seg by default,
+VEGA_INDEPENDENT_BACKUP_STATE_DIR moves it): running when it starts, with a
+stale_after time RUNNING_STALE_AFTER_HOURS (6) later, then done, findings,
+refused or failed, with the message, the exit code and last_good_backup, the
+newest finished backup on that run's target. A rejected command line of a real
+run is refused. The status command, and the next run, mark a running status
+stale when its process is gone or its stale_after time has passed. Nothing
+reads the file yet.
 
 The target. Without --target, the location reef_point_seg/independent_backup
 declared in module.yaml, read through the platform locations library: the
@@ -136,6 +141,8 @@ restore-check BACKUP --into DIR [--expect JSON]
 clean-partial  [--target DIR] [--run]
                Lists the unfinished copies in the target with their sizes;
                with --run removes those that hold this tool's marker.
+status         Prints the status file, marking a running status stale first
+               when it is; exit 1 when the last run did not finish cleanly.
 prune          [--target DIR] [--run] [--keep-newest N] [--keep-months M]
                Lists, with exact paths, sizes and the bytes removal would
                free, the backups outside the keep rule: the newest N (default
@@ -144,8 +151,9 @@ prune          [--target DIR] [--run] [--keep-newest N] [--keep-months M]
                12, or VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS). With --run removes
                them. It never removes the newest backup that verifies, a
                backup whose verify fails (a finding), or a folder whose
-               BACKUP.json does not name this tool, and it waits for no run:
-               a run holding the lock refuses it.
+               BACKUP.json does not name this tool; a backup that does not
+               verify, the newest included, is a finding. A run holding the
+               lock refuses it.
 
 Outputs of a backup
 -------------------
@@ -248,10 +256,13 @@ FOLDER_BYTES = 4096  # one directory entry block per folder
 KEEP_NEWEST, KEEP_MONTHS = 14, 12
 KEEP_NEWEST_ENV, KEEP_MONTHS_ENV = 'VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST', 'VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS'
 
-# The status file the desktop and the run board read: the outcome of the last real run.
+# The status file: the outcome of the last real run, in the module's state folder, the declared
+# location reef_point_seg/independent_backup_status (kind state) of module.yaml.
+STATE_LOCATION_KEY = 'independent_backup_status'
 STATE_ENV = 'VEGA_INDEPENDENT_BACKUP_STATE_DIR'
-DEFAULT_STATE_DIR = Path.home() / '.local' / 'state' / 'vicarius' / 'vega_independent_backup'
-STATUS_NAME = 'status.json'
+DEFAULT_STATE_DIR = Path('/home/bizon/.local/state/vicarius/reef_point_seg')
+STATUS_NAME = 'independent_backup_status.json'
+RUNNING_STALE_AFTER_HOURS = 6  # a whole run takes minutes; a running status older than this is stale
 MARGIN_BYTES = DEFAULT_MARGIN_GIB * GIB
 DEFAULT_MAX_ROUNDS = 3
 MAX_ROUNDS_LIMIT = 10
@@ -1248,22 +1259,27 @@ def load_location_library():
     return home.load_locations()
 
 
-def locate_target() -> tuple[Path, str]:
-    """The folder of location reef_point_seg/independent_backup, and a note when it falls back.
+def locate(key: str, env: str, default: Path) -> tuple[Path, str]:
+    """The folder of the declared location reef_point_seg/<key>, and a note when it falls back.
 
     The location is declared in module.yaml; the library applies its order
-    (the variable VEGA_INDEPENDENT_BACKUP_DIR, then the machine file, then the
-    default). When the library or module.yaml cannot be read, DEFAULT_TARGET
-    is used and the note says why.
+    (the location's variable, then the machine file, then use_homes, then the
+    default). When the library or module.yaml cannot be read, the variable or
+    else default is used and the note says why.
     """
     try:
         import yaml
         block = (yaml.safe_load((REPO_DIR / 'module.yaml').read_text(encoding='utf-8')) or {}).get('locations')
         library = load_location_library()
-        return Path(library.export(MODULE_ID, live_locations=block)[TARGET_ENV]), ''
-    except Exception as exc:  # noqa: BLE001 - any failure falls back to the default, said in words
-        return DEFAULT_TARGET, (f'the location {MODULE_ID}/{LOCATION_KEY} could not be read ({exc}); '
-                                f'the default {DEFAULT_TARGET} is used')
+        return Path(library.export(MODULE_ID, live_locations=block)[env]), ''
+    except Exception as exc:  # noqa: BLE001 - any failure falls back, said in words
+        chosen = Path(os.environ[env]) if os.environ.get(env) else default
+        return chosen, f'the location {MODULE_ID}/{key} could not be read ({exc}); {chosen} is used'
+
+
+def locate_target() -> tuple[Path, str]:
+    """The backup folder: location reef_point_seg/independent_backup."""
+    return locate(LOCATION_KEY, TARGET_ENV, DEFAULT_TARGET)
 
 
 def leftover_partials(target: Path) -> list:
@@ -1442,13 +1458,18 @@ def run_prune(args) -> int:
             raise Refused(f'A backup run holds {target / LOCK_NAME}; prune waits until it finishes.')
         keep = keep_by_rule(ours, args.keep_newest, args.keep_months)
         verified = {}
+        findings = []
         for backup in reversed(ours):
             verified[backup.name] = not verify_backup(backup)
             if verified[backup.name]:
                 keep.add(backup.name)
                 print(f'kept: {backup} is the newest backup that verifies')
                 break
-        findings = []
+            keep.add(backup.name)
+            findings.append(f'{backup} does not verify, so it is kept for a person to look at; '
+                            f'"independent_backup.py verify {backup}" names what differs')
+        else:
+            findings.append('no backup in the target verifies')
         candidates = []
         for backup in ours:
             if backup.name in keep:
@@ -1490,35 +1511,107 @@ def run_prune(args) -> int:
 
 # ---------------------------------------------------------------- status for the desktop
 def state_dir() -> Path:
-    """The folder of the status file: VEGA_INDEPENDENT_BACKUP_STATE_DIR, else DEFAULT_STATE_DIR."""
-    return Path(os.environ.get(STATE_ENV) or DEFAULT_STATE_DIR)
+    """The folder of the status file: location reef_point_seg/independent_backup_status."""
+    return locate(STATE_LOCATION_KEY, STATE_ENV, DEFAULT_STATE_DIR)[0]
+
+
+def newest_backup_on(target: str) -> str:
+    """The newest finished backup of this tool in target, as a path, or '' when there is none."""
+    if not target:
+        return ''
+    ours, _ = own_backups(Path(target))
+    return str(ours[-1]) if ours else ''
 
 
 def write_status(state: str, code: int, message: str, started: str, target: str, backup: str = '') -> None:
-    """Write status.json atomically: the outcome of one real backup run, and the last good backup.
+    """Write the status file atomically: the outcome of one real backup run.
 
-    state is running, done, findings, refused or failed. A status that cannot
-    be written is said on stderr and never changes the run's exit code.
+    state is running, done, findings, refused, failed or stale. last_good_backup
+    is the backup this run wrote, else the newest finished backup of this tool
+    that exists in this run's target, else ''. A running status carries
+    stale_after, RUNNING_STALE_AFTER_HOURS after it was written. A status that
+    cannot be written is said on stderr and never changes the run's exit code.
     """
     path = state_dir() / STATUS_NAME
-    last_good = ''
-    try:
-        old = json.loads(path.read_text(encoding='utf-8'))
-        last_good = old.get('last_good_backup', '') if isinstance(old, dict) else ''
-    except (OSError, ValueError):
-        pass
-    if state in ('done', 'findings') and backup:
-        last_good = backup
+    now = now_ast()
     status = {'tool': TOOL_PATH, 'state': state, 'exit': code, 'message': message, 'started': started,
-              'written': now_ast().strftime(TEXT_TIME), 'target': target, 'backup': backup,
-              'last_good_backup': last_good, 'pid': os.getpid()}
+              'written': now.strftime(TEXT_TIME), 'target': target, 'backup': backup,
+              'last_good_backup': backup if state in ('done', 'findings') and backup else newest_backup_on(target),
+              'pid': os.getpid()}
+    if state == 'running':
+        status['stale_after'] = (now + timedelta(hours=RUNNING_STALE_AFTER_HOURS)).strftime(TEXT_TIME)
+    put_status(path, status)
+
+
+def put_status(path: Path, status: dict) -> None:
+    """Replace the status file with status, atomically; a failure is said on stderr."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_name(f'{STATUS_NAME}.{os.getpid()}.tmp')
+        temp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
         temp.write_text(json.dumps(status, indent=2) + '\n', encoding='utf-8')
         os.replace(temp, path)
     except OSError as exc:
         print(f'The status file {path} cannot be written: {exc}', file=sys.stderr)
+
+
+def pid_alive(pid) -> bool:
+    """True when a process with this id exists on this machine."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stale_reason(status: dict) -> str:
+    """Why a running status is stale (its process is gone, or it is past stale_after), or '' when it is not."""
+    if not isinstance(status, dict) or status.get('state') != 'running':
+        return ''
+    if not pid_alive(status.get('pid')):
+        return f'process {status.get("pid")} that wrote it is gone'
+    try:
+        limit = datetime.strptime(str(status.get('stale_after')), TEXT_TIME).replace(tzinfo=AST)
+    except ValueError:
+        return 'it carries no readable stale_after time'
+    if now_ast() > limit:
+        return f'it is past its stale_after time {status.get("stale_after")}'
+    return ''
+
+
+def mark_stale() -> str:
+    """Mark a running status stale when stale_reason says so; return the sentence, or ''."""
+    path = state_dir() / STATUS_NAME
+    try:
+        status = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ''
+    why = stale_reason(status)
+    if not why:
+        return ''
+    sentence = (f'the run started {status.get("started")} stopped without finishing (stale: {why}); its '
+                f'unfinished copy, if any, is named below')
+    put_status(path, {**status, 'state': 'stale', 'message': sentence,
+                      'marked_stale': now_ast().strftime(TEXT_TIME)})
+    return sentence
+
+
+def run_status(args) -> int:
+    """The status command: print the status file, marking a running status stale first when it is."""
+    why = mark_stale()
+    path = state_dir() / STATUS_NAME
+    try:
+        status = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        print(f'No status yet ({path}).')
+        return EXIT_OK
+    print(json.dumps(status, indent=2))
+    if why:
+        print(f'stale: {why}')
+    return EXIT_FINDINGS if status.get('state') in ('stale', 'refused', 'failed', 'findings') else EXIT_OK
 
 
 def run_backup_with_status(args) -> int:
@@ -1527,6 +1620,7 @@ def run_backup_with_status(args) -> int:
         return run_backup(args)
     started = now_ast().strftime(TEXT_TIME)
     target = args.target or str(locate_target()[0])
+    args.stale = mark_stale()
     write_status('running', -1, 'a backup run is writing', started, target)
     try:
         code = run_backup(args)
@@ -1560,6 +1654,8 @@ def run_backup(args) -> int:
              f'target {target}')
     if where:
         log.line(f'note: {where}')
+    if getattr(args, 'stale', ''):
+        log.line(f'note: {args.stale}')
     plan = build_plan(roots, external_roots)
     plan.notes = notes + plan.notes
     plan.leftovers = leftover_partials(target)
@@ -2092,6 +2188,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser('clean-partial', help='list, and with --run remove, unfinished copies this tool left')
     c.add_argument('--target')
     c.add_argument('--run', action='store_true')
+    sub.add_parser('status', help='print the status of the last real run, marking a stopped run stale')
     pr = sub.add_parser('prune', help='list, and with --run remove, the backups outside the keep rule')
     pr.add_argument('--target')
     pr.add_argument('--run', action='store_true')
@@ -2105,9 +2202,15 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0].startswith('-') and argv[0] not in ('-h', '--help'):
         argv = ['backup', *argv]
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        if exc.code and argv[0] == 'backup' and '--run' in argv:
+            write_status('refused', EXIT_REFUSED, 'the command line was refused: ' + ' '.join(argv[1:]),
+                         now_ast().strftime(TEXT_TIME), '')
+        raise
     handlers = {'backup': run_backup_with_status, 'verify': run_verify, 'restore-check': run_restore_check,
-                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune}
+                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune, 'status': run_status}
     try:
         return handlers[args.command](args)
     except Refused as exc:
