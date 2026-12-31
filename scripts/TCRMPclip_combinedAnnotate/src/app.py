@@ -622,6 +622,172 @@ def _dirty_on_success(view):
     return wrapper
 
 
+# ── Save binding: an edit saves only to the frame on screen ──────
+# Every request that changes a frame carries two headers the page took when
+# it loaded that frame: the identity of the picture the browser decoded
+# (IMAGE_HEADER) and the revision the frame was shown at (REVISION_HEADER).
+# The server refuses the change when either no longer matches what it holds,
+# so a picture that arrived late after a frame switch, a tab opened before
+# another tab saved, or a replayed request can never save to another frame or
+# over a newer state. Nothing of this is written to disk: the picture's
+# identity comes from its file, the revision from the project folder, its
+# label set and the frame's own content, so a project made before this
+# change gets both the moment it opens.
+IMAGE_HEADER = 'X-Annotator-Image'
+REVISION_HEADER = 'X-Annotator-Revision'
+# Hex characters kept from each sha256: 64 bits each, ample to tell frames
+# and states of one project apart.
+_BINDING_HEX_CHARS = 16
+_IMAGE_ID_RE = re.compile(r'[0-9a-f]{%d}' % _BINDING_HEX_CHARS)
+_REVISION_RE = re.compile(r'[0-9a-f]{%d}-[0-9a-f]{%d}' % (_BINDING_HEX_CHARS, _BINDING_HEX_CHARS))
+
+# The refusal sentences, next step first (the page's status row cuts long
+# lines at narrow widths). {frame} is the frame's file name.
+_BINDING_REFUSALS = {
+    'missing': (428, 'Reload the page, then make the change again: the change did not say '
+                     'which frame was on screen, so it was not saved.'),
+    'malformed': (400, 'Reload the page, then make the change again: the change named the '
+                       'frame on screen in a form the annotator does not read, so it was not saved.'),
+    'image': (409, 'Reopen {frame} and make the change again: the picture on screen was not '
+                   'the picture of {frame}, so the change was not saved.'),
+    'frame': (409, 'Reopen {frame} to see what it holds, then make the change again: it changed '
+                   'after this window loaded it, so the change was not saved.'),
+    'project': (409, 'Reload the page, then make the change again: the project was reopened or '
+                     'its label set changed after this window loaded {frame}, so the change was '
+                     'not saved.'),
+}
+
+
+def _short_hash(text):
+    """The first _BINDING_HEX_CHARS hex characters of sha256(text)."""
+    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()[:_BINDING_HEX_CHARS]
+
+
+def image_identity(filename):
+    """The identity of one frame's picture as the server would serve it now.
+
+    Built from the frame's name, the picture file's real path, its size and
+    its modification time, so a picture replaced on disk gets a new identity.
+    Stat only, no read of the pixels: the review batch lists one per frame.
+
+    Args:
+        filename: the frame's file name (a key of session['segmentations']).
+
+    Returns:
+        A string of _BINDING_HEX_CHARS lowercase hex characters, or None when
+        the frame is unknown or its picture file is missing.
+    """
+    seg = _find_segmentation(filename)
+    path = (seg or {}).get('image_path_abs') or ''
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    real = os.path.realpath(path)
+    return _short_hash('%s\0%s\0%d\0%d' % (filename, real, st.st_size, st.st_mtime_ns))
+
+
+def _project_part():
+    """The project part of every frame revision: the project folder and its
+    label set in order. Opening another folder or changing the label set
+    (a new standalone start, or a launch with another target list) moves it,
+    so every window loaded before is refused."""
+    labels = ','.join(str(code) for code in _target_species())
+    return _short_hash('%s\0%s' % (session.get('export_dir') or '', labels))
+
+
+def _revision_content(seg):
+    """The part of a frame record its revision is taken over: everything but
+    the ledger marker, which a save sets and a later save clears with no edit
+    (see LEDGER_PENDING_KEY), so it never makes a window stale."""
+    return {k: v for k, v in seg.items() if k != LEDGER_PENDING_KEY}
+
+
+def frame_revision(filename):
+    """The frame's revision now: '<project part>-<frame part>', or None when
+    the frame is unknown. Any change to the frame by any path (an edit, a
+    merge of another window's save from disk, the segmentation loop, an
+    export) moves the frame part."""
+    seg = _find_segmentation(filename)
+    if seg is None:
+        return None
+    frame_part = _frame_hash(_revision_content(seg))[:_BINDING_HEX_CHARS]
+    return '%s-%s' % (_project_part(), frame_part)
+
+
+def frame_binding(filename):
+    """What the page binds its edits of one frame to, read under the store
+    lock: {'image_id': ..., 'revision': ...}, either None when unknown."""
+    with _store_write_lock:
+        return {'image_id': image_identity(filename), 'revision': frame_revision(filename)}
+
+
+def _binding_refusal(filename):
+    """Why the current request may not change `filename`, or None when it
+    carries the picture identity and revision the server holds now.
+
+    Returns:
+        None, or (kind, status) with kind a key of _BINDING_REFUSALS. Never
+        guesses a binding for a request that sends none.
+    """
+    image = request.headers.get(IMAGE_HEADER, '')
+    revision = request.headers.get(REVISION_HEADER, '')
+    if not image or not revision:
+        return 'missing', _BINDING_REFUSALS['missing'][0]
+    if not _IMAGE_ID_RE.fullmatch(image) or not _REVISION_RE.fullmatch(revision):
+        return 'malformed', _BINDING_REFUSALS['malformed'][0]
+    if image != image_identity(filename):
+        return 'image', _BINDING_REFUSALS['image'][0]
+    held = frame_revision(filename)
+    if revision.partition('-')[0] != held.partition('-')[0]:
+        return 'project', _BINDING_REFUSALS['project'][0]
+    if revision != held:
+        return 'frame', _BINDING_REFUSALS['frame'][0]
+    return None
+
+
+def _with_revision(result, filename):
+    """`result` as a response carrying the frame's revision after it, so the
+    page binds its next change of that frame to the state it now shows."""
+    resp = app.make_response(result)
+    revision = frame_revision(filename)
+    if revision:
+        resp.headers[REVISION_HEADER] = revision
+    return resp
+
+
+def _bound_to_loaded_frame(view):
+    """Decorator for every route that changes one frame (its URL carries
+    <filename>): refuse the change unless it carries the picture identity and
+    the revision the server holds for that frame now, then answer with the
+    frame's next revision.
+
+    The check, the change and the next revision all run under
+    _store_write_lock (reentrant, so it nests inside _dirty_on_success), so
+    two changes sent from one revision can never both pass: the first moves
+    the revision and the second is refused. A refusal gives no revision, so
+    a stale window cannot retry blindly; it reloads the frame. An unknown
+    frame passes to the route, which answers its own 404.
+    """
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        filename = kwargs.get('filename', '')
+        with _store_write_lock:
+            if _find_segmentation(filename) is None:
+                return view(*args, **kwargs)
+            refused = _binding_refusal(filename)
+            if refused:
+                kind, status = refused
+                text = _BINDING_REFUSALS[kind][1].format(frame=os.path.basename(filename))
+                log('refused a change to %s: %s' % (filename, kind))
+                return jsonify({'ok': False, 'binding': kind, 'error': text}), status
+            return _with_revision(view(*args, **kwargs), filename)
+    wrapper.binds_loaded_frame = True
+    return wrapper
+
+
 def load_segmentations(export_dir):
     path = _seg_path(export_dir)
     if os.path.exists(path):
@@ -2257,6 +2423,9 @@ def review_batch():
                 'reviewed': seg.get('reviewed', False),
                 'exported': seg.get('exported', False),
                 'custom_import': seg.get('custom_import', False),
+                # The page asks for the picture under this identity, so the
+                # one it decodes is the one its edits name (save binding).
+                'image_id': image_identity(fn),
             })
 
     total_batches = (len(files) + batch_size - 1) // batch_size if files else 0
@@ -2326,8 +2495,17 @@ def get_image_data(filename):
     image_height = seg.get('image_height', 0)
     prior = _prior_screening_for(filename)
 
+    # The masks and the binding are read together under the store lock, so
+    # the revision the page takes describes exactly the masks it shows.
+    with _store_write_lock:
+        seg = _find_segmentation(filename) or seg
+        masks = wire_masks(seg.get('masks', []))
+        binding = frame_binding(filename)
+
     return jsonify({
-        'masks': wire_masks(seg.get('masks', [])),
+        'masks': masks,
+        'image_id': binding['image_id'],
+        'revision': binding['revision'],
         'image_width': image_width,
         'image_height': image_height,
         'reviewed': seg.get('reviewed', False),
@@ -2534,6 +2712,7 @@ def _append_mask_status_log(export_dir, filename, mask_id, old_status, new_statu
 
 @app.route('/api/image/<path:filename>/masks', methods=['PUT'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def update_masks(filename):
     """Bulk update mask statuses (accept/reject).
 
@@ -2628,6 +2807,7 @@ def update_masks(filename):
 
 @app.route('/api/image/<path:filename>/accept_all', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def accept_all_masks(filename):
     """Accept all pending masks for an image.
 
@@ -2704,6 +2884,7 @@ def _commit_candidate_to_seg(seg, cand):
 
 @app.route('/api/image/<path:filename>/commit_mask', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def commit_mask(filename):
     """Keep a scan candidate: append it to seg['masks'] as an accepted mask.
 
@@ -2743,6 +2924,7 @@ def commit_mask(filename):
 
 @app.route('/api/image/<path:filename>/refine', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def refine_mask(filename):
     """Refine a mask with an additional positive/negative click."""
     seg = _find_segmentation(filename)
@@ -2834,6 +3016,7 @@ def refine_mask(filename):
 
 @app.route('/api/image/<path:filename>/rebox', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def rebox_mask(filename):
     """Redraw a mask from a bounding box prompt."""
     seg = _find_segmentation(filename)
@@ -2896,6 +3079,7 @@ def rebox_mask(filename):
 
 @app.route('/api/image/<path:filename>/draw_edit', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def draw_edit(filename):
     """TagLab-style freehand edit on the selected mask.
 
@@ -3016,6 +3200,7 @@ def draw_edit(filename):
 
 @app.route('/api/image/<path:filename>/undo_refine', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def undo_refine(filename):
     """Undo the last refinement click on a mask."""
     seg = _find_segmentation(filename)
@@ -3088,6 +3273,7 @@ def undo_refine(filename):
 
 @app.route('/api/image/<path:filename>/reset_mask', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def reset_mask(filename):
     """Reset a mask to its original SAM3 segmentation (discard all refinements)."""
     seg = _find_segmentation(filename)
@@ -3348,6 +3534,7 @@ def _merge_ids(seg, ids):
 
 @app.route('/api/image/<path:filename>/merge', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def merge_masks(filename):
     """Merge two masks into one.
 
@@ -3379,6 +3566,7 @@ def merge_masks(filename):
 
 @app.route('/api/image/<path:filename>/merge_many', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def merge_many(filename):
     """Union 2+ masks into one (lowest id survives, every part kept)."""
     seg = _find_segmentation(filename)
@@ -3399,6 +3587,7 @@ def merge_many(filename):
 
 @app.route('/api/image/<path:filename>/merge_same_id', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def merge_same_id(filename):
     """Union OVERLAPPING masks that share the same species/label into one.
 
@@ -3635,7 +3824,8 @@ def reload_segmentations():
             elif save_info['taken_from_disk']:
                 out['store_merged'] = True
                 out['taken_from_disk'] = save_info['taken_from_disk']
-        return jsonify(out)
+        # The page now shows these masks: bind its next change to them.
+        return _with_revision(jsonify(out), filename)
 
 
 def _orchestrator_url():
@@ -3896,6 +4086,7 @@ def exemplar_scan(filename):
 
 
 @app.route('/api/image/<path:filename>/scrap', methods=['POST'])
+@_bound_to_loaded_frame
 def scrap_segmentation(filename):
     """Mark a frame as scrapped — excluded from review and export.
     Mirrors the step 4 scrap API so the two apps behave the same way.
@@ -3926,6 +4117,7 @@ def scrap_segmentation(filename):
 
 
 @app.route('/api/image/<path:filename>/unscrap', methods=['POST'])
+@_bound_to_loaded_frame
 def unscrap_segmentation(filename):
     with _store_write_lock:
         seg = _find_segmentation(filename)
@@ -4064,6 +4256,7 @@ def _new_mask_from_binary(seg, binary, point_info, source_type, rejected_ids, sc
 
 @app.route('/api/image/<path:filename>/add', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def add_mask(filename):
     """Add a new mask at a click point (SAM3 point prompt).
 
@@ -4142,6 +4335,7 @@ def add_mask(filename):
 
 @app.route('/api/image/<path:filename>/add_box', methods=['POST'])
 @_dirty_on_success
+@_bound_to_loaded_frame
 def add_mask_box(filename):
     """Add a new mask from a box prompt (Box mode, B). Same clip and provenance
     rules as /add; source_type manual_box; the box is kept for later re-prompts."""
@@ -4747,8 +4941,15 @@ def serve_image(filename):
     to a frame, and the client's prefetch of the next frame, paint from cache
     instead of re-downloading a multi-megabyte JPEG. `private` keeps the
     imagery out of any shared proxy cache.
+
+    With ?image=<identity> (the page's own requests) the picture is served
+    only while it still has that identity, and refused with 409 otherwise,
+    so the picture a browser decodes under an identity is that picture.
     """
     seg = _find_segmentation(filename)
+    wanted = request.args.get('image')
+    if seg and wanted is not None and wanted != image_identity(filename):
+        return jsonify({'error': 'This picture changed on disk. Reopen the frame.'}), 409
     if seg:
         path = seg.get('image_path_abs', '')
         if path and os.path.exists(path):
