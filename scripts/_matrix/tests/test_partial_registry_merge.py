@@ -79,9 +79,16 @@ def _stem(name):
     return os.path.splitext(name)[0]
 
 
+# A person (LO) recorded every target absent on each frame, so a target with
+# no mask is a not_found cell (A04: only a recorded absent answer is one).
+_ABSENT = {code: {"outcome": "not_found", "reviewed": True, "source": "batch",
+                  "reviewer": "LO", "at": "2026-08-14T10:00:00-04:00"}
+           for code in ("PA", "OFAV", "MISS")}
+
+
 def _seg_doc(pairs):
     """{filename: seg_entry} for a list of (filename, [masks])."""
-    return {fn: seg_entry(fn, masks) for fn, masks in pairs}
+    return {fn: seg_entry(fn, masks, label_outcomes=dict(_ABSENT)) for fn, masks in pairs}
 
 
 def _write_segs(project_dir, step_dir, pairs, batch=None):

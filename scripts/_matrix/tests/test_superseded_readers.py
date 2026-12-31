@@ -51,7 +51,9 @@ def _export(base, frame):
     seg = os.path.join(base, EXPORT, "segmentations")
     os.makedirs(seg)
     with open(os.path.join(seg, "segmentations.json"), "w") as fh:
-        json.dump({frame: {"masks": [], "reviewed": True}}, fh)
+        json.dump({frame: {"masks": [], "reviewed": True, "label_outcomes": {"PA": {
+            "outcome": "not_found", "reviewed": True, "source": "batch", "reviewer": "LO",
+            "at": "2026-10-15T10:10:10-04:00"}}}}, fh)
     with open(os.path.join(base, EXPORT, "label_provenance.csv"), "w") as fh:
         fh.write("basename,label,outcome,source,reviewer,at,project_id\n")
     nested = os.path.join(seg, "2024")

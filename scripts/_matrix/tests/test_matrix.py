@@ -116,6 +116,10 @@ def build_fixture(root):
             "processed_at": ts,
             "reviewed": True,
             "exported": False,
+            # A person recorded OFAV absent here (A04: a legacy not_found
+            # cell needs that answer on the frame).
+            "label_outcomes": {"OFAV": {"outcome": "not_found", "reviewed": True, "source": "batch",
+                                        "reviewer": "LO", "at": "2026-08-14T10:00:00-04:00"}},
             "masks": [
                 {
                     "id": 0,
