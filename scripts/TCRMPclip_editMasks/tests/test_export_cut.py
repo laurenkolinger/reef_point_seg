@@ -58,6 +58,7 @@ def main():
         CASES.run_gone_cases(A, check, 'a05_em_gone_')
         CASES.run_put_back_cases(A, check, 'a05_em_back_', queue_mode=_annotator_queue)
         CASES.run_edit_mode_put_back_case(A, check, 'a05_em_edit_')
+        CASES.run_edit_mode_edited_case(A, check, 'a06_em_edited_')
         CASES.run_checker_contradiction_cases(A, check, 'a05_em_cic_')
     except Exception as e:  # noqa: BLE001
         check(False, f"the cases ran to the end: {e}\n{traceback.format_exc()}")

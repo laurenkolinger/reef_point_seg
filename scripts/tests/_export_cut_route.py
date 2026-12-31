@@ -611,3 +611,36 @@ def run_checker_contradiction_cases(A, check, prefix):
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "checker: fixture removed")
+
+
+def run_edit_mode_edited_case(A, check, prefix):
+    """Edit Masks' edit mode: an exported frame edited again past the first
+    batch is exported again by the next export, through Edit Masks' own
+    export route, without the person rebuilding the list."""
+    import _export_release as R
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _seed(A, d, {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)})
+        for _ in range(2):
+            client.post('/api/export_batch')
+        check(len(_release(d)['images']) == 25, f"edited: all 25 images are released: {len(_release(d)['images'])}")
+        check(A.session['review_files'].index('P23.jpg') >= 20, "edited: P23 sits past the first batch")
+        with open(os.path.join(d, 'all_labels', 'P02.txt'), encoding='utf-8') as fh:
+            p02_before = fh.read()
+        A.session['segmentations']['P23.jpg']['masks'][0]['polygon_norm'] = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+        A._mark_dirty(filename='P23.jpg')
+        r = client.post('/api/export_batch')
+        with open(os.path.join(_gen(d), 'all_labels', 'P23.txt'), encoding='utf-8') as fh:
+            p23 = fh.read()
+        check(r.status_code == 200 and p23.startswith('0 0.500000 0.500000 0.800000'),
+              f"edited: the next export carries the edit of P23 into the release: {r.status_code} {(r.get_json() or {}).get('error')} {p23[:40]!r}")
+        with open(os.path.join(d, 'all_labels', 'P02.txt'), encoding='utf-8') as fh:
+            check(fh.read() == p02_before, "edited: a frame nobody edited keeps its label file")
+        check('P23.jpg' in _release(d)['images'] and len(_release(d)['images']) == 25, "edited: the release still holds all 25")
+        A._build_review_list()
+        check(A.session['review_files'].index('P23.jpg') >= 20,
+              f"edited: once exported again it goes back behind: {A.session['review_files'].index('P23.jpg')}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "edited: fixture removed")
