@@ -310,6 +310,45 @@ def test_the_default_is_the_newest_release_built_by_the_package():
     check(os.path.getsize(built) == int(row['zip_bytes']) + 1, "the file of other bytes is left as it is")
 
 
+def test_a_built_release_is_checked_against_its_row():
+    """N19: a release the package's zip command built with other bytes than its row records
+    is refused and never kept in VEGA's data folder."""
+    os.environ.pop(ST.ENV_KEY, None)
+    path, clone, home = stand_in_platform('st_built_')
+    real = ST._run_package
+
+    def builds_other_bytes(_clone, args):
+        out = args[args.index('--out') + 1]
+        shutil.copyfile(PINNED, os.path.join(out, ledger_row(clone, '0.1.1')['zip_file']))
+    ST._run_package = builds_other_bytes
+    try:
+        ST._CACHE.clear()
+        refused(lambda: ST.load(None, path), ['built release 0.1.1', sha(PINNED), 'not kept'])
+    finally:
+        ST._run_package = real
+    folder = os.path.join(home, ST.DEFAULT_FOLDER)
+    check(not os.path.isdir(folder) or os.listdir(folder) == [], f"nothing kept: {os.listdir(folder)}")
+
+
+def test_a_kept_path_outside_site_tables_is_never_read():
+    """N19: a record naming a kept copy anywhere but directly under site_tables/ gives no
+    table, even when the file there holds the right bytes."""
+    t = ST.load(PINNED, settings())
+    d = tmpdir('st_outside_')
+    kept, _made = ST.keep(t, d)
+    os.makedirs(os.path.join(d, 'elsewhere'))
+    for key, name in (('zip', 'x.zip'), ('reader', 'x.reader.py')):
+        shutil.copyfile(os.path.join(d, kept[key]), os.path.join(d, 'elsewhere', name))
+    shutil.copyfile(os.path.join(d, kept['zip']), os.path.join(d, ST.KEPT_FOLDER, '.hidden.zip'))
+    for zip_rel, reader_rel in (('elsewhere/x.zip', 'elsewhere/x.reader.py'),
+                                ('site_tables/../elsewhere/x.zip', 'site_tables/../elsewhere/x.reader.py'),
+                                (os.path.join(d, 'elsewhere', 'x.zip'), os.path.join(d, 'elsewhere', 'x.reader.py')),
+                                ('site_tables/.hidden.zip', kept['reader'])):
+        ST._CACHE.clear()
+        table, problems = ST.load_kept({**t.record(), 'kept': {'zip': zip_rel, 'reader': reader_rel}}, d)
+        check(table is None and any('kept beside it' in p for p in problems), f"{zip_rel}: {problems}")
+
+
 def test_oversized_zips_and_members_are_refused():
     """N16: a file larger than a release, and a listed release whose table member is
     larger than a site table, are refused without being read whole."""

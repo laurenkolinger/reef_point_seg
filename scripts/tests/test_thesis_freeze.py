@@ -680,6 +680,27 @@ def test_verify_checks_the_site_table_the_freeze_keeps():
           f"verify reads every code again from the kept table: {F.verify_freeze(edited)['problems']}")
 
 
+def test_verify_compares_every_code_it_recorded():
+    """N19: a freeze whose codes_read and image sites were rewritten together, consistently,
+    is caught only by reading each code again from the kept table."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_codes_', pa_frames=MERI)
+    out = os.path.join(QT.tmpdir('a07_codes_out_'), 'freeze.json')
+    make([pa, mc], out)
+    fz = _load(out)
+    fz['site_table']['codes_read']['CRB'] = 'MRS'
+    for i in fz['images']:
+        if F.ST.code_in_name(i['name']) == 'CRB':
+            i['site'] = 'MRS'
+    fz['freeze_sha256'] = F.content_sha(fz)
+    os.chmod(out, 0o644)
+    with open(out, 'w') as fh:
+        json.dump(fz, fh)
+    problems = F.verify_freeze(out)['problems']
+    want = "The freeze records CRB as MRS, but the site table it keeps reads CRB as CRB (Coral Bay)."
+    check(want in problems, f"the code read again from the kept table: {problems}")
+
+
 def _clone_of_record():
     root = RSH._read_settings(RSH.settings_file())['paths']['vicarius_root']
     return os.path.join(root, 'modules', 'tcrmp_site_metadata', 'github_repo')
