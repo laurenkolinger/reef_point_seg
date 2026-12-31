@@ -679,6 +679,28 @@ def test_a_release_is_never_written_naming_a_dangling_link():
           f"an old export with a dangling link moves in and publishes without it: {sorted(v.names)}")
 
 
+
+def test_an_earlier_label_file_gone_is_said_as_its_label_file():
+    """An earlier export's label link whose file has gone, its image still
+    there: the image is left out and recorded as left_out_file_gone, and the
+    sentence says its label file is gone and where that file was, not the
+    image's own path, which is still there."""
+    R = _rel()
+    d, exp, pics = first_release('a05_gone_label_', n=6)
+    gen = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    label = os.path.splitext(frame_name(2))[0] + '.txt'
+    _gone_link(os.path.join(gen, 'all_labels', label), d)
+    a = export(exp, pics[6:7], ['0 0.1 0.1 0.2 0.1 0.2 0.2\n'])
+    check(a.published and a.files_gone == [frame_name(2)], f"published, the image left out: {a.files_gone}")
+    rel = R.read_release(os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT)))
+    check(rel.get('left_out') == {frame_name(2): R.LEFT_OUT_FILE_GONE}, f"recorded as left out: {rel.get('left_out')}")
+    s = a.files_gone_sentence or ''
+    where = os.path.join(d, 'moved_away', label)
+    check('its label file is gone' in s and frame_name(2) in s and where in s,
+          f"the sentence names the label file and where it was: {s}")
+    check(pics[2] not in s, f"and not the image's own path, which is still there: {s}")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
