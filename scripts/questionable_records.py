@@ -82,7 +82,17 @@ KINDS = {
 }
 KIND_ORDER = list(KINDS)
 DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'evidence', 'model_hint', 'choices',
-                   'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note']
+                   'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note',
+                   'content_key']
+# What a decision is about: the content key is a hash over these, written in
+# the last column, so a row edited by hand or a sheet sorted on some columns
+# only no longer matches its own key and is refused, naming the row.
+KEY_FIELDS = ('record_id', 'scope', 'kind', 'image', 'label', 'evidence')
+# The columns the list writes and a person never edits: each must equal the
+# fresh list's for the same record when a release is built.
+LISTED_FIELDS = ('scope', 'kind', 'image', 'label', 'evidence', 'choices', 'proposed', 'reason')
+KEY_PREFIX = 'K-'
+KEY_HEX = 16
 PERSON_FIELDS = ('decision', 'relabel_to', 'decided_by', 'decided_at', 'note')
 PROPOSED_PREFIX = 'proposed: '
 # The label codes Step 5's category popup offers beside a project's own
@@ -399,6 +409,12 @@ def make_row(src, kind, image, label, evidence, action, reason, key=''):
     return row
 
 
+def content_key(row):
+    """The key binding a row's decision to its record id, kind, image, label and evidence."""
+    seed = '\0'.join(str(row.get(f) or '') for f in KEY_FIELDS)
+    return KEY_PREFIX + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:KEY_HEX]
+
+
 def _plural(n, noun):
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
@@ -653,6 +669,7 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
             codes = [row['label']] if row['label'] else src.labels
             score, row['model_hint'] = hints.for_row(row['image'], codes) if row['image'] else (-1.0, '')
             order[row['record_id']] = -score
+            row['content_key'] = content_key(row)
             rows.append(row)
     return sorted(rows, key=lambda r: (r['scope'], KIND_ORDER.index(r['kind']), order[r['record_id']],
                                        r['image'], r['label'], r['record_id']))
@@ -660,13 +677,14 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
 
 def carry_decisions(new_rows, old_rows):
     """new_rows with a person's decision copied from old_rows wherever the
-    record id and its evidence are unchanged; a changed record starts undecided."""
-    old = {r.get('record_id'): r for r in old_rows}
+    content key (record id, kind, image, label and evidence) is unchanged and
+    the old row still matches its own key; a changed record starts undecided."""
+    old = {r.get('content_key'): r for r in old_rows if r.get('content_key') == content_key(r)}
     out = []
     for row in new_rows:
         row = dict(row)
-        prev = old.get(row['record_id'])
-        if prev is not None and prev.get('evidence') == row['evidence']:
+        prev = old.get(row['content_key'])
+        if prev is not None:
             row.update({f: prev.get(f, '') or '' for f in PERSON_FIELDS})
         out.append(row)
     return out
@@ -778,7 +796,10 @@ def row_problem(row, known_codes=None):
 def decision_counts(rows):
     """(decided, undecided rows, [problems]) over every row."""
     undecided, problems, decided = [], [], 0
-    for r in rows:
+    for i, r in enumerate(rows):
+        if r.get('content_key') != content_key(r):
+            problems.append(f"{_row_name(r, i + 2)} no longer matches the record it was listed as")
+            continue
         p = row_problem(r)
         if p is None:
             undecided.append(r)
@@ -842,17 +863,37 @@ def _check_decided(rows, src, path):
         raise DecisionError(f"{path} does not list {src.scope}, so no release was built: list it first.")
 
 
+def _row_name(row, number):
+    """'row N (record Q-..., kind image label)' as a spreadsheet numbers it."""
+    what = ' '.join(p for p in (row.get('kind'), row.get('image') or row.get('scope'), row.get('label')) if p)
+    return f"row {number} (record {row.get('record_id') or 'with no id'}, {what})"
+
+
+def _check_bound(rows, path):
+    """Refuse when a row no longer matches its own content key: its record id,
+    kind, image, label or evidence was edited, or the sheet was sorted on
+    some columns only, so its decision may belong to another record."""
+    for i, r in enumerate(rows):
+        if r['content_key'] != content_key(r):
+            raise DecisionError(f"In {path}, {_row_name(r, i + 2)} no longer matches the record "
+                                "it was listed as: its record id, kind, image, label or evidence was edited, or the sheet "
+                                "was sorted on some of its columns only, so no release was built. List the records "
+                                "again carrying the earlier file's decisions, or sort every column together.")
+
+
 def _check_unchanged(rows, src, root):
     """Refuse when the source's records today differ from those the file decided."""
-    now = {r['record_id']: r['evidence'] for r in list_records(root, only=src.scope, hints=Hints())}
-    then = {r['record_id']: r['evidence'] for r in rows if r['scope'] == src.scope}
+    now = {r['record_id']: r for r in list_records(root, only=src.scope, hints=Hints())}
+    numbers = {r['record_id']: i + 2 for i, r in enumerate(rows)}
+    then = {r['record_id']: r for r in rows if r['scope'] == src.scope}
     new = sorted(set(now) - set(then))
     gone = sorted(set(then) - set(now))
-    changed = sorted(i for i in set(now) & set(then) if now[i] != then[i])
+    changed = sorted(i for i in set(now) & set(then) if any(now[i][f] != then[i][f] for f in LISTED_FIELDS))
     if new or gone or changed:
+        named = [_row_name(then[i], numbers[i]) for i in changed + gone] + [f"record {i} (new)" for i in new]
         raise DecisionError(f"The {src.kind} {src.scope} changed since the list was made ({len(new)} records new, "
-                            f"{len(changed)} changed, {len(gone)} gone: {', '.join((new + changed + gone)[:5])}), "
-                            "so no release was built: list it again with --carry, decide the rest and apply again.")
+                            f"{len(changed)} changed, {len(gone)} gone: {'; '.join(named[:5])}), so no release was "
+                            "built: list it again carrying this file's decisions, decide the rest and build again.")
 
 
 def _check_not_excluded(rows, src):
@@ -995,6 +1036,7 @@ def apply_decisions(decisions_path, source, out):
     _check_out(out, src)
     if src.error:
         raise DecisionError(f"The {src.kind} {src.folder} cannot be read ({src.error}), so no release was built.")
+    _check_bound(rows, decisions_path)
     _check_decided(rows, src, decisions_path)
     _check_unchanged(rows, src, root)
     _check_not_excluded(rows, src)
