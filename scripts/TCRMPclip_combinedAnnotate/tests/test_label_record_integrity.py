@@ -418,15 +418,51 @@ def exercise_missing_frame_stays_in_queue(A, label):
         segs = {"GOOD.jpg": _seg(good, [_mask(1, "PA", "accepted", 10, 60, 10, 60)]),
                 "GONE.jpg": _seg(gone, [_mask(1, "PA", "accepted", 10, 60, 10, 60)])}
         _open_session(A, export_dir, segs)
+        # The exported stamp and the dirty mark must sit in one section under
+        # the store lock, the mark after the stamp. The overlays are drawn
+        # before the release is published (2026-12-31), so the spies watch the
+        # stamp and the mark themselves and number each outermost hold of the
+        # lock.
         seen = {}
-        real_overlay = A.render_segmentation_overlays
+        real_lock, real_mark, real_stamp = A._store_write_lock, A._mark_dirty, A._stamp_provenance
+        depth, section = [0], [0]
 
-        def spy(seg, fn, ed, stage=None):
-            seen["dirty_at_overlay"] = fn in A._dirty_frames
-            return real_overlay(seg, fn, ed, stage=stage)
-        A.render_segmentation_overlays = spy
-        j = A.app.test_client().post("/api/export_batch").get_json()
-        A.render_segmentation_overlays = real_overlay
+        class _Watched:
+            def acquire(self, *args, **kwargs):
+                got = real_lock.acquire(*args, **kwargs)
+                if got:
+                    section[0] += 1 if depth[0] == 0 else 0
+                    depth[0] += 1
+                return got
+
+            def release(self):
+                depth[0] -= 1
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.release()
+                return False
+
+        def spy_stamp(seg, filename):
+            if filename == "GOOD.jpg":
+                seen["stamp_section"] = section[0] if depth[0] > 0 and seg.get("exported") is True else None
+                seen["dirty_at_stamp"] = False
+            return real_stamp(seg, filename)
+
+        def spy_mark(filename=None):
+            if (filename == "GOOD.jpg" and depth[0] > 0 and seen.get("stamp_section") is not None
+                    and section[0] == seen["stamp_section"]):
+                seen["dirty_at_stamp"] = True
+            return real_mark(filename=filename)
+        A._store_write_lock, A._mark_dirty, A._stamp_provenance = _Watched(), spy_mark, spy_stamp
+        try:
+            j = A.app.test_client().post("/api/export_batch").get_json()
+        finally:
+            A._store_write_lock, A._mark_dirty, A._stamp_provenance = real_lock, real_mark, real_stamp
         check(j and j.get("ok"), f"{label}: export ok")
         check(not segs["GONE.jpg"].get("exported"), f"{label}: a missing-image frame is not marked exported")
         check(bool(segs["GONE.jpg"].get("image_missing_at")), f"{label}: it carries a dated image_missing_at mark")
@@ -435,7 +471,7 @@ def exercise_missing_frame_stays_in_queue(A, label):
               f"{label}: the export answer counts it ({j.get('image_missing')}, {j.get('image_missing_total')})")
         check(A.app.test_client().get("/api/status").get_json()["stats"].get("image_missing") == 1,
               f"{label}: status counts it")
-        check(seen.get("dirty_at_overlay") is True, f"{label}: the exported frame is marked dirty in the same locked section as its stamp")
+        check(seen.get("dirty_at_stamp") is True, f"{label}: the exported frame is marked dirty in the same locked section as its stamp")
         Image.new("RGB", (W, H)).save(gone)
         A._build_review_list()
         check("GONE.jpg" in A.session["review_files"], f"{label}: it returns to the queue when the image exists again")
