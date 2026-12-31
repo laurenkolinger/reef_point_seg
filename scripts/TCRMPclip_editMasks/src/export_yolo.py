@@ -300,6 +300,22 @@ def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir, out_
     return withdrawn
 
 
+def withdrawn_sentence(n):
+    """One line saying how many frames the last release held leave it with an
+    open question, or '' when none did.
+
+    Example: withdrawn_sentence(3) is "3 frames the last release held leave
+    it, each with an open question; they return when it is settled, and the
+    questionable records list keeps them."
+    """
+    if not n:
+        return ''
+    noun, verb, each = ('frame', 'leaves', 'with an open question; it returns') if n == 1 else (
+        'frames', 'leave', 'each with an open question; they return')
+    return (f"{n} {noun} the last release held {verb} it, {each} when it is settled, and the questionable "
+            f"records list keeps {'it' if n == 1 else 'them'}.")
+
+
 def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer='', labels=None,
                  write_dir=None):
     """Export a batch of segmented images to YOLO format.
@@ -510,6 +526,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'left_out_lines': NEG.left_out_lines(left_counts),
         'left_out_frames': left_out,
         'withdrawn': withdrawn,
+        'withdrawn_text': withdrawn_sentence(withdrawn),
     }
     log.info("Export complete: %s", stats)
     _write_export_eml(out_dir, stats, name_dir=export_dir)

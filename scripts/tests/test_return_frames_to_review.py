@@ -1101,8 +1101,12 @@ def test_returned_frames_lead_the_queue():
         env_edit = dict(env, TCRMP_SESSION_MODE='edit', TCRMP_PROVENANCE_SOURCE='edit')
         edit = run_child({'scenario': 'queue_order', 'frames': QUEUE_FRAMES, 'app_src': str(EDITMASKS_SRC)},
                          env_edit, base)
-        check('Edit Masks: returned unexported frames first, then every other frame in name order',
-              edit['sorted'] == ['F02.jpeg', 'F04.jpeg', 'F01.jpeg', 'F03.jpeg', 'F05.jpeg', 'F06.jpeg'],
+        # No frame here would change the release (none is answered), so Edit
+        # Masks keeps returned frames first, then never-exported ones, then
+        # exported ones, each in name order (a frame whose export would change
+        # the release would go ahead of them all: _export_cut_route.py).
+        check('Edit Masks: returned unexported frames first, then never-exported, then exported, in name order',
+              edit['sorted'] == ['F02.jpeg', 'F04.jpeg', 'F03.jpeg', 'F05.jpeg', 'F01.jpeg', 'F06.jpeg'],
               edit['sorted'])
         check('Edit Masks: returned unexported frames first when shuffle is on',
               all(set(order[:2]) == {'F02.jpeg', 'F04.jpeg'} for order in edit['shuffled']), edit['shuffled'])
