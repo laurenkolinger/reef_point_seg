@@ -117,6 +117,22 @@ def ledger_row(clone, version):
         return next(r for r in csv.DictReader(fh) if r['version'] == version)
 
 
+def add_release_row(clone, zip_path, version):
+    """Append a row for zip_path to the stand-in clone's working RELEASES.csv (not committed)."""
+    with open(os.path.join(clone, 'RELEASES.csv'), 'a') as fh:
+        fh.write(f"{version},2026-12-31T00:00:00-04:00,LO,patch,,{os.path.basename(zip_path)},{sha(zip_path)},"
+                 f"{os.path.getsize(zip_path)},57,1,,,,\n")
+
+
+def rezipped(version):
+    """The pinned 0.1.0 tables in other bytes, under the name of release version."""
+    other = os.path.join(tmpdir('st_rezip_'), f'TCRMP_site_metadata_v{version}.zip')
+    with zipfile.ZipFile(PINNED) as src, zipfile.ZipFile(other, 'w', compression=zipfile.ZIP_DEFLATED) as dst:
+        for n in src.namelist():
+            dst.writestr(n, src.read(n))
+    return other
+
+
 def refused(fn, words):
     try:
         fn()
@@ -178,6 +194,31 @@ def test_only_a_zip_the_release_list_holds_is_read():
         for n in src.namelist():
             dst.writestr(n, src.read(n))
     refused(lambda: ST.load(other, settings()), ['not a release', sha(other), 'RELEASES.csv'])
+
+
+def test_the_release_list_is_read_as_committed_on_the_main_line():
+    """N17: a row added to RELEASES.csv by hand is no release until it is committed on the
+    package's main line; the record names the commit the list was read at."""
+    path, clone, home = stand_in_platform('st_n17_')
+    bad = rezipped('0.1.9')
+    git(clone, 'tag', 'v0.1.9', 'v0.1.1')
+    add_release_row(clone, bad, '0.1.9')
+    refused(lambda: ST.load(bad, path), ['not a release', sha(bad), 'committed', 'main line', 'RELEASES.csv'])
+    git(clone, 'checkout', '--quiet', '-b', 'side')
+    git(clone, 'commit', '--quiet', '-am', 'stand-in: a release row on a side branch')
+    ST._CACHE.clear()
+    refused(lambda: ST.load(bad, path), ['not a release', 'committed', 'main line'])
+    git(clone, 'checkout', '--quiet', 'main')
+    git(clone, 'merge', '--quiet', '--ff-only', 'side')
+    tip = git(clone, 'rev-parse', 'main').strip()
+    ST._CACHE.clear()
+    t = ST.load(bad, path)
+    check(t.version == '0.1.9' and t.record().get('release_list_commit') == tip,
+          f"read once committed on the main line, naming its commit: {t.record()}")
+    with open(os.path.join(clone, 'RELEASES.csv'), 'w') as fh:
+        fh.write('version,zip_file,zip_sha256\n')
+    ST._CACHE.clear()
+    check(ST.load(bad, path).version == '0.1.9', "the working file is never read: emptied, the committed list stands")
 
 
 def test_the_zip_is_hashed_and_read_from_one_read():
@@ -253,9 +294,8 @@ def test_oversized_zips_and_members_are_refused():
     with zipfile.ZipFile(PINNED) as src, zipfile.ZipFile(bomb, 'w', compression=zipfile.ZIP_DEFLATED) as dst:
         for n in src.namelist():
             dst.writestr(n, b'0' * (ST.MAX_ZIP_MEMBER_BYTES + 1) if n.endswith('/sites.csv') else src.read(n))
-    with open(os.path.join(clone, 'RELEASES.csv'), 'a') as fh:
-        fh.write(f"0.9.9,2026-12-31T00:00:00-04:00,LO,patch,,{os.path.basename(bomb)},{sha(bomb)},"
-                 f"{os.path.getsize(bomb)},57,1,,,,\n")
+    add_release_row(clone, bomb, '0.9.9')
+    git(clone, 'commit', '--quiet', '-am', 'stand-in: an oversized release')
     git(clone, 'tag', 'v0.9.9', 'v0.1.1')
     refused(lambda: ST.load(bomb, path), ['sites.csv', 'more than a site table holds'])
 
