@@ -11,7 +11,8 @@ Open Edit Masks) is pressed with its service row hidden, and fetch answers
 409 with label_set_changed, as app.py does.
 
 Covers, for each opener: the sentence is shown without a prefix; the
-service row and its Stop Service button stay shown.
+service row and its Stop Service button stay shown; the row says the
+annotator is running on the labels it was started with, never Starting.
 """
 
 # Keep this suite off the live mask registry, expert library and clip index
@@ -37,6 +38,9 @@ SENTENCE = ("The open annotator was started with the labels PA, OA, and this pro
             "PA, OA, OFAV. Press Stop Service, which saves its work and stops it, then Open Annotator "
             "to start it on the new labels.")
 
+# What the service row says once the refusal shows: the annotator is running.
+RUNNING_TEXT = 'Running on the labels it was started with'
+
 # Each opener: its function, the placeholder it opens, its service row, its
 # Stop button (None: the row holds it), and anything it needs set first.
 OPENERS = (
@@ -54,12 +58,15 @@ __PLACEHOLDER__ = () => ({closed: false, close() {}});
 __SETUP__
 const row = document.getElementById('__ROW__');
 row.style.display = 'none';
+document.getElementById('__ROW__'.replace('-service', '-health-text')).textContent = 'Starting...';
 const stop = __STOP__ ? document.getElementById(__STOP__) : null;
 if (stop) stop.style.display = 'none';
 fetch = async () => ({status: 409, json: async () => ({success: false, label_set_changed: true,
                                                         error: __SENTENCE__})});
 await __OPENER__();
-return {shown, row: row.style.display, stop: stop ? stop.style.display : 'none-needed'};
+const health = document.getElementById('__ROW__'.replace('-service', '-health-text'));
+return {shown, row: row.style.display, stop: stop ? stop.style.display : 'none-needed',
+        health: health.textContent};
 """
 
 _RESULTS = driver._RESULTS
@@ -81,6 +88,8 @@ def _case(label, opener, placeholder, row, stop, setup):
         driver.check(out['row'] == 'block', f'{label}: the service row stays shown ({out["row"]})')
         driver.check(out['stop'] in ('inline-block', 'none-needed'),
                      f'{label}: its Stop Service button stays shown ({out["stop"]})')
+        driver.check(out.get('health') == RUNNING_TEXT,
+                     f'{label}: the row says the annotator is running on its first labels, not starting ({out.get("health")!r})')
     test.__name__ = 'test_' + opener
     return test
 
