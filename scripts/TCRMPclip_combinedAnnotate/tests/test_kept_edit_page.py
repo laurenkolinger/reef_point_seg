@@ -15,7 +15,8 @@ kept and sent in order; a refusal the edit cannot survive (another picture,
 no binding, a model edit or a merge) keeps nothing; the kept edit outlives a
 switch to another frame; a frame that left the batch; a reopened picture that
 does not arrive in time; closing the tab warns while an edit is kept; the
-kept line and its buttons are in the page with tooltips; a drawn edit refused
+kept line and its buttons are in the page with tooltips and set no text
+below 12 px; a drawn edit refused
 after a switch to another frame is kept and its line names its frame; a
 reopen of the frame on screen saves it before reading it.
 
@@ -36,6 +37,9 @@ import _annotator_page_harness as H
 # The annotator page under test: the combined annotator unless VEGA_ANNOTATOR
 # names another.
 ANNOTATOR = os.environ.get('VEGA_ANNOTATOR', 'combinedAnnotate')
+# The legibility floor of the workflow-page design language: no rendered text
+# below 12 px (docs/superpowers/specs/2026-09-02-workflow-page-design.md).
+MIN_TEXT_PX = 12
 # The page's own wait for a reopened frame's picture before Send again gives
 # the edit back (the harness runs with a short one).
 PAGE_PICTURE_WAIT_MS = 10000
@@ -309,6 +313,10 @@ def markup_checks(text):
               '%s keeps a refusal through keepRefusedEdit' % fn)
     close = re.search(r'function warnBeforeClose\(.*?\n}\n', text, re.S)
     check(close is not None and 'keptEdits.length' in close.group(0), 'the close warning counts kept edits')
+    rules = re.findall(r'^\.kept-edit[^{]*\{[^}]*\}', text, re.M)
+    sizes = [float(v) for rule in rules for v in re.findall(r'font-size:\s*([0-9.]+)px', rule)]
+    check(rules and sizes and min(sizes) >= MIN_TEXT_PX,
+          'the kept line and its buttons set no text below %d px: %s' % (MIN_TEXT_PX, sizes))
     wait = re.search(r'const KEPT_PICTURE_WAIT_MS = (\d+);', text)
     check(wait is not None and int(wait.group(1)) == PAGE_PICTURE_WAIT_MS,
           'the page waits %d ms for a reopened picture' % PAGE_PICTURE_WAIT_MS)
