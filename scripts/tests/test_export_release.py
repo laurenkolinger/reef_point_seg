@@ -1,0 +1,535 @@
+"""scripts/_export_release.py: an interrupted export keeps the last valid release.
+
+Mandatory case "Failed export and failed registry write" (A05). A training
+export cut at any point (the process killed, the disk full, an exception
+part way through) leaves the last complete export exactly as it was and
+readable by Train; a half-written export is never read by Train; the next
+export says in one sentence that the earlier attempt was cut and where its
+pieces went (moved aside, never deleted); and Train reads only the pictures
+and label files the release names. No picture is copied per export.
+
+Covers: a first export; a second export cut by SIGKILL at every step and by
+an exception at every step; a disk-full write; the move of an existing
+top-level export (absolute and relative picture links) into its first
+generation, killed at every step; two exports at once; hostile releases (a
+pointer out of the folder, an unreadable release.json, a named label file
+gone); Train's view over a release, an old export_manifest.csv and an old
+cross-project composite.json; pinned_split.py end to end.
+
+Run: env/bin/python scripts/tests/test_export_release.py   (CUDA_VISIBLE_DEVICES="")
+"""
+import csv
+import errno
+import hashlib
+import json
+import multiprocessing
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.dirname(HERE)
+sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+import _isolation  # noqa: E402
+_isolation.install()
+
+_R = []
+_TMP = []
+MANIFEST_FIELDS = ['basename', 'n_masks', 'label_file', 'image_file', 'outcome',
+                   'preview_file', 'batch_name', 'image_path']
+PINNED = os.path.join(SCRIPTS, 'TCRMPtrain_oceankindCV', 'src', 'pinned_split.py')
+
+
+def _rel():
+    """The module under test, imported on first use so a missing module is a FAIL line."""
+    import _export_release as R
+    return R
+
+
+def check(c, m):
+    if not c:
+        raise AssertionError(m)
+
+
+def run(fn):
+    try:
+        fn()
+        _R.append((fn.__name__, True, ""))
+        print(f"  PASS {fn.__name__}")
+    except Exception as e:  # noqa: BLE001
+        _R.append((fn.__name__, False, f"{e}\n{traceback.format_exc()}"))
+        print(f"  FAIL {fn.__name__}: {e}")
+    finally:
+        try:
+            _rel().FAULT_HOOK = None
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def tmpdir(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    _TMP.append(d)
+    return d
+
+
+def frame_name(i):
+    """A TCRMP frame name: T1xx is training, T5xx validation, T6xx test."""
+    return f"TCRMP20240101_clip_BWR_T{[1, 5, 6][i % 3]}{i:02d}.jpeg"
+
+
+def picture_store(root, n):
+    """n small picture files under <root>/routed_input/raw, standing in for the real frames."""
+    raw = os.path.join(root, 'routed_input', 'raw')
+    os.makedirs(raw, exist_ok=True)
+    paths = []
+    for i in range(n):
+        p = os.path.join(raw, frame_name(i))
+        with open(p, 'wb') as fh:
+            fh.write(b'\xff\xd8' + bytes([i % 256]) * 64)
+        paths.append(p)
+    return paths
+
+
+def write_batch(gen_dir, pictures, labels, relative=False):
+    """Write one batch into gen_dir the way the annotators' exporter does:
+    a link per picture, a label file per frame written by rename, and the
+    cumulative manifest merged by basename."""
+    imgs = os.path.join(gen_dir, 'all_images')
+    lbls = os.path.join(gen_dir, 'all_labels')
+    os.makedirs(imgs, exist_ok=True)
+    os.makedirs(lbls, exist_ok=True)
+    rows = {}
+    mpath = os.path.join(gen_dir, 'export_manifest.csv')
+    if os.path.exists(mpath):
+        with open(mpath, newline='') as fh:
+            rows = {r['basename']: r for r in csv.DictReader(fh)}
+    for pic, text in zip(pictures, labels):
+        name = os.path.basename(pic)
+        stem = os.path.splitext(name)[0]
+        dest = os.path.join(imgs, name)
+        if not os.path.lexists(dest):
+            target = os.path.relpath(pic, imgs) if relative else pic
+            os.symlink(target, dest)
+        tmp = os.path.join(lbls, stem + '.txt.tmp')
+        with open(tmp, 'w') as fh:
+            fh.write(text)
+        os.replace(tmp, os.path.join(lbls, stem + '.txt'))
+        rows[stem] = {'basename': stem, 'n_masks': '1' if text else '0', 'label_file': stem + '.txt',
+                      'image_file': name, 'outcome': 'exported_with_masks' if text else 'exported_empty',
+                      'preview_file': '', 'batch_name': 'b', 'image_path': pic}
+    with open(mpath, 'w', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
+        w.writeheader()
+        for k in sorted(rows):
+            w.writerow(rows[k])
+    with open(os.path.join(gen_dir, 'data.yaml'), 'w') as fh:
+        fh.write('path: x\ntrain: all_images\nval: all_images\nnc: 1\nnames:\n  0: PA\n')
+    with open(os.path.join(gen_dir, 'export_log.txt'), 'a') as fh:
+        fh.write(f'exported {len(pictures)}\n')
+
+
+def export(export_dir, pictures, labels, relative=False):
+    """One complete export through the release module; returns the attempt."""
+    R = _rel()
+    with R.ExportAttempt(export_dir) as a:
+        write_batch(a.gen_dir, pictures, labels, relative=relative)
+        a.publish()
+    return a
+
+
+def view_of(export_dir):
+    """What a reader sees at the top of the export: every picture link's real
+    target, every label file's bytes, the manifest and data.yaml bytes."""
+    out = {}
+    imgs = os.path.join(export_dir, 'all_images')
+    lbls = os.path.join(export_dir, 'all_labels')
+    for n in sorted(os.listdir(imgs)):
+        out['img:' + n] = os.path.realpath(os.path.join(imgs, n))
+        check(os.path.exists(os.path.join(imgs, n)), f"picture link {n} resolves")
+    for n in sorted(os.listdir(lbls)):
+        with open(os.path.join(lbls, n), 'rb') as fh:
+            out['lbl:' + n] = hashlib.sha256(fh.read()).hexdigest()
+    for n in ('export_manifest.csv', 'data.yaml'):
+        p = os.path.join(export_dir, n)
+        if os.path.exists(p):
+            with open(p, 'rb') as fh:
+                out[n] = hashlib.sha256(fh.read()).hexdigest()
+    return out
+
+
+def files_under(path):
+    n = 0
+    for _root, dirs, files in os.walk(path):
+        n += len(files) + sum(1 for d in dirs if os.path.islink(os.path.join(_root, d)))
+    return n
+
+
+def first_release(prefix, n=6):
+    d = tmpdir(prefix)
+    exp = os.path.join(d, 'step4test_combinedAnnotate')
+    os.makedirs(exp)
+    pics = picture_store(d, n + 4)
+    export(exp, pics[:n], ['0 0.1 0.1 0.2 0.1 0.2 0.2\n' if i % 2 else '' for i in range(n)])
+    return d, exp, pics
+
+
+def _child_export(export_dir, pictures, labels, kill_at, kill_mid_labels):
+    """Runs in a forked child: an export that SIGKILLs itself at one step."""
+    R = _rel()
+
+    def hook(name):
+        if name == kill_at:
+            os.kill(os.getpid(), signal.SIGKILL)
+    R.FAULT_HOOK = hook
+    with R.ExportAttempt(export_dir) as a:
+        if kill_mid_labels:
+            write_batch(a.gen_dir, pictures[:1], labels[:1])
+            os.kill(os.getpid(), signal.SIGKILL)
+        write_batch(a.gen_dir, pictures, labels)
+        a.publish()
+
+
+def killed_export(export_dir, pictures, labels, kill_at=None, kill_mid_labels=False):
+    ctx = multiprocessing.get_context('fork')
+    p = ctx.Process(target=_child_export, args=(export_dir, pictures, labels, kill_at, kill_mid_labels))
+    p.start()
+    p.join(60)
+    return p.exitcode
+
+
+STEPS = ('locked', 'recovered', 'seeded', 'release_written', 'switched', 'linked', 'rotated')
+
+
+def test_first_export_publishes_a_generation_behind_fixed_links():
+    R = _rel()
+    d, exp, pics = first_release('a05_first_')
+    cur = os.path.join(exp, R.RELEASE_DIR, R.CURRENT)
+    check(os.path.islink(cur), "_export/current is a link")
+    gen = os.path.realpath(cur)
+    check(os.path.isfile(os.path.join(gen, R.RELEASE_FILE)), "the generation holds release.json")
+    for name in ('all_images', 'all_labels', 'data.yaml', 'export_manifest.csv', 'export_log.txt'):
+        top = os.path.join(exp, name)
+        check(os.path.islink(top), f"{name} at the top is a link")
+        check(not os.path.isabs(os.readlink(top)), f"{name}'s link is relative: {os.readlink(top)}")
+        check(os.path.realpath(top) == os.path.join(gen, name), f"{name} resolves into the current generation")
+    with open(os.path.join(gen, R.RELEASE_FILE)) as fh:
+        rel = json.load(fh)
+    check(sorted(rel['images']) == sorted(os.path.basename(p) for p in pics[:6]),
+          f"release.json names the six pictures: {sorted(rel['images'])}")
+    check(rel['images'][frame_name(0)] == os.path.splitext(frame_name(0))[0] + '.txt', "and each one's label file")
+
+
+def test_second_export_reuses_links_and_copies_no_picture():
+    R = _rel()
+    d, exp, pics = first_release('a05_links_')
+    g1 = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    export(exp, pics[6:8], ['', '0 0.3 0.3 0.4 0.3 0.4 0.4\n'])
+    g2 = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    check(g1 != g2, "a new generation is current")
+    lbl = os.path.splitext(frame_name(1))[0] + '.txt'
+    check(os.stat(os.path.join(g1, 'all_labels', lbl)).st_ino == os.stat(os.path.join(g2, 'all_labels', lbl)).st_ino,
+          "an unchanged label file is a hard link, not a copy")
+    for n in os.listdir(os.path.join(g2, 'all_images')):
+        check(os.path.islink(os.path.join(g2, 'all_images', n)), f"picture {n} is a link")
+    check(len(os.listdir(os.path.join(exp, 'all_images'))) == 8, "the release holds all eight pictures")
+    check(os.path.isdir(g1), "the generation before stays for a rollback")
+
+
+def test_kill_at_every_step_keeps_the_last_release():
+    R = _rel()
+    for step in STEPS + ('mid_labels',):
+        d, exp, pics = first_release('a05_kill_')
+        before = view_of(exp)
+        code = killed_export(exp, pics[6:9], ['', '0 0.5 0.5 0.6 0.5 0.6 0.6\n', ''],
+                             kill_at=None if step == 'mid_labels' else step,
+                             kill_mid_labels=(step == 'mid_labels'))
+        check(code == -signal.SIGKILL, f"{step}: the child was killed ({code})")
+        after = view_of(exp)
+        published = step in ('switched', 'linked', 'rotated')
+        if published:
+            check(len([k for k in after if k.startswith('img:')]) == 9,
+                  f"{step}: killed after the switch, the new release is whole")
+        else:
+            check(after == before, f"{step}: the last release is exactly as it was")
+        v = R.training_view(exp)
+        check(sorted(v.names) == sorted(k[4:] for k in after if k.startswith('img:')),
+              f"{step}: Train reads exactly the published release")
+        a = export(exp, pics[9:10], [''])
+        if published:
+            check(a.notice == '', f"{step}: a published export is not reported as cut: {a.notice!r}")
+        else:
+            check(a.notice.count('.') == 1 and 'cut' in a.notice and '_superseded' in a.notice,
+                  f"{step}: the next export says in one sentence it was cut and where the pieces went: {a.notice!r}")
+            hold = os.path.join(exp, '_superseded')
+            if step not in ('locked', 'recovered'):
+                check(os.path.isdir(hold) and files_under(hold) > 0, f"{step}: the pieces were moved aside, not deleted")
+        with open(os.path.join(exp, 'export_log.txt')) as fh:
+            log = fh.read()
+        if a.notice:
+            check(a.notice in log, f"{step}: the sentence is in export_log.txt")
+
+
+def test_exception_at_every_step_keeps_the_last_release():
+    R = _rel()
+    for step in STEPS:
+        d, exp, pics = first_release('a05_exc_')
+        before = view_of(exp)
+
+        def hook(name, _s=step):
+            if name == _s:
+                raise RuntimeError(f"injected at {_s}")
+        R.FAULT_HOOK = hook
+        raised = False
+        try:
+            export(exp, pics[6:8], ['', ''])
+        except RuntimeError:
+            raised = True
+        R.FAULT_HOOK = None
+        check(raised, f"{step}: the injected error reaches the caller")
+        if step in ('switched', 'linked', 'rotated'):
+            check(len(os.listdir(os.path.join(exp, 'all_images'))) == 8, f"{step}: after the switch the new release stands")
+        else:
+            check(view_of(exp) == before, f"{step}: the last release is exactly as it was")
+        a = export(exp, pics[8:9], [''])
+        check(os.path.exists(os.path.join(exp, 'all_images', frame_name(8))), f"{step}: the next export publishes")
+        if step not in ('switched', 'linked', 'rotated', 'locked', 'recovered'):
+            check('cut' in a.notice, f"{step}: and says the earlier attempt was cut: {a.notice!r}")
+
+
+def test_disk_full_while_writing_keeps_the_last_release():
+    R = _rel()
+    d, exp, pics = first_release('a05_full_')
+    before = view_of(exp)
+    real_replace = os.replace
+    calls = {'n': 0}
+
+    def full(src, dst, *a, **k):
+        if str(dst).endswith('.txt'):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise OSError(errno.ENOSPC, 'No space left on device', dst)
+        return real_replace(src, dst, *a, **k)
+    os.replace = full
+    try:
+        try:
+            export(exp, pics[6:9], ['', '', ''])
+            raise AssertionError("a full disk must stop the export")
+        except OSError as e:
+            check(e.errno == errno.ENOSPC, "the full-disk error reaches the caller")
+    finally:
+        os.replace = real_replace
+    check(view_of(exp) == before, "the last release is exactly as it was")
+    a = export(exp, pics[6:7], [''])
+    check('cut' in a.notice, f"the next export says so: {a.notice!r}")
+
+
+def _legacy_export(d, pics, relative):
+    """An export written by the code before generations: real folders at the top."""
+    exp = os.path.join(d, 'step4test_combinedAnnotate')
+    os.makedirs(exp)
+    write_batch(exp, pics, ['' if i % 2 else '0 0.1 0.1 0.2 0.1 0.2 0.2\n' for i in range(len(pics))],
+                relative=relative)
+    return exp
+
+
+def test_existing_export_moves_into_its_first_generation():
+    R = _rel()
+    for relative in (False, True):
+        d = tmpdir('a05_legacy_')
+        pics = picture_store(d, 6)
+        exp = _legacy_export(d, pics[:4], relative)
+        before = view_of(exp)
+        a = export(exp, pics[4:5], [''])
+        check(os.path.islink(os.path.join(exp, 'all_labels')), f"relative={relative}: all_labels is now a link")
+        after = view_of(exp)
+        for k, v in before.items():
+            if k.startswith(('img:', 'lbl:')):
+                check(after.get(k) == v, f"relative={relative}: {k} unchanged after the move")
+        check(len([k for k in after if k.startswith('img:')]) == 5, "the new frame joins the four old ones")
+        hold = os.path.join(exp, '_superseded')
+        check(files_under(hold) >= 8, f"relative={relative}: the old real folders were moved aside, not removed")
+
+
+def test_kill_while_moving_an_existing_export():
+    R = _rel()
+    for step in ('migrate_seeded', 'migrate_switched', 'migrate_linked_all_images',
+                 'migrate_linked_all_labels', 'migrate_done'):
+        d = tmpdir('a05_legkill_')
+        pics = picture_store(d, 6)
+        exp = _legacy_export(d, pics[:4], True)
+        before = view_of(exp)
+        code = killed_export(exp, pics[4:5], [''], kill_at=step)
+        check(code == -signal.SIGKILL, f"{step}: killed")
+        mid = view_of(exp)
+        check({k: v for k, v in mid.items() if k.startswith(('img:', 'lbl:'))}
+              == {k: v for k, v in before.items() if k.startswith(('img:', 'lbl:'))},
+              f"{step}: the old export reads the same at every instant")
+        export(exp, pics[4:5], [''])
+        check(len(os.listdir(os.path.join(exp, 'all_images'))) == 5, f"{step}: the next export finishes the move and publishes")
+
+
+def _child_plain(export_dir, pictures, labels, go):
+    go.wait(30)
+    export(export_dir, pictures, labels)
+
+
+def test_two_exports_at_once_are_taken_in_turn():
+    d, exp, pics = first_release('a05_two_')
+    ctx = multiprocessing.get_context('fork')
+    go = ctx.Event()
+    ps = [ctx.Process(target=_child_plain, args=(exp, [pics[6 + i]], [''], go)) for i in range(2)]
+    for p in ps:
+        p.start()
+    go.set()
+    for p in ps:
+        p.join(60)
+    check([p.exitcode for p in ps] == [0, 0], f"both exports finished: {[p.exitcode for p in ps]}")
+    names = sorted(os.listdir(os.path.join(exp, 'all_images')))
+    check(frame_name(6) in names and frame_name(7) in names, "neither batch was lost to the other")
+
+
+def test_lock_lives_off_the_synced_drive():
+    R = _rel()
+    d, exp, pics = first_release('a05_lockhome_')
+    p = R.lock_path(exp)
+    check(p.startswith(os.path.expanduser('~/.local/state/vicarius/')), f"the lock is under ~/.local/state/vicarius: {p}")
+    for root, _dirs, files in os.walk(exp):
+        check(not any(f.endswith('.lock') for f in files), f"no lock file inside the export: {root}")
+
+
+def test_hostile_release_pointers_are_refused():
+    R = _rel()
+    d, exp, pics = first_release('a05_hostile_')
+    cur = os.path.join(exp, R.RELEASE_DIR, R.CURRENT)
+    os.replace(cur, cur + '.keep')
+    os.symlink('../../..', cur)
+    try:
+        R.training_view(exp)
+        raise AssertionError("a pointer out of _export must be refused")
+    except R.ReleaseError as e:
+        check('current' in str(e), f"the refusal names the pointer: {e}")
+    os.unlink(cur)
+    os.replace(cur + '.keep', cur)
+    gen = os.path.realpath(cur)
+    with open(os.path.join(gen, R.RELEASE_FILE), 'w') as fh:
+        fh.write('{not json')
+    try:
+        R.training_view(exp)
+        raise AssertionError("an unreadable release.json must be refused")
+    except R.ReleaseError as e:
+        check('release.json' in str(e), f"the refusal names the file: {e}")
+
+
+def test_train_never_reads_a_file_the_release_does_not_name():
+    R = _rel()
+    d, exp, pics = first_release('a05_unnamed_')
+    gen = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    stray = pics[9]
+    os.symlink(stray, os.path.join(gen, 'all_images', os.path.basename(stray)))
+    with open(os.path.join(gen, 'all_labels', os.path.splitext(os.path.basename(stray))[0] + '.txt'), 'w') as fh:
+        fh.write('')
+    v = R.training_view(exp)
+    check(os.path.basename(stray) not in v.names, "the stray picture is not named")
+    check(v.unnamed_images == [os.path.basename(stray)], f"and is counted as unnamed: {v.unnamed_images}")
+    os.unlink(os.path.join(gen, 'all_labels', os.path.splitext(frame_name(0))[0] + '.txt'))
+    try:
+        R.training_view(exp)
+        raise AssertionError("a named label file that is gone must stop Train")
+    except R.ReleaseError as e:
+        check('missing' in str(e), f"the refusal says a named file is missing: {e}")
+
+
+def test_train_follows_an_old_export_manifest():
+    R = _rel()
+    d = tmpdir('a05_oldmanifest_')
+    pics = picture_store(d, 4)
+    exp = _legacy_export(d, pics[:3], False)
+    # The 129 case: an empty label file left on disk while the manifest row says left out.
+    os.symlink(pics[3], os.path.join(exp, 'all_images', os.path.basename(pics[3])))
+    with open(os.path.join(exp, 'all_labels', os.path.splitext(os.path.basename(pics[3]))[0] + '.txt'), 'w') as fh:
+        fh.write('')
+    with open(os.path.join(exp, 'export_manifest.csv'), 'a', newline='') as fh:
+        csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS).writerow(
+            {'basename': os.path.splitext(os.path.basename(pics[3]))[0], 'n_masks': '0', 'label_file': '',
+             'image_file': '', 'outcome': 'left_out_unanswered', 'preview_file': '', 'batch_name': 'b',
+             'image_path': pics[3]})
+    v = R.training_view(exp)
+    check(v.source == 'export_manifest', f"an export from before generations is read by its manifest: {v.source}")
+    check(sorted(v.names) == sorted(os.path.basename(p) for p in pics[:3]), f"only the exported rows: {sorted(v.names)}")
+    check(os.path.basename(pics[3]) in v.unnamed_images, "the left-out frame's leftover files are not read")
+
+
+def test_train_follows_an_old_cross_project_set():
+    R = _rel()
+    d = tmpdir('a05_oldset_')
+    pics = picture_store(d, 4)
+    cdir = os.path.join(d, '_composite', 'set_a')
+    for sub in ('all_images', 'all_labels'):
+        os.makedirs(os.path.join(cdir, sub))
+    for p in pics:
+        os.symlink(p, os.path.join(cdir, 'all_images', os.path.basename(p)))
+        with open(os.path.join(cdir, 'all_labels', os.path.splitext(os.path.basename(p))[0] + '.txt'), 'w') as fh:
+            fh.write('')
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in pics]
+    with open(os.path.join(cdir, 'composite.json'), 'w') as fh:
+        json.dump({'name': 'set_a', 'negatives': [stems[0]]}, fh)
+    with open(os.path.join(cdir, 'composite_manifest.csv'), 'w', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(['basename', 'label', 'project_id', 'uid', 'status', 'source_type', 'reviewer',
+                    'chosen_by_preference', 'at'])
+        w.writerow([stems[1], 'PA', 'p', 'u', 'accepted', 'manual_click', 'AT', '', ''])
+    with open(os.path.join(cdir, 'data.yaml'), 'w') as fh:
+        fh.write('names:\n  0: PA\n')
+    v = R.training_view(cdir)
+    check(v.source == 'composite', f"an old set is read by composite.json: {v.source}")
+    check(sorted(v.names) == sorted(os.path.basename(p) for p in pics[:2]), f"only its negatives and masked frames: {v.names}")
+
+
+def test_pinned_split_reads_only_the_release():
+    R = _rel()
+    d, exp, pics = first_release('a05_split_', n=9)
+    gen = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    stray = pics[10]
+    os.symlink(stray, os.path.join(gen, 'all_images', os.path.basename(stray)))
+    with open(os.path.join(gen, 'all_labels', os.path.splitext(os.path.basename(stray))[0] + '.txt'), 'w') as fh:
+        fh.write('')
+    out = os.path.join(d, 'step6', 'dataset')
+    os.makedirs(out)
+    r = subprocess.run([sys.executable, '-B', PINNED, '--src', exp, '--out', out, '--min_samples', '0'],
+                       capture_output=True, text=True, timeout=300)
+    check(r.returncode == 0, f"pinned_split runs: {r.returncode} {r.stdout[-800:]} {r.stderr[-800:]}")
+    written = []
+    for split in ('train', 'valid', 'test'):
+        written += os.listdir(os.path.join(out, split, 'images'))
+    check(os.path.basename(stray) not in written, "the stray picture never reaches the dataset")
+    check(len(written) == 9, f"every named picture does: {len(written)}")
+    check('not named' in r.stdout, f"one warning line counts the unnamed file: {r.stdout[-600:]}")
+    os.unlink(os.path.join(gen, 'all_labels', os.path.splitext(frame_name(0))[0] + '.txt'))
+    out2 = os.path.join(d, 'step6b', 'dataset')
+    os.makedirs(out2)
+    r = subprocess.run([sys.executable, '-B', PINNED, '--src', exp, '--out', out2, '--min_samples', '0'],
+                       capture_output=True, text=True, timeout=300)
+    check(r.returncode == 2, f"a named label file that is gone stops the split: {r.returncode}")
+    check(not os.listdir(out2) or not os.path.isdir(os.path.join(out2, 'train')), "and nothing is written")
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            run(fn)
+    for t in _TMP:
+        shutil.rmtree(t, ignore_errors=True)
+    left = [t for t in _TMP if os.path.exists(t)]
+    print("fixtures removed" if not left else f"fixtures NOT removed: {left}")
+    ok = sum(1 for _, p, _ in _R if p)
+    for n, p, det in _R:
+        if not p:
+            print(f"\n--- {n}\n{det}")
+    print(f"\n{ok}/{len(_R)} passed")
+    sys.exit(0 if ok == len(_R) and not left else 1)
