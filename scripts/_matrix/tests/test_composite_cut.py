@@ -175,9 +175,13 @@ def rebuild_killed_at_every_step_keeps_the_last_set():
             note = res.get("recovered") or ""
             if step == "set_exchanged":
                 check("_superseded" in note, f"{step}: the old set left beside the new one is moved aside and named: {note!r}")
+            elif step == "set_recovered":
+                # Killed before the build folder existed: nothing was written.
+                check("cut" in note and "nothing to move" in note, f"{step}: the next build says so: {note!r}")
             elif not done:
                 check("cut" in note and "_superseded" in note, f"{step}: the next build says so: {note!r}")
-            check(held_files(root) > 0, f"{step}: nothing a cut left was removed")
+            if step != "set_recovered":
+                check(held_files(root) > 0, f"{step}: nothing a cut left was removed")
             check(not os.path.exists(d + ".rebuild-tmp") and not os.path.exists(d + ".rebuild-backup"),
                   f"{step}: no build or backup folder is left beside the set")
         finally:

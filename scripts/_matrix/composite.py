@@ -36,7 +36,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -53,6 +52,8 @@ if _PKG_SCRIPTS not in sys.path:
     sys.path.insert(0, _PKG_SCRIPTS)
 
 from _reefreview import negatives as NEG  # noqa: E402
+from _export_release import LocalLock, exchange, names_on_disk, write_release  # noqa: E402
+from _superseded import stamp_now, supersede  # noqa: E402
 from _reefreview.clock import now_ast  # noqa: E402
 from _reefreview.eml_writer import write_eml  # noqa: E402
 # The single place a training project's run dir is written, for either kind of
@@ -613,8 +614,99 @@ def _source_projects(manifest):
             for pid in sorted(counts, key=lambda p: (-counts[p], p))]
 
 
+# Tests set this to a callable taking a step name, to kill or fail a build
+# at that step. It is None in every real run.
+FAULT_HOOK = None
+
+# Where the build before this one went: the set's own folder name inside the
+# composite root's holding folder, <root>/_superseded/<stamp>/.
+_HOLDING_DIR = "_superseded"
+
+
+def _step(name):
+    """Mark one step of a build; a test hook may stop the process here."""
+    if FAULT_HOOK is not None:
+        FAULT_HOOK(name)
+
+
+def _recover_set(root, name, earlier, stamp):
+    """Settle what a cut build of set `name` left, before a new build starts.
+
+    A set whose folder is missing while its backup folder exists (the older
+    two-rename swap, cut between its renames) is restored from the backup.
+    A leftover build folder or backup folder is moved, whole, into
+    <root>/_superseded/<stamp>/, never removed.
+
+    Returns:
+        One sentence for the build's result when anything was cut, else ''.
+    """
+    out_dir = os.path.join(root, name)
+    tmp_dir = out_dir + _REBUILD_TMP_SUFFIX
+    backup_dir = out_dir + _REBUILD_BACKUP_SUFFIX
+    restored = False
+    if not os.path.lexists(out_dir) and os.path.isdir(backup_dir) and not os.path.islink(backup_dir):
+        os.rename(backup_dir, out_dir)
+        restored = True
+    moved = 0
+    for leftover in (tmp_dir, backup_dir):
+        if os.path.lexists(leftover):
+            moved += sum(len(f) for _r, _d, f in os.walk(leftover)) or 1
+            supersede(leftover, base_dir=root, stamp=stamp, log=log.info,
+                      rel_name=os.path.basename(leftover))
+    if not (moved or restored or earlier):
+        return ""
+    if moved or restored:
+        parts = []
+        if restored:
+            parts.append("restored the set from its backup")
+        if moved:
+            parts.append(f"moved what it left beside the set ({moved} files) to {_HOLDING_DIR}/{stamp}")
+        return ("The build before this one was cut before it finished, so VICARIUS "
+                + " and ".join(parts) + ", and the set at its name is the last complete one.")
+    return ("The build before this one was cut before it wrote anything, so there was nothing "
+            "to move and the set at its name is as it was.")
+
+
 def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
-                     source_types=None, rebuild=False, project_ids=None):
+                    source_types=None, rebuild=False, project_ids=None):
+    """Assemble a composite export, published only once complete.
+
+    The set is always written into <name>.rebuild-tmp beside its own folder,
+    with release.json written last, then moved to its name in one step: by
+    one rename for a first build, by one atomic exchange for a rebuild,
+    after which the set it replaced is moved into
+    <composite root>/_superseded/<stamp>/. A cut at any step leaves the
+    set that was there before exactly as it was; the next build settles
+    what the cut left (_recover_set) and says so in result["recovered"].
+    One build per set at a time, under a lock on this machine's own disk.
+    The arguments, the result and the errors are those of
+    _build_composite_locked below.
+    """
+    name = sanitize_name(name)
+    root = composite_root(inprocess_root)
+    lock = LocalLock(os.path.join(root, name))
+    earlier = lock.take()
+    try:
+        lock.write({"pid": os.getpid(), "set": name, "started_at": now_ast()})
+        stamp = stamp_now()
+        notice = _recover_set(root, name, earlier, stamp)
+        if notice:
+            log.info("[composite] %s", notice)
+        _step("set_recovered")
+        result = _build_composite_locked(inprocess_root, name, labels, by, matrix, source_types,
+                                         rebuild, project_ids, stamp)
+        result["recovered"] = notice
+        lock.finish()
+        return result
+    except (CompositeExists, ValueError):
+        lock.finish()
+        raise
+    finally:
+        lock.release()
+
+
+def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matrix=None,
+                            source_types=None, rebuild=False, project_ids=None, stamp=""):
     """Assemble a composite export. Returns the route result dict (spec 4.1).
     Raises CompositeExists when the directory already exists and rebuild is
     not True, and ValueError (before anything is written) when the resolved
@@ -643,12 +735,10 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
         raise CompositeExists(out_dir)
 
     previous_meta = _read_composite_json(out_dir) if exists else None
-    tmp_dir = None
-    if exists:
-        tmp_dir = out_dir + _REBUILD_TMP_SUFFIX
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir)
-    build_dir = tmp_dir if exists else out_dir
+    # Always beside the set, never in it: a cut build leaves no half-written
+    # set at the set's own name. build_composite has already moved aside any
+    # build folder a cut left here.
+    build_dir = out_dir + _REBUILD_TMP_SUFFIX
 
     decisions, images, counters = resolve(inprocess_root, labels, matrix,
                                           source_types=source_types,
@@ -829,17 +919,21 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     except Exception as e:
         log.warning("EML write failed for composite %s (non-fatal): %s", out_dir, e)
 
-    if exists:
-        # Atomic swap: rename() cannot replace a non-empty directory, so the
-        # old out_dir is moved aside first (freeing the name), then the new
-        # build is moved into place. Each step is a single os.replace (one
-        # rename syscall); on any failure the old content is restored.
-        #
-        # Held under composite_lock so a create-project call cannot read the
-        # old composite.json, have the directory swapped underneath it, and
-        # then write its linked_projects append into a directory that is about
-        # to be removed. The lock covers only the two renames, never the build.
-        with composite_lock(inprocess_root):
+    _step("set_built")
+    # Last file of the build: Train reads exactly the pictures it names.
+    write_release(build_dir, names_on_disk(build_dir), {"set": meta["name"], "built_at": meta["created_at"]})
+    _step("set_release_written")
+
+    # Publish in one step. Held under composite_lock so a create-project
+    # call cannot read the old composite.json, have the folder swapped
+    # underneath it, and then write its linked_projects append into the set
+    # that is about to be moved aside. The lock covers only the publish,
+    # never the build.
+    with composite_lock(inprocess_root):
+        if not exists:
+            os.rename(build_dir, out_dir)
+            _step("set_exchanged")
+        else:
             # linked_projects may have grown while this build ran; re-read it
             # under the lock so a project minted mid-build is not dropped.
             live_meta = _read_composite_json(out_dir)
@@ -849,19 +943,12 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
                     meta["linked_projects"].append(run_name)
             if live_linked != (previous_meta or {}).get("linked_projects"):
                 _write_json_atomic(os.path.join(build_dir, "composite.json"), meta)
-            backup_dir = out_dir + _REBUILD_BACKUP_SUFFIX
-            if os.path.exists(backup_dir):
-                shutil.rmtree(backup_dir)
-            os.replace(out_dir, backup_dir)
-            try:
-                os.replace(build_dir, out_dir)
-            except Exception:
-                if os.path.exists(out_dir):
-                    shutil.rmtree(out_dir, ignore_errors=True)
-                os.replace(backup_dir, out_dir)
-                raise
-            else:
-                shutil.rmtree(backup_dir, ignore_errors=True)
+            old_dir = _swap_in(build_dir, out_dir)
+            _step("set_exchanged")
+            # The set this build replaced is moved aside whole, never removed.
+            supersede(old_dir, base_dir=composite_root(inprocess_root), stamp=stamp or stamp_now(),
+                      log=log.info, rel_name=os.path.basename(out_dir))
+        _step("set_old_aside")
 
     result = {"success": True, "out_dir": out_dir}
     result.update(meta)
@@ -871,6 +958,27 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     result["left_out_lines"] = NEG.left_out_lines(meta["left_out"])
     result["left_out_where"] = NEG.left_out_where(meta["left_out"], noun="image")
     return result
+
+
+def _swap_in(build_dir, out_dir):
+    """Put the finished build at the set's name and return where the old set is.
+
+    One atomic exchange where the system offers it: the build takes the
+    set's name and the old set takes the build's, with no instant at which
+    the name is empty. Elsewhere, two renames, the old set restored if the
+    second fails, and a backup folder that the next build restores from if
+    the process dies between them.
+    """
+    if exchange(build_dir, out_dir):
+        return build_dir
+    backup_dir = out_dir + _REBUILD_BACKUP_SUFFIX
+    os.replace(out_dir, backup_dir)
+    try:
+        os.replace(build_dir, out_dir)
+    except BaseException:
+        os.replace(backup_dir, out_dir)
+        raise
+    return backup_dir
 
 
 def _source_filter_line(meta):

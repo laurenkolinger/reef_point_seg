@@ -76,6 +76,13 @@ if _SRC_DIR not in sys.path:
 from detect_dataset import (SPLIT_FINGERPRINT_SCHEME, refuse_pins_for_absent_images,  # noqa: E402
                             set_aside_images, split_fingerprint)
 from _superseded import stamp_now  # noqa: E402
+# scripts/_export_release.py resolves an export to the files its release
+# names; scripts/ sits two folders up and is put on the path here for a
+# caller that imports this file without it.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[2])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.append(_SCRIPTS_DIR)
+from _export_release import ReleaseError, training_view  # noqa: E402
 
 # Atlantic Standard Time, fixed UTC-4, no daylight saving.
 AST = timezone(timedelta(hours=-4))
@@ -266,16 +273,37 @@ def label_line_classes(label_path: str) -> list[int]:
 
 
 def build_image_index(src_dir):
-    """Return sorted list of image basenames present in all_images/, and the
-    label dir path (labels may or may not exist per image)."""
-    image_dir = os.path.join(src_dir, 'all_images')
-    label_dir = os.path.join(src_dir, 'all_labels')
-    if not os.path.isdir(image_dir):
-        raise FileNotFoundError(f"Source directory {image_dir} does not exist")
-    if not os.path.isdir(label_dir):
-        raise FileNotFoundError(f"Source directory {label_dir} does not exist")
-    images = sorted(os.listdir(image_dir))
-    return images, image_dir, label_dir
+    """The pictures Train reads from src_dir, and the folders they are in.
+
+    The source is resolved once by scripts/_export_release.training_view:
+    an annotator export reads its current generation's release.json, a
+    cross-project set its own release.json, and an export or set made
+    before releases the rows its export_manifest.csv marks exported or the
+    frames its composite.json names. A picture or label file the source
+    does not name is never read, and one line says how many there were. A
+    source that names nothing (no release and no manifest) is read whole,
+    as before, and one line says so.
+
+    Returns:
+        (sorted picture names, all_images folder, all_labels folder), the
+        folders being the release's own, so a switch to a newer release
+        while this run reads cannot mix two releases.
+
+    Raises:
+        FileNotFoundError: all_images or all_labels is missing.
+        ReleaseError (a ValueError): the release is broken or names a file
+            that is gone.
+    """
+    view = training_view(src_dir)
+    if view.names is None:
+        print(f"[pinned_split] {src_dir} names no files (no release.json or export manifest); "
+              f"every picture in {view.image_dir} is read")
+        images = sorted(os.listdir(view.image_dir))
+    else:
+        images = sorted(view.names)
+    for line in view.warning_lines():
+        print(line)
+    return images, view.image_dir, view.label_dir
 
 
 def label_path_for(image_name: str, label_dir: str) -> str:
@@ -859,8 +887,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {e}")
         sys.exit(2)
 
-    images, image_dir, label_dir = build_image_index(src_dir)
-    original_names = load_original_names(src_dir)
+    try:
+        images, image_dir, label_dir = build_image_index(src_dir)
+    except ReleaseError as e:
+        print(f"ERROR: {e}")
+        sys.exit(2)
+    original_names = load_original_names(os.path.dirname(image_dir))
 
     degrade_warning = None
     created_at = None

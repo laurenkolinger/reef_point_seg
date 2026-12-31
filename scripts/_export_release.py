@@ -1,0 +1,683 @@
+"""Module: _export_release
+Purpose: Publish a training export so that a cut at any point (the process
+    killed, the disk full, an exception part way through) leaves the last
+    complete export exactly as it was, and give Train a view that reads only
+    the pictures and label files a release names.
+Inputs: an annotator's export folder (step4test_combinedAnnotate, or an
+    Annotate Images session folder); a training source folder for Train.
+Outputs: <export>/_export/g-<NNNN>-<YYYYMMDD-HHMMSS>/ generation folders, the
+    pointer link <export>/_export/current, fixed relative links at the top of
+    the export (all_images, all_labels, data.yaml, export_manifest.csv,
+    export_log.txt, eml.xml), release.json in every finished generation, and
+    <export>/_superseded/<stamp>/ for every piece set aside. Nothing is
+    deleted: a cut attempt's pieces and old generations are moved aside.
+
+How a publish works:
+  1. ExportAttempt takes an exclusive lock kept on this machine's own disk
+     (~/.local/state/vicarius/reef_point_seg/export_locks/), records the
+     attempt in it, and moves aside every generation a cut attempt left.
+  2. An export written before generations existed (real folders at the top)
+     is moved into a first generation by hard links, each top-level name
+     swapped for its link by one atomic exchange, the real folders then
+     moved aside.
+  3. A new generation is seeded from the current one with links only (hard
+     links to label files and copied pictures, new symbolic links for linked
+     pictures), so no picture is copied; the caller writes the batch into it,
+     replacing every file it changes by rename.
+  4. publish() writes release.json last, then switches the pointer with one
+     rename. A generation without release.json, or one never switched to, is
+     the pieces of a cut attempt.
+
+Example:
+    with ExportAttempt(export_dir, log=print) as attempt:
+        export_batch(segs, export_dir, class_map, write_dir=attempt.gen_dir)
+        attempt.publish()
+    attempt.notice   # one sentence when the attempt before was cut, else ''
+"""
+
+import csv
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+from datetime import datetime, timedelta, timezone
+
+from _superseded import stamp_now, supersede
+
+# Atlantic Standard Time, fixed UTC-4.
+AST = timezone(timedelta(hours=-4))
+
+RELEASE_DIR = '_export'
+CURRENT = 'current'
+RELEASE_FILE = 'release.json'
+GENERATION_PREFIX = 'g-'
+HOLDING_DIR = '_superseded'
+RELEASE_SCHEMA_VERSION = 1
+
+# The export names a reader opens at the top of the export folder. Each one
+# becomes a fixed relative link into _export/current/.
+PUBLISHED_NAMES = ('all_images', 'all_labels', 'data.yaml', 'export_manifest.csv',
+                   'export_log.txt', 'eml.xml')
+# Small files a new generation starts from as copies (they are rewritten or
+# appended to, so a hard link would write through into the release).
+COPIED_FILES = ('data.yaml', 'export_manifest.csv', 'export_log.txt', 'eml.xml', 'class_map.json')
+EXPORTED_OUTCOMES = ('exported_with_masks', 'exported_empty')
+COMPOSITE_MANIFEST = 'composite_manifest.csv'
+COMPOSITE_JSON = 'composite.json'
+EXPORT_MANIFEST = 'export_manifest.csv'
+
+LOCK_HOME = os.path.join('~', '.local', 'state', 'vicarius', 'reef_point_seg', 'export_locks')
+
+# Linux renameat2() flag that swaps two names in one step.
+_RENAME_EXCHANGE = 2
+_AT_FDCWD = -100
+
+# Tests set this to a callable taking a step name, to kill or fail the
+# process at that step. It is None in every real run.
+FAULT_HOOK = None
+
+
+class ReleaseError(ValueError):
+    """A release cannot be read or written safely; the message says what to do."""
+
+
+def _step(name):
+    """Mark one step of a publish; a test hook may stop the process here."""
+    if FAULT_HOOK is not None:
+        FAULT_HOOK(name)
+
+
+def ast_iso():
+    """Now in AST as an ISO time with its offset."""
+    return datetime.now(AST).isoformat(timespec='seconds')
+
+
+def _fsync_dir(path):
+    """Flush a folder's entries so a finished rename survives a power cut."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json_atomic(path, data):
+    """Write data as JSON to path: a temporary file in the same folder,
+    flushed, then renamed over path, then the folder flushed.
+
+    Raises:
+        OSError: the write failed; path is left as it was.
+    """
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    _fsync_dir(os.path.dirname(os.path.abspath(path)))
+
+
+def exchange(a, b):
+    """Swap two existing names in one atomic step (Linux renameat2).
+
+    Returns:
+        True when swapped; False when this system or file system cannot
+        swap, so the caller falls back to two renames.
+
+    Raises:
+        OSError: any other failure; both names are left as they were.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, 'renameat2', None)
+    if fn is None:
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if fn(_AT_FDCWD, os.fsencode(a), _AT_FDCWD, os.fsencode(b), _RENAME_EXCHANGE) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, f"could not swap {a} and {b}: {os.strerror(err)}", a)
+
+
+def lock_path(export_dir):
+    """The lock file for one export folder, on this machine's own disk."""
+    key = hashlib.sha1(os.path.realpath(export_dir).encode('utf-8')).hexdigest()[:16]
+    return os.path.join(os.path.expanduser(LOCK_HOME), key + '.lock')
+
+
+class LocalLock:
+    """An exclusive lock for one export or set, kept on this machine's own
+    disk (never on the synced drive), that also records the attempt holding
+    it, so the next holder can tell that an attempt was cut.
+
+    take() blocks until the lock is free and returns the record the last
+    holder left (None when it finished cleanly); write() replaces the
+    record; finish() clears it; release() lets the lock go.
+    """
+
+    def __init__(self, key_path):
+        self.path = lock_path(key_path)
+        self._fh = None
+
+    def take(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        fh = open(self.path, 'a+', encoding='utf-8')
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        self._fh = fh
+        fh.seek(0)
+        text = fh.read().strip()
+        try:
+            earlier = json.loads(text) if text else None
+        except ValueError:
+            earlier = {'generation': ''}
+        return earlier if isinstance(earlier, dict) else None
+
+    def write(self, record):
+        fh = self._fh
+        fh.seek(0)
+        fh.truncate()
+        if record:
+            fh.write(json.dumps(record))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    def finish(self):
+        if self._fh is not None:
+            self.write(None)
+
+    def release(self):
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
+def _seq(name):
+    """Sequence number of a generation folder name, or -1 for any other name."""
+    if not name.startswith(GENERATION_PREFIX):
+        return -1
+    part = name[len(GENERATION_PREFIX):].split('-', 1)[0]
+    return int(part) if part.isdigit() else -1
+
+
+def _count_entries(path):
+    """Files and links under path (a folder or one file)."""
+    if not os.path.isdir(path) or os.path.islink(path):
+        return 1
+    n = 0
+    for root, dirs, files in os.walk(path):
+        n += len(files) + sum(1 for d in dirs if os.path.islink(os.path.join(root, d)))
+    return n
+
+
+def read_release(folder):
+    """release.json of a generation or set folder as a dict.
+
+    Raises:
+        ReleaseError: missing, unreadable, or without its images table.
+    """
+    path = os.path.join(folder, RELEASE_FILE)
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise ReleaseError(f"{path} cannot be read ({e}); export again to write a complete release") from e
+    if not isinstance(data, dict) or not isinstance(data.get('images'), dict):
+        raise ReleaseError(f"{path} names no pictures; export again to write a complete release")
+    return data
+
+
+def current_generation(export_dir):
+    """The current generation folder of an export, or None when it has none.
+
+    Raises:
+        ReleaseError: _export/current is not a link to a finished generation
+            directly inside _export.
+    """
+    root = os.path.join(export_dir, RELEASE_DIR)
+    link = os.path.join(root, CURRENT)
+    if not os.path.lexists(link):
+        return None
+    target = os.readlink(link) if os.path.islink(link) else ''
+    gen = os.path.join(root, target)
+    if (not target or os.sep in target or _seq(target) < 0 or not os.path.isdir(gen)
+            or os.path.islink(gen)
+            or os.path.dirname(os.path.realpath(gen)) != os.path.realpath(root)):
+        raise ReleaseError(f"{link} does not name a generation inside {root} "
+                           f"(it reads {target or 'nothing'}); export again from the annotator")
+    if not os.path.isfile(os.path.join(gen, RELEASE_FILE)):
+        raise ReleaseError(f"{link} names {target}, which holds no {RELEASE_FILE}; export again")
+    return gen
+
+
+def names_on_disk(folder):
+    """{picture name: label file name} for every picture under folder/all_images
+    whose label file is under folder/all_labels."""
+    images = os.path.join(folder, 'all_images')
+    labels = os.path.join(folder, 'all_labels')
+    out = {}
+    if not os.path.isdir(images):
+        return out
+    for name in sorted(os.listdir(images)):
+        label = os.path.splitext(name)[0] + '.txt'
+        if os.path.isfile(os.path.join(labels, label)):
+            out[name] = label
+    return out
+
+
+def names_from_export_manifest(folder):
+    """{picture name: label file name} for every row export_manifest.csv marks
+    exported, or None when the folder has no manifest."""
+    path = os.path.join(folder, EXPORT_MANIFEST)
+    if not os.path.isfile(path):
+        return None
+    out = {}
+    with open(path, newline='', encoding='utf-8') as fh:
+        for row in csv.DictReader(fh):
+            if row.get('outcome') in EXPORTED_OUTCOMES and row.get('image_file') and row.get('label_file'):
+                out[os.path.basename(row['image_file'])] = os.path.basename(row['label_file'])
+    return out
+
+
+def names_from_composite(folder):
+    """{picture name: label file name} for a set built before release.json:
+    its composite.json negatives and every picture composite_manifest.csv
+    gives a mask. None when the folder has no composite.json."""
+    path = os.path.join(folder, COMPOSITE_JSON)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise ReleaseError(f"{path} cannot be read ({e}); rebuild the set from the matrix") from e
+    stems = set()
+    for entry in (meta.get('negatives') or []):
+        name = entry.get('basename') if isinstance(entry, dict) else entry
+        if name:
+            stems.add(os.path.splitext(os.path.basename(str(name)))[0])
+    mpath = os.path.join(folder, COMPOSITE_MANIFEST)
+    if os.path.isfile(mpath):
+        with open(mpath, newline='', encoding='utf-8') as fh:
+            for row in csv.DictReader(fh):
+                if row.get('basename'):
+                    stems.add(os.path.splitext(os.path.basename(row['basename']))[0])
+    images = os.path.join(folder, 'all_images')
+    present = sorted(os.listdir(images)) if os.path.isdir(images) else []
+    return {n: os.path.splitext(n)[0] + '.txt' for n in present if os.path.splitext(n)[0] in stems}
+
+
+class TrainingView:
+    """What Train reads from one training source.
+
+    Attributes:
+        root: the folder the release lives in (a generation, or the source).
+        image_dir, label_dir: its all_images and all_labels folders.
+        names: {picture name: label file name} Train reads, or None when the
+            source names nothing (every picture is read, as before).
+        source: 'release', 'export_manifest', 'composite' or 'none'.
+        unnamed_images, unnamed_labels: files on disk no release names.
+        missing: named pictures of an old export that are not on disk.
+    """
+
+    def __init__(self, root, names, source):
+        self.root = root
+        self.image_dir = os.path.join(root, 'all_images')
+        self.label_dir = os.path.join(root, 'all_labels')
+        self.names = names
+        self.source = source
+        self.unnamed_images = []
+        self.unnamed_labels = []
+        self.missing = []
+
+    def warning_lines(self):
+        """One line per kind of file Train leaves out, or none."""
+        lines = []
+        if self.unnamed_images:
+            lines.append(f"WARNING: {len(self.unnamed_images)} picture(s) in {self.image_dir} are not named "
+                         f"by the export's {self.source}; they are not read.")
+        if self.unnamed_labels:
+            lines.append(f"WARNING: {len(self.unnamed_labels)} label file(s) in {self.label_dir} are not named "
+                         f"by the export's {self.source}; they are not read.")
+        if self.missing:
+            lines.append(f"WARNING: the export's {self.source} names {len(self.missing)} picture(s) "
+                         f"that are not in {self.image_dir}; they are skipped.")
+        return lines
+
+
+def training_view(src_dir):
+    """Resolve a training source once into the files Train may read.
+
+    A source with _export/current reads its current generation's
+    release.json; a cross-project set reads its own release.json; an export
+    made before releases reads the rows export_manifest.csv marks exported,
+    and a set made before releases reads composite.json and
+    composite_manifest.csv. A source with none of these names nothing.
+
+    Raises:
+        FileNotFoundError: all_images or all_labels is missing.
+        ReleaseError: the pointer or release.json is broken, or a release
+            names a picture or label file that is not there.
+    """
+    src = os.path.abspath(src_dir)
+    gen = current_generation(src)
+    if gen is not None:
+        view = TrainingView(gen, read_release(gen)['images'], 'release')
+    elif os.path.isfile(os.path.join(src, RELEASE_FILE)):
+        view = TrainingView(src, read_release(src)['images'], 'release')
+    else:
+        names = names_from_export_manifest(src)
+        source = 'export_manifest'
+        if names is None:
+            names, source = names_from_composite(src), 'composite'
+        if names is None:
+            source = 'none'
+        view = TrainingView(src, names, source)
+    for folder in (view.image_dir, view.label_dir):
+        if not os.path.isdir(folder):
+            raise FileNotFoundError(f"Source directory {folder} does not exist")
+    if view.names is None:
+        return view
+    on_disk = set(os.listdir(view.image_dir))
+    labels = set(os.listdir(view.label_dir))
+    missing_images = sorted(n for n in view.names if n not in on_disk)
+    missing_labels = sorted(lbl for n, lbl in view.names.items() if n in on_disk and lbl not in labels)
+    if view.source == 'release' and (missing_images or missing_labels):
+        raise ReleaseError(f"the release in {view.root} names {len(missing_images)} picture(s) and "
+                           f"{len(missing_labels)} label file(s) that are missing; export again")
+    if missing_images or missing_labels:
+        gone = set(missing_images) | {n for n, lbl in view.names.items() if lbl in missing_labels}
+        view.missing = sorted(gone)
+        view.names = {n: lbl for n, lbl in view.names.items() if n not in gone}
+    view.unnamed_images = sorted(on_disk - set(view.names))
+    view.unnamed_labels = sorted(labels - set(view.names.values()))
+    return view
+
+
+def write_release(folder, names, extra=None):
+    """Write folder/release.json naming exactly these pictures and labels.
+
+    Raises:
+        ReleaseError: a named picture or label file is not in folder.
+    """
+    images = os.path.join(folder, 'all_images')
+    labels = os.path.join(folder, 'all_labels')
+    missing = [n for n, lbl in names.items()
+               if not os.path.lexists(os.path.join(images, n)) or not os.path.isfile(os.path.join(labels, lbl))]
+    if missing:
+        raise ReleaseError(f"{len(missing)} named picture(s) or label file(s) are not in {folder}, "
+                           f"so it is not published: {', '.join(missing[:5])}")
+    data = {'schema_version': RELEASE_SCHEMA_VERSION, 'published_at': ast_iso(),
+            'n_images': len(names), 'n_empty': sum(1 for lbl in names.values()
+                                                    if os.path.getsize(os.path.join(labels, lbl)) == 0),
+            'images': dict(sorted(names.items()))}
+    data.update(extra or {})
+    write_json_atomic(os.path.join(folder, RELEASE_FILE), data)
+    return data
+
+
+def _seed_entry(src, dst, retarget_from=None):
+    """Place one export entry in a new generation without copying a picture:
+    a symbolic link is made again (a relative one re-aimed when retarget_from
+    names the folder it was relative to), a regular file is hard linked."""
+    if os.path.islink(src):
+        target = os.readlink(src)
+        if retarget_from and not os.path.isabs(target):
+            real = os.path.normpath(os.path.join(retarget_from, target))
+            target = os.path.relpath(real, os.path.dirname(dst))
+        os.symlink(target, dst)
+    elif os.path.isfile(src):
+        os.link(src, dst)
+
+
+def _seed_folder(src_dir, dst_dir, retarget=False):
+    """Fill dst_dir with every entry of src_dir by _seed_entry."""
+    os.makedirs(dst_dir, exist_ok=True)
+    if not os.path.isdir(src_dir):
+        return
+    for name in sorted(os.listdir(src_dir)):
+        _seed_entry(os.path.join(src_dir, name), os.path.join(dst_dir, name),
+                    retarget_from=src_dir if retarget else None)
+
+
+def _seed_generation(src_root, gen, retarget=False):
+    """Seed a generation from src_root (a generation, or the export's own top)."""
+    for sub in ('all_images', 'all_labels'):
+        _seed_folder(os.path.join(src_root, sub), os.path.join(gen, sub), retarget=retarget)
+    for name in COPIED_FILES:
+        src = os.path.join(src_root, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(gen, name))
+
+
+class ExportAttempt:
+    """One export of one export folder, published only when complete.
+
+    Attributes:
+        export_dir: the export folder.
+        gen_dir: the new generation the caller writes the batch into.
+        notice: one sentence when the attempt before this one was cut, else ''.
+        published: True once the pointer names gen_dir.
+    """
+
+    def __init__(self, export_dir, log=None):
+        if not export_dir or not os.path.isdir(export_dir):
+            raise ReleaseError(f"export folder {export_dir!r} does not exist")
+        self.export_dir = os.path.abspath(export_dir)
+        self.root = os.path.join(self.export_dir, RELEASE_DIR)
+        self.log = log or (lambda _m: None)
+        self.gen_dir = None
+        self.notice = ''
+        self.published = False
+        self.stamp = stamp_now()
+        self._lock = LocalLock(self.export_dir)
+        self._current = None
+
+    # -- lock and the record of the attempt in it ---------------------------
+    def _take_lock(self):
+        earlier = self._lock.take()
+        self._lock.write({'pid': os.getpid(), 'export_dir': self.export_dir, 'started_at': ast_iso(),
+                          'generation': ''})
+        return earlier
+
+    def _write_record(self, record):
+        self._lock.write(record)
+
+    def _release_lock(self):
+        self._lock.release()
+
+    # -- setting aside what a cut left --------------------------------------
+    def _set_aside(self, path, rel_name=None):
+        """Move one leftover into <export>/_superseded/<stamp>/; returns its entry count."""
+        n = _count_entries(path)
+        supersede(path, base_dir=self.export_dir, stamp=self.stamp, log=self.log, rel_name=rel_name)
+        return n
+
+    def _recover(self, earlier):
+        """Move aside every piece a cut attempt left and every generation older
+        than the one before the current one; set self.notice when a cut is found."""
+        self._current = current_generation(self.export_dir)
+        cur_name = os.path.basename(self._current) if self._current else None
+        previous = read_release(self._current).get('previous') if self._current else None
+        pieces = folders = 0
+        if os.path.isdir(self.root):
+            for name in sorted(os.listdir(self.root)):
+                path = os.path.join(self.root, name)
+                if name.startswith('.current-'):
+                    if os.path.islink(path):
+                        os.unlink(path)
+                    continue
+                if _seq(name) < 0 or name in (cur_name, previous) or os.path.islink(path):
+                    continue
+                finished = os.path.isfile(os.path.join(path, RELEASE_FILE))
+                if not finished or not cur_name or _seq(name) > _seq(cur_name):
+                    pieces += self._set_aside(path)
+                    folders += 1
+                else:
+                    self._set_aside(path)
+        cut_by_record = bool(earlier) and earlier.get('generation') != cur_name
+        if folders or cut_by_record:
+            if folders:
+                self.notice = (f"The export before this one was cut before it was published, so VICARIUS moved "
+                               f"its pieces ({pieces} files in {folders} folder(s)) to "
+                               f"{HOLDING_DIR}/{self.stamp} and left the last complete export as it was.")
+            else:
+                self.notice = ("The export before this one was cut before it wrote anything, so there was "
+                               "nothing to move and the last complete export is as it was.")
+            self.log(f"[export] {self.notice}")
+        _step('recovered')
+
+    # -- the top-level links -------------------------------------------------
+    def _link_name(self, name):
+        """Make <export>/<name> the fixed link into _export/current/<name>,
+        swapping out a real file or folder in one step and moving it aside."""
+        top = os.path.join(self.export_dir, name)
+        want = os.path.join(RELEASE_DIR, CURRENT, name)
+        if os.path.islink(top) and os.readlink(top) == want:
+            return
+        tmp = os.path.join(self.export_dir, f'.{name}.release-link')
+        if os.path.lexists(tmp):
+            if os.path.islink(tmp):
+                os.unlink(tmp)
+            else:
+                self._set_aside(tmp, rel_name=name)
+        os.symlink(want, tmp)
+        if not os.path.lexists(top):
+            os.rename(tmp, top)
+            return
+        if os.path.islink(top):
+            os.replace(tmp, top)
+            return
+        if exchange(tmp, top):
+            self._set_aside(tmp, rel_name=name)
+        else:
+            self._set_aside(top, rel_name=name)
+            os.rename(tmp, top)
+
+    def _link_top(self, prefix=''):
+        gen = current_generation(self.export_dir)
+        for name in PUBLISHED_NAMES:
+            if gen and os.path.lexists(os.path.join(gen, name)):
+                self._link_name(name)
+                if prefix:
+                    _step(f'{prefix}{name}')
+
+    # -- generations ---------------------------------------------------------
+    def _new_generation_name(self):
+        seqs = [_seq(n) for n in os.listdir(self.root)] if os.path.isdir(self.root) else []
+        return f"{GENERATION_PREFIX}{max(seqs + [0]) + 1:04d}-{self.stamp}"
+
+    def _switch_to(self, gen):
+        tmp = os.path.join(self.root, f'.current-{os.getpid()}')
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(os.path.basename(gen), tmp)
+        os.replace(tmp, os.path.join(self.root, CURRENT))
+        _fsync_dir(self.root)
+
+    def _needs_move_in(self):
+        if self._current is not None:
+            return False
+        return any(os.path.lexists(os.path.join(self.export_dir, n))
+                   and not os.path.islink(os.path.join(self.export_dir, n)) for n in PUBLISHED_NAMES)
+
+    def _move_in_old_export(self):
+        """Put an export made before generations into its first generation,
+        with the old export readable at its own names at every instant."""
+        os.makedirs(self.root, exist_ok=True)
+        gen = os.path.join(self.root, self._new_generation_name())
+        os.makedirs(gen)
+        _seed_generation(self.export_dir, gen, retarget=True)
+        names = names_from_export_manifest(gen)
+        if names is None:
+            names = names_on_disk(gen)
+        names = {n: lbl for n, lbl in names.items()
+                 if os.path.lexists(os.path.join(gen, 'all_images', n))
+                 and os.path.isfile(os.path.join(gen, 'all_labels', lbl))}
+        write_release(gen, names, {'generation': os.path.basename(gen), 'previous': None,
+                                   'moved_in_from': 'the export folder itself, written before generations'})
+        _step('migrate_seeded')
+        self._switch_to(gen)
+        self._current = gen
+        _step('migrate_switched')
+        self._link_top(prefix='migrate_linked_')
+        self.log(f"[export] moved the existing export into {RELEASE_DIR}/{os.path.basename(gen)}")
+        _step('migrate_done')
+
+    def __enter__(self):
+        earlier = self._take_lock()
+        try:
+            _step('locked')
+            self._recover(earlier)
+            if self._needs_move_in():
+                self._move_in_old_export()
+            elif self._current is not None:
+                self._link_top()
+            os.makedirs(self.root, exist_ok=True)
+            self.gen_dir = os.path.join(self.root, self._new_generation_name())
+            os.makedirs(self.gen_dir)
+            rec = {'pid': os.getpid(), 'export_dir': self.export_dir, 'started_at': ast_iso(),
+                   'generation': os.path.basename(self.gen_dir)}
+            self._write_record(rec)
+            if self._current is not None:
+                _seed_generation(self._current, self.gen_dir)
+            else:
+                for sub in ('all_images', 'all_labels'):
+                    os.makedirs(os.path.join(self.gen_dir, sub), exist_ok=True)
+            if self.notice:
+                with open(os.path.join(self.gen_dir, 'export_log.txt'), 'a', encoding='utf-8') as fh:
+                    fh.write(f"{ast_iso()} - {self.notice}\n")
+            _step('seeded')
+        except BaseException:
+            self._release_lock()
+            raise
+        return self
+
+    def publish(self):
+        """Name the finished generation's pictures in release.json and switch
+        the pointer to it; then link the top names and move old generations aside.
+
+        Returns:
+            The release.json contents.
+
+        Raises:
+            ReleaseError: the generation names a file it does not hold; it is
+                left unpublished, and the next export moves it aside.
+        """
+        names = names_from_export_manifest(self.gen_dir)
+        if names is None:
+            names = names_on_disk(self.gen_dir)
+        previous = os.path.basename(self._current) if self._current else None
+        release = write_release(self.gen_dir, names, {'generation': os.path.basename(self.gen_dir),
+                                                      'previous': previous})
+        _step('release_written')
+        self._switch_to(self.gen_dir)
+        self.published = True
+        _step('switched')
+        self._link_top()
+        _step('linked')
+        keep = {os.path.basename(self.gen_dir), previous}
+        for name in sorted(os.listdir(self.root)):
+            path = os.path.join(self.root, name)
+            if _seq(name) >= 0 and name not in keep and not os.path.islink(path):
+                self._set_aside(path)
+        _step('rotated')
+        return release
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self.published:
+                self._lock.finish()
+        finally:
+            self._release_lock()
+        return False

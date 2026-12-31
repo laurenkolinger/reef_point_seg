@@ -263,12 +263,16 @@ def test_kill_at_every_step_keeps_the_last_release():
         a = export(exp, pics[9:10], [''])
         if published:
             check(a.notice == '', f"{step}: a published export is not reported as cut: {a.notice!r}")
+        elif step in ('locked', 'recovered'):
+            # Killed before the new generation existed: nothing was written,
+            # so the sentence says the attempt was cut and nothing needed moving.
+            check(a.notice.count('.') == 1 and 'cut' in a.notice and 'nothing to move' in a.notice,
+                  f"{step}: the next export says in one sentence it was cut before writing: {a.notice!r}")
         else:
             check(a.notice.count('.') == 1 and 'cut' in a.notice and '_superseded' in a.notice,
                   f"{step}: the next export says in one sentence it was cut and where the pieces went: {a.notice!r}")
             hold = os.path.join(exp, '_superseded')
-            if step not in ('locked', 'recovered'):
-                check(os.path.isdir(hold) and files_under(hold) > 0, f"{step}: the pieces were moved aside, not deleted")
+            check(os.path.isdir(hold) and files_under(hold) > 0, f"{step}: the pieces were moved aside, not deleted")
         with open(os.path.join(exp, 'export_log.txt')) as fh:
             log = fh.read()
         if a.notice:

@@ -37,10 +37,9 @@ def load_class_map(export_dir):
 
 
 def save_class_map(export_dir, class_map):
-    """Save class_map.json."""
+    """Save class_map.json, replacing the file by rename."""
     path = os.path.join(export_dir, 'class_map.json')
-    with open(path, 'w') as f:
-        json.dump(class_map, f, indent=2)
+    _write_text_replacing(path, json.dumps(class_map, indent=2))
 
 
 def get_or_create_class_id(class_map, species_code):
@@ -164,9 +163,11 @@ def _upsert_registry_for_frame(filename, seg, export_dir, reviewer=''):
         log.warning("Registry upsert failed for %s (non-fatal): %s", filename, e)
 
 
-def _write_export_eml(export_dir, stats):
+def _write_export_eml(export_dir, stats, name_dir=None):
     """Emit eml.xml beside this export (spec Task 12). Never raises: an
-    EML failure must never break the export.
+    EML failure must never break the export. name_dir is the folder the
+    dataset is named from (default export_dir), the export folder when the
+    file is written into one of its generations.
 
     The try/except below deliberately covers the sys.path setup and the
     import too, not just the write_eml() call: it mirrors
@@ -181,7 +182,7 @@ def _write_export_eml(export_dir, stats):
             sys.path.insert(0, scripts_dir)
         from _reefreview.eml_writer import write_eml
 
-        dataset_name = _project_id_from_dir(export_dir)
+        dataset_name = _project_id_from_dir(name_dir or export_dir)
         description = (
             "YOLO-seg export for %s: %d images, %d masks, %d negatives, "
             "%d classes." % (
@@ -197,13 +198,27 @@ def _write_export_eml(export_dir, stats):
         log.warning("EML write failed for %s (non-fatal): %s", export_dir, e)
 
 
-def update_data_yaml(export_dir, class_map):
-    """Write/overwrite data.yaml with current class mapping."""
+def _write_text_replacing(path, text):
+    """Write text to path through a temporary file renamed over it, so the
+    file a reader (or an earlier export generation sharing it by hard link)
+    holds is never truncated part way."""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def update_data_yaml(export_dir, class_map, path_dir=None):
+    """Write/overwrite data.yaml with current class mapping.
+
+    path_dir: the folder the file's `path:` line names (default export_dir);
+    an export written into a generation names the export folder, whose
+    all_images link reads the current generation."""
     # Sort by class_id for deterministic output
     sorted_names = sorted(class_map.items(), key=lambda x: x[1])
 
     lines = [
-        f'path: {os.path.abspath(export_dir)}',
+        f'path: {os.path.abspath(path_dir or export_dir)}',
         'train: all_images',
         'val: all_images',
         f'nc: {len(sorted_names)}',
@@ -213,8 +228,7 @@ def update_data_yaml(export_dir, class_map):
         lines.append(f'  {cid}: {species}')
 
     path = os.path.join(export_dir, 'data.yaml')
-    with open(path, 'w') as f:
-        f.write('\n'.join(lines) + '\n')
+    _write_text_replacing(path, '\n'.join(lines) + '\n')
     log.info("Updated data.yaml with %d classes", len(sorted_names))
 
 
@@ -244,7 +258,7 @@ def _export_labels(segmentations, class_map, labels):
     return sorted(codes)
 
 
-def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir):
+def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir, out_dir=None):
     """Move the earlier training files of every left-out frame aside.
 
     A frame exported before and left out now (sent back for review and still
@@ -258,6 +272,9 @@ def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir):
         images_dir: the export's all_images folder.
         labels_dir: the export's all_labels folder.
         export_dir: the folder the holding folder hangs from.
+        out_dir: the folder images_dir and labels_dir sit in (default
+            export_dir); each file keeps its path relative to it under the
+            stamp folder, so a generation's files are held as all_labels/...
 
     Returns:
         How many frames had earlier files to move.
@@ -277,12 +294,14 @@ def _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir):
             continue
         stamp = stamp or stamp_now()
         for path in present:
-            supersede(path, base_dir=export_dir, stamp=stamp, log=log.info)
+            supersede(path, base_dir=export_dir, stamp=stamp, log=log.info,
+                      rel_name=os.path.relpath(path, out_dir or export_dir))
         withdrawn += 1
     return withdrawn
 
 
-def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer='', labels=None):
+def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer='', labels=None,
+                 write_dir=None):
     """Export a batch of segmented images to YOLO format.
 
     Args:
@@ -297,6 +316,12 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         labels: the session's target label codes, the export's label set
                 (_export_labels); None falls back to the class map and the
                 labels of this batch's accepted masks
+        write_dir: the folder the export files are written into (default
+                export_dir): the new generation an ExportAttempt
+                (scripts/_export_release.py) publishes only once complete.
+                The project, the registry and the _superseded folder still
+                hang from export_dir. Every label file is replaced by
+                rename, never rewritten in place.
 
     A frame with no mask to export is written as a negative (picture plus an
     empty label file) only when _reefreview.negatives.export_status calls it
@@ -318,8 +343,9 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         earlier files were moved aside.
     """
     reviewer = str(reviewer or '').strip().upper()[:8]
-    images_dir = os.path.join(export_dir, 'all_images')
-    labels_dir = os.path.join(export_dir, 'all_labels')
+    out_dir = write_dir or export_dir
+    images_dir = os.path.join(out_dir, 'all_images')
+    labels_dir = os.path.join(out_dir, 'all_labels')
     os.makedirs(images_dir, exist_ok=True)
     os.makedirs(labels_dir, exist_ok=True)
 
@@ -441,8 +467,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                 shutil.copy2(image_path, img_dest)
 
         label_path = os.path.join(labels_dir, stem + '.txt')
-        with open(label_path, 'w') as f:
-            f.write('\n'.join(label_lines) + '\n' if label_lines else '')
+        _write_text_replacing(label_path, '\n'.join(label_lines) + '\n' if label_lines else '')
 
         if accepted:
             exported_images += 1
@@ -450,18 +475,18 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
             exported_empty += 1
             exported_images += 1  # negatives count as exported frames
 
-    withdrawn = _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir)
+    withdrawn = _withdraw_earlier_exports(left_out, images_dir, labels_dir, export_dir, out_dir=out_dir)
 
     # Save updated class map and data.yaml
-    save_class_map(export_dir, class_map)
-    update_data_yaml(export_dir, class_map)
+    save_class_map(out_dir, class_map)
+    update_data_yaml(out_dir, class_map, path_dir=export_dir)
 
     left_counts = NEG.count_left_out(left_out.values())
     left_total = sum(left_counts.values())
     left_detail = ', '.join(f'{r} {n}' for r, n in left_counts.items())
 
     # Log export
-    log_path = os.path.join(export_dir, 'export_log.txt')
+    log_path = os.path.join(out_dir, 'export_log.txt')
     with open(log_path, 'a') as f:
         f.write(f'{datetime.now().isoformat()} — exported {exported_images} images, '
                 f'{exported_masks} masks, {exported_empty} negatives, '
@@ -487,5 +512,5 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'withdrawn': withdrawn,
     }
     log.info("Export complete: %s", stats)
-    _write_export_eml(export_dir, stats)
+    _write_export_eml(out_dir, stats, name_dir=export_dir)
     return stats

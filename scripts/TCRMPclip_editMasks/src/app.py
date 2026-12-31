@@ -39,6 +39,7 @@ from mask_ops import (
     REVIEW_TAGGING_ENABLED, REVIEW_LOCKED_MSG, review_tag_requested,
 )
 from export_yolo import load_class_map, save_class_map, export_batch, update_data_yaml, NEG
+from _export_release import ExportAttempt  # noqa: E402
 from render_overlay import render_segmentation_overlays
 from provenance import (compute_label_outcomes, ast_now, frames_with_ledger_drift,
                         read_prior_screening, write_provenance_frames)
@@ -4429,27 +4430,99 @@ def do_export():
     # the mask registry) never sees it, and it gets no ledger row, so a missing
     # file can never read as a false not_found.
     exportable = {fn: seg for fn, seg in to_export.items() if _image_on_disk(seg)}
-    stats = export_batch(
-        exportable, export_dir, session['class_map'],
-        symlink=cfg.SYMLINK_IMAGES,
-        reviewer=_current_reviewer(),
-        labels=_target_species(),
-    )
+    # The export is written into a new generation of the export folder and
+    # published by one atomic switch only once it is complete
+    # (scripts/_export_release.py): a cut anywhere in here, an exception, a
+    # full disk or a killed process, leaves the last complete export exactly
+    # as it was, and the next export moves the pieces aside and says so. No
+    # frame is marked exported until the release that holds it is published.
+    try:
+        with ExportAttempt(export_dir, log=log) as attempt:
+            stats = export_batch(
+                exportable, export_dir, session['class_map'],
+                symlink=cfg.SYMLINK_IMAGES,
+                reviewer=_current_reviewer(),
+                labels=_target_species(),
+                write_dir=attempt.gen_dir,
+            )
 
-    # Ship REVIEW-flagged masks to the expert-review GitHub-Pages repo + the
-    # permanent cross-project library (auto-relabels any already known to a past
-    # expert). Runs before flush_all so in-place relabels persist.
-    review_stats = _export_review_bundle(to_export, batch_files)
+            # Ship REVIEW-flagged masks to the expert-review GitHub-Pages repo + the
+            # permanent cross-project library (auto-relabels any already known to a past
+            # expert). Runs before flush_all so in-place relabels persist.
+            review_stats = _export_review_bundle(to_export, batch_files)
 
-    # Frames the export left out (a pending, unanswered, unsigned or
-    # conflicting frame, see _reefreview.negatives) are not marked exported
-    # and their record is not touched: they stay in the review queue until a
-    # person settles them. A frame awaiting an expert ID leaves the queue as
-    # before (review_only): the expert ID import settles it.
-    left_out = stats.pop('left_out_frames', {})
+            # Frames the export left out (a pending, unanswered, unsigned or
+            # conflicting frame, see _reefreview.negatives) are not marked exported
+            # and their record is not touched: they stay in the review queue until a
+            # person settles them. A frame awaiting an expert ID leaves the queue as
+            # before (review_only): the expert ID import settles it.
+            left_out = stats.pop('left_out_frames', {})
 
-    # Mark exported and generate reviewed overlay images. Under
-    # _store_write_lock (the same lock save_segmentations()'s own merge
+            # Reviewed overlays first: the manifest's preview column points at them.
+            # Rendering only reads the frame record.
+            for fn in batch_files:
+                seg = _find_segmentation(fn)
+                if not seg or not _image_on_disk(seg):
+                    continue
+                if fn in left_out and left_out[fn] != NEG.AWAITING_EXPERT:
+                    continue
+                render_segmentation_overlays(seg, fn, export_dir, stage="reviewed")
+
+            # Build per-frame manifest entries (one row per routed frame in this batch)
+            batch_name = _next_batch_name(export_dir)
+            manifest_entries = []
+            for fn in batch_files:
+                seg = _find_segmentation(fn)
+                if not seg:
+                    continue
+                stem = os.path.splitext(fn)[0]
+                accepted = [m for m in seg.get('masks', [])
+                            if m.get('status') == 'accepted' and not m.get('review')
+                            and m.get('species') != 'REVIEW' and not _needs_species(m)]
+                has_review = any(m.get('review') or m.get('species') == 'REVIEW'
+                                 for m in seg.get('masks', []))
+                image_path = seg.get('image_path_abs')
+                if seg.get('scrapped'):
+                    outcome, lbl, img = 'scrapped', '', ''
+                elif not _image_on_disk(seg):
+                    outcome, lbl, img = 'image_missing', '', ''   # export_yolo skips it; no label is written
+                elif fn in left_out and left_out[fn] != NEG.AWAITING_EXPERT:
+                    outcome, lbl, img = 'left_out_' + left_out[fn], '', ''
+                elif accepted:
+                    outcome, lbl, img = 'exported_with_masks', stem + '.txt', fn
+                elif has_review:
+                    outcome, lbl, img = 'review_only', '', ''
+                else:
+                    outcome, lbl, img = 'exported_empty', stem + '.txt', fn
+                preview = ''
+                if outcome not in ('scrapped', 'image_missing'):
+                    preview = _publish_preview(export_dir, stem)
+                from collections import Counter
+                species_counts = Counter(m.get('species', 'UNK') for m in accepted)
+                entry = {
+                    'basename': stem, 'n_masks': len(accepted),
+                    'label_file': lbl, 'image_file': img, 'outcome': outcome,
+                    'preview_file': preview, 'batch_name': batch_name,
+                    'image_path': image_path or '',
+                }
+                entry.update({sp: c for sp, c in species_counts.items()})
+                manifest_entries.append(entry)
+            missing_images = [e['basename'] for e in manifest_entries if e['outcome'] == 'image_missing']
+            if missing_images:
+                log(f"[export] WARNING: {len(missing_images)} frame(s) skipped — image file missing on disk "
+                    f"(Step-3 eligibility should prevent this): {', '.join(missing_images)}")
+            write_export_manifest(attempt.gen_dir, manifest_entries)
+            reconcile_export(attempt.gen_dir, manifest_entries)
+            attempt.publish()
+    except Exception as e:  # noqa: BLE001 - every cut leaves the release as it was
+        log(f"[export] stopped before it was published: {e}")
+        return jsonify({'error': (f"The export stopped before it was published, so the last complete "
+                                  f"export is unchanged and no frame was marked exported: {e}")}), 500
+    if attempt.notice:
+        log(f"[export] {attempt.notice}")
+
+    # Mark exported, now that the release holding these frames is published.
+    # Under _store_write_lock (the same lock save_segmentations()'s own merge
     # holds): a concurrent save must not replace session['segmentations']
     # while this loop is mutating masks in it, or the mutation would apply to
     # a dict no longer reachable afterward (see _dirty_on_success). Export's
@@ -4475,53 +4548,6 @@ def do_export():
             seg.pop('image_missing_at', None)
             _stamp_provenance(seg, fn)
             _mark_dirty(filename=fn)
-            render_segmentation_overlays(seg, fn, export_dir, stage="reviewed")
-
-    # Build per-frame manifest entries (one row per routed frame in this batch)
-    batch_name = _next_batch_name(export_dir)
-    manifest_entries = []
-    for fn in batch_files:
-        seg = _find_segmentation(fn)
-        if not seg:
-            continue
-        stem = os.path.splitext(fn)[0]
-        accepted = [m for m in seg.get('masks', [])
-                    if m.get('status') == 'accepted' and not m.get('review')
-                    and m.get('species') != 'REVIEW' and not _needs_species(m)]
-        has_review = any(m.get('review') or m.get('species') == 'REVIEW'
-                         for m in seg.get('masks', []))
-        image_path = seg.get('image_path_abs')
-        if seg.get('scrapped'):
-            outcome, lbl, img = 'scrapped', '', ''
-        elif not _image_on_disk(seg):
-            outcome, lbl, img = 'image_missing', '', ''   # export_yolo skips it; no label is written
-        elif fn in left_out and left_out[fn] != NEG.AWAITING_EXPERT:
-            outcome, lbl, img = 'left_out_' + left_out[fn], '', ''
-        elif accepted:
-            outcome, lbl, img = 'exported_with_masks', stem + '.txt', fn
-        elif has_review:
-            outcome, lbl, img = 'review_only', '', ''
-        else:
-            outcome, lbl, img = 'exported_empty', stem + '.txt', fn
-        preview = ''
-        if outcome not in ('scrapped', 'image_missing'):
-            preview = _publish_preview(export_dir, stem)
-        from collections import Counter
-        species_counts = Counter(m.get('species', 'UNK') for m in accepted)
-        entry = {
-            'basename': stem, 'n_masks': len(accepted),
-            'label_file': lbl, 'image_file': img, 'outcome': outcome,
-            'preview_file': preview, 'batch_name': batch_name,
-            'image_path': image_path or '',
-        }
-        entry.update({sp: c for sp, c in species_counts.items()})
-        manifest_entries.append(entry)
-    missing_images = [e['basename'] for e in manifest_entries if e['outcome'] == 'image_missing']
-    if missing_images:
-        log(f"[export] WARNING: {len(missing_images)} frame(s) skipped — image file missing on disk "
-            f"(Step-3 eligibility should prevent this): {', '.join(missing_images)}")
-    write_export_manifest(export_dir, manifest_entries)
-    reconcile_export(export_dir, manifest_entries)
 
     # Marked here, before this route's own flush_all(), not left to
     # @_dirty_on_success: that decorator fires AFTER the route returns, which
@@ -4567,6 +4593,7 @@ def do_export():
             f"missing_image={missing} routed={routed})")
 
     out = {'ok': True, **stats,
+           'recovered': attempt.notice,
            'image_missing': sum(1 for e in manifest_entries if e['outcome'] == 'image_missing'),
            'image_missing_total': _count_image_missing(session['segmentations'])}
     if review_stats:
