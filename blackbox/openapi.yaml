@@ -382,6 +382,10 @@ components:
             n_test: {type: integer}
             approximate: {type: boolean}
         warnings: {type: array, items: {type: string}}
+        source_notes:
+          type: array
+          items: {type: string}
+          description: The lines Train writes to its log about files the source does not name (left out) or a source that names nothing (read whole); empty for a box source.
   responses:
     BadRequest:
       description: 400. The request is malformed or refused; the error sentence says why.
