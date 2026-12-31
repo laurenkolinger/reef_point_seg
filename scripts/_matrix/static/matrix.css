@@ -561,6 +561,8 @@ input[type="range"]:focus-visible { outline: 2px solid var(--pink); outline-offs
    their own height and the preview or result sentence on the line below. */
 #mx-composites .row-rebuild { grid-column: 1 / -1; justify-self: start; flex-wrap: wrap; align-items: center; margin-top: 4px; }
 #mx-composites .row-rebuild .mx-cell-dim { flex: 1 1 100%; }
+/* A rebuild that would keep none of a set's negatives: its own line, warning colour. */
+#mx-composites .mx-rebuild-warn { display: block; color: var(--warning); margin-bottom: 4px; }
 .drawer .row { grid-template-columns: minmax(0, 1fr) auto; }
 .drawer .row-act { grid-column: 1 / -1; justify-self: start; flex-wrap: wrap; margin-top: 4px; }
 .drawer .actions { padding-top: 12px; }

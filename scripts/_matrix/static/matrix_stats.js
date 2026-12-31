@@ -942,7 +942,11 @@
     postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { preview: true })
       .then(function (j) {
         var lines = (j.left_out_lines || []).join('; ');
-        note.textContent = (j.preview_sentence || '') + (lines ? ' Left out: ' + lines + '.' : '');
+        clear(note);
+        // A rebuild that keeps none of the set's negatives says so first, on
+        // its own warning-coloured line.
+        if (j.preview_warning) note.appendChild(mk('span', { 'class': 'mx-rebuild-warn' }, j.preview_warning));
+        note.appendChild(document.createTextNode((j.preview_sentence || '') + (lines ? ' Left out: ' + lines + '.' : '')));
         // The page's button style sets display, which outranks [hidden], so
         // Rebuild now joins the row only once the preview has been read.
         if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);
@@ -1028,13 +1032,11 @@
       var note3 = mk('span', { 'class': 'mx-cell-dim' }, S.rebuildNotes[c.name] || '');
       var rebuildBtn = control('button', {
         type: 'button', 'class': 'btn',
-        title: 'Press this to rebuild the set under its own name from its own labels, mask sources and projects under ' +
-          "the current rules. VICARIUS first says how many of its negatives a rebuild keeps and changes nothing until Rebuild now is pressed."
+        title: 'Press this to see what rebuilding this training set under the current rules would do. VICARIUS reports how many of its negatives the rebuild keeps and changes nothing yet.'
       }, "Rebuild with current rules");
       var nowBtn = control('button', {
-        type: 'button', 'class': 'btn',
-        title: 'Press this to replace the set with the rebuild. VICARIUS moves the set it replaces, whole, to ' +
-          '_composite/_superseded in the projects folder and records your initials as the builder.'
+        type: 'button', 'class': 'btn is-prominent',
+        title: 'Press this to replace the training set with the rebuild. VICARIUS moves the old set, whole, into the _composite/_superseded folder of the projects folder, deletes nothing, and records your initials as the builder.'
       }, "Rebuild now");
       rebuildBtn.addEventListener('click', function () { previewRebuild(c, rebuildBtn, note3, nowBtn); });
       nowBtn.addEventListener('click', function () { rebuildComposite(c, nowBtn, note3); });

@@ -974,7 +974,7 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
     result = {"success": True, "out_dir": out_dir}
     result.update(meta)
     if exists and replaced_to:
-        result["replaced_to"] = os.path.relpath(replaced_to, inprocess_root)
+        result["replaced_to"] = os.path.abspath(replaced_to)
     # The label matrix page shows the left-out count as a heading and one
     # line per reason (composite.json keeps only the counts).
     result["left_out_heading"] = NEG.left_out_heading(meta["left_out"], noun="image")
@@ -1027,11 +1027,59 @@ def _read_recipe(out_dir, name):
     return sorted({x.strip() for x in labels}), sources, projects, negatives
 
 
+# Where a replaced set goes, said the same way in every rebuild sentence.
+_MOVED_ASIDE = "moved aside in _composite/_superseded in the projects folder, not deleted"
+
+# The left-out reasons as a rebuild of a cross-project set says them: the
+# shared short texts, with the unanswered reason in plain words for a set
+# of several labels.
+_REBUILD_REASON_SHORT = dict(NEG.REASON_SHORT)
+_REBUILD_REASON_SHORT[NEG.UNANSWERED] = "where nobody recorded every label of the set as absent on the frame"
+
+# How many reasons the keeps-none warning names, largest first.
+_WARNING_MAX_REASONS = 3
+
+
+def _rebuild_reason_lines(counts):
+    """One line per left-out reason, the count first and the step that settles it last."""
+    lines = []
+    for reason, n in counts.items():
+        short = _REBUILD_REASON_SHORT.get(reason, reason)
+        action = NEG.REASON_ACTION.get(reason)
+        lines.append(f"{n} {short}: {action}" if action else f"{n} {short}")
+    return lines
+
+
+def _keeps_none_warning(n_negatives, counts, outlined=0):
+    """The warning a preview shows when a rebuild would keep none of a set's negatives.
+
+    Parameters:
+        n_negatives: how many negatives the set has now.
+        counts: {reason: count} for the negatives the rebuild leaves out.
+        outlined: how many of them now carry outlines.
+    Returns:
+        One sentence: the count, the biggest reasons with their counts,
+        largest first, and what that means for training.
+
+    Example: "This rebuild keeps none of its 5 negatives: 5 frames with a
+    mask not yet accepted or rejected; training on the rebuilt set would
+    then have no negative frames."
+    """
+    parts = [(n, _REBUILD_REASON_SHORT.get(r, r)) for r, n in counts.items() if n]
+    if outlined:
+        parts.append((outlined, "that now carry outlines"))
+    parts.sort(key=lambda p: -p[0])
+    said = [f"{n} {'frame' if n == 1 else 'frames'} {text}" for n, text in parts[:_WARNING_MAX_REASONS]]
+    why = (", ".join(said[:-1]) + " and " + said[-1]) if len(said) > 1 else "".join(said)
+    return (f"This rebuild keeps none of its {n_negatives} negatives" + (f": {why}" if why else "")
+            + "; training on the rebuilt set would then have no negative frames.")
+
+
 def _rebuild_sentence(name, n_dropped, replaced_to):
-    """One sentence on a rebuild: how many negatives left, where the old set is."""
+    """One sentence on a rebuild: how many negatives left, where the old set is, in full."""
     left = ("1 negative of the earlier set no longer counts as one" if n_dropped == 1
             else f"{n_dropped} negatives of the earlier set no longer count as negatives")
-    where = f", and the set it replaced is in {replaced_to}" if replaced_to else ""
+    where = f", and the set it replaced is {_MOVED_ASIDE}" + (f", at {replaced_to}" if replaced_to else "")
     return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under "
             f"the current rules; {left}{where}.")
 
@@ -1072,7 +1120,9 @@ def preview_rebuild(inprocess_root, name, matrix=None):
     Returns:
         {"name", "n_negatives_before", "n_kept", "n_outlined" (negatives
         that now carry an outline and would train as positives),
-        "left_out" ({reason: count}), "left_out_lines", "preview_sentence"}.
+        "left_out" ({reason: count}), "left_out_lines", "preview_warning" (a
+        sentence when the rebuild keeps none of the set's negatives, else
+        ''), "preview_sentence"}.
     Raises:
         as _recipe_for.
     """
@@ -1096,12 +1146,16 @@ def preview_rebuild(inprocess_root, name, matrix=None):
             kept += 1
     counts = NEG.count_left_out(left_out)
     n = len(old_negatives)
-    sentence = (f"A rebuild of {name} under the current rules keeps {kept} of its {n} negatives"
-                + (f", and {outlined} now carry outlines" if outlined else "")
-                + "; nothing changes until Rebuild now is pressed.")
+    then = f"nothing changes until Rebuild now is pressed, and the set it replaces is then {_MOVED_ASIDE}."
+    warning = _keeps_none_warning(n, counts, outlined) if n and not kept else ""
+    if warning:
+        sentence = then[0].upper() + then[1:]
+    else:
+        sentence = (f"A rebuild of {name} under the current rules keeps {kept} of its {n} negatives"
+                    + (f", and {outlined} now carry outlines" if outlined else "") + "; " + then)
     return {"name": name, "n_negatives_before": n, "n_kept": kept, "n_outlined": outlined,
-            "left_out": counts, "left_out_lines": NEG.left_out_lines(counts),
-            "preview_sentence": sentence}
+            "left_out": counts, "left_out_lines": _rebuild_reason_lines(counts),
+            "preview_warning": warning, "preview_sentence": sentence}
 
 
 def rebuild_from_recipe(inprocess_root, name, by, matrix=None):
