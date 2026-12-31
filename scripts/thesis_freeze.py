@@ -613,7 +613,8 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
             the one scripts/site_table.py finds (the newest release).
 
     Returns:
-        {'out', 'images', 'splits', 'exclusions', 'verified', HASH_FIELD}.
+        {'out', 'images', 'splits', 'holdout' (the statement), 'site_table'
+        (its version), 'exclusions', 'not_asked', 'verified', HASH_FIELD}.
 
     Raises:
         FreezeError: any refusal; nothing is written then.
@@ -687,6 +688,7 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
                           + '; '.join(result['problems'][:5]))
     _print_step(3, f"freeze file written to {out} and verified by a second read")
     return {'out': out, 'images': len(images), 'splits': freeze['split']['counts'],
+            'holdout': freeze['holdout']['statement'], 'site_table': table.version,
             'exclusions': len(freeze['exclusions']), 'not_asked': freeze['asked']['not_asked'],
             'verified': True, HASH_FIELD: freeze[HASH_FIELD]}
 

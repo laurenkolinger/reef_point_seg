@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime
 
@@ -397,8 +398,15 @@ def releases_answer(home):
 
 
 def freeze_answer(home, body):
-    """The answer of POST /api/freeze: a freeze made from releases by name."""
+    """The answer of POST /api/freeze: a freeze made from releases by name.
+
+    With trial true the freeze is made and verified in a throwaway folder outside the freezes
+    folder, shown, and removed: no file is kept and no version name is used. Otherwise the
+    body must carry confirmed equal to version, the page's confirmed press, because a real
+    freeze uses its version name for good.
+    """
     names, classes, version = body.get('releases'), body.get('classes'), body.get('version')
+    trial = body.get('trial') is True
     by, supersedes, manifest = body.get('by'), body.get('supersedes') or '', body.get('split_manifest') or ''
     _initials(by, 'your', 'nothing was frozen')
     if not isinstance(names, list) or not names:
@@ -416,13 +424,25 @@ def freeze_answer(home, body):
     if manifest and (not isinstance(manifest, str) or not os.path.isabs(manifest) or not os.path.isfile(manifest)):
         raise PanelRefusal(f"The split manifest {manifest!r} is not a file named by its full path, so nothing was "
                            "frozen.")
+    if not trial and body.get('confirmed') != version:
+        raise PanelRefusal(f"A freeze uses its version name {version} for good, so Make freeze asks to confirm it "
+                           f"first, and nothing was frozen: press Make freeze and confirm {version}, or press Try "
+                           "freeze to see the freeze without making it.")
     try:
-        s = F.make_freeze(folders, os.path.join(fz_dir, FREEZE_NAME.format(version=version)), classes, version, by,
-                          split_manifest=manifest or None, supersedes=old)
+        if trial:
+            F.check_version(fz_dir, version, old)
+            with tempfile.TemporaryDirectory(prefix='vega_trial_freeze_') as tmp:
+                s = F.make_freeze(folders, os.path.join(tmp, FREEZE_NAME.format(version=version)), classes, version,
+                                  by, split_manifest=manifest or None, supersedes=old)
+        else:
+            s = F.make_freeze(folders, os.path.join(fz_dir, FREEZE_NAME.format(version=version)), classes, version,
+                              by, split_manifest=manifest or None, supersedes=old)
     except F.FreezeError as e:
         raise PanelRefusal(str(e)) from e
-    return {'file': os.path.basename(s['out']), 'version': version, 'images': s['images'], 'splits': s['splits'],
-            'exclusions': s['exclusions'], 'not_asked': s['not_asked'], 'freeze_sha256': s[F.HASH_FIELD]}
+    return {'trial': trial, 'file': None if trial else os.path.basename(s['out']), 'version': version,
+            'images': s['images'], 'splits': s['splits'], 'exclusions': s['exclusions'], 'not_asked': s['not_asked'],
+            'holdout': s['holdout'], 'site_table': s['site_table'],
+            'freeze_sha256': None if trial else s[F.HASH_FIELD]}
 
 
 def verify_answer(home, name, expect):

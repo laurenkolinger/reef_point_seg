@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: VEGA (reef_point_seg orchestrator)
-  version: 1.2.0
+  version: 1.3.0
   description: >-
     The subset of the reef_point_seg pipeline orchestrator's HTTP API this black-box
     kit covers: the project state and open routes, the Step 6 and Step 7 preset and
@@ -472,7 +472,7 @@ paths:
     post:
       operationId: make_freeze
       tags: [release]
-      summary: Make a thesis freeze from named releases and classes, then read it back and check it.
+      summary: Make a thesis freeze from named releases and classes, then read it back and check it; a trial is made in a throwaway folder and removed.
       requestBody:
         required: true
         content:
@@ -487,22 +487,27 @@ paths:
                 by: {type: string}
                 supersedes: {type: string}
                 split_manifest: {type: string, description: "The full path of a split manifest by transect, or empty."}
+                trial: {type: boolean, description: "True makes and checks the freeze in a throwaway folder, keeps no file and uses no version name."}
+                confirmed: {type: string, description: "The version, as the person confirmed it; a real freeze is refused without it."}
       responses:
         '200':
-          description: The freeze file made, its counts and its hash.
+          description: The freeze made (or tried), its counts, its holdout statement and its hash.
           content:
             application/json:
               schema:
                 type: object
-                required: [file, version, images, splits, exclusions, not_asked, freeze_sha256]
+                required: [trial, file, version, images, splits, exclusions, not_asked, holdout, site_table, freeze_sha256]
                 properties:
-                  file: {type: string}
+                  trial: {type: boolean}
+                  file: {type: string, nullable: true, description: "null for a trial"}
                   version: {type: string}
                   images: {type: integer}
                   splits: {type: object}
                   exclusions: {type: integer}
                   not_asked: {type: object}
-                  freeze_sha256: {type: string}
+                  holdout: {type: string}
+                  site_table: {type: string, description: "The version of the site table release read."}
+                  freeze_sha256: {type: string, nullable: true, description: "null for a trial"}
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':

@@ -457,24 +457,38 @@
     await loadReleases();
   }
 
-  async function freeze() {
+  /**
+   * Make the freeze from the ticked releases and classes. A trial is made in a throwaway
+   * folder and removed, using no version name; a real freeze is sent only after the person
+   * confirms its version, because a version name is used once.
+   */
+  async function freeze(trial) {
     const body = {
       releases: Array.from($('rel-releases').querySelectorAll('input:checked')).map((i) => i.value),
       classes: Array.from($('rel-classes').querySelectorAll('input:checked')).map((i) => i.value),
       version: $('rel-version').value.trim(), by: $('rel-by').value.trim(),
       supersedes: $('rel-supersedes').value, split_manifest: $('rel-manifest').value.trim(),
     };
-    const btn = $('rel-freeze-btn');
+    const version = body.version;
+    if (!trial && version && !window.confirm('Make the thesis freeze ' + version + '? The version name ' + version
+        + ' is then used for good, and the freeze file cannot be changed.')) return;
+    Object.assign(body, trial ? { trial: true } : { confirmed: version });
+    const btn = $(trial ? 'rel-trial-btn' : 'rel-freeze-btn');
     busy(btn, true);
-    result('rel-freeze-result', 'Making the freeze.', 'busy');
+    result('rel-freeze-result', trial ? 'Trying the freeze.' : 'Making the freeze.', 'busy');
     const r = await post('/freeze', body);
     busy(btn, false);
     if (!r.ok) { result('rel-freeze-result', r.data.error, 'error'); return; }
     const d = r.data;
     const splits = Object.entries(d.splits).map(([k, v]) => k + ' ' + n(v)).join(', ');
     const never = Object.entries(d.not_asked || {}).map(([k, v]) => n(v) + ' never asked about ' + k).join(', ');
-    result('rel-freeze-result', 'Froze ' + d.file + ': ' + plural(d.images, 'image') + ' (' + splits + '), '
-      + plural(d.exclusions, 'exclusion') + (never ? '; ' + never : '') + '. Freeze hash ' + d.freeze_sha256 + '.', 'ok');
+    const counts = plural(d.images, 'image') + ' (' + splits + '), ' + plural(d.exclusions, 'exclusion')
+      + (never ? '; ' + never : '') + '. Site table release ' + d.site_table + '. ' + d.holdout;
+    if (d.trial) {
+      result('rel-freeze-result', 'Tried ' + version + ', nothing kept and no name used: ' + counts, 'ok');
+      return;
+    }
+    result('rel-freeze-result', 'Froze ' + d.file + ': ' + counts + ' Freeze hash ' + d.freeze_sha256 + '.', 'ok');
     await loadReleases();
     $('rel-verify-freeze').value = d.file;
   }
@@ -507,7 +521,8 @@
     $('rel-save-btn').addEventListener('click', save);
     $('rel-take-btn').addEventListener('click', takeProposals);
     $('rel-build-btn').addEventListener('click', build);
-    $('rel-freeze-btn').addEventListener('click', freeze);
+    $('rel-trial-btn').addEventListener('click', () => freeze(true));
+    $('rel-freeze-btn').addEventListener('click', () => freeze(false));
     $('rel-verify-btn').addEventListener('click', verify);
     ['rel-f-scope', 'rel-f-kind', 'rel-f-state'].forEach((id) => $(id).addEventListener('change', () => { S.page = 0; render(); }));
     $('rel-prev-btn').addEventListener('click', () => { S.page -= 1; render(); });

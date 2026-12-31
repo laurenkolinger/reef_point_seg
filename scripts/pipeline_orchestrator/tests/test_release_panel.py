@@ -321,7 +321,7 @@ def test_build_freeze_and_verify():
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
                                     'by': 'at'}), 400, ['capital'])
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
-                                    'by': 'AT'}), 400, ['no site code', 'nothing was frozen'])
+                                    'by': 'AT', 'confirmed': 'thesis-v1'}), 400, ['no site code', 'nothing was frozen'])
         check(w.files('freezes') == [], "N12: frames whose names carry no site code freeze nothing")
         QT.make_project(w.root, 'run_26-12-01_AT', TCRMP_FRAMES)
         code, data = w.post('/decisions', {'owner': 'AT', 'by': 'AT', 'decisions': proposals(w.records()['records'])})
