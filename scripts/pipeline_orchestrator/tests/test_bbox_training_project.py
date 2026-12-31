@@ -61,6 +61,11 @@ os.environ.setdefault("VICARIUS_LOCK_BYPASS", "1")
 _RESULTS = []
 
 
+# The killed-Train tests run one real child process; keep the real spawn.
+_REAL_RUN = subprocess.run
+_REAL_POPEN = subprocess.Popen
+
+
 class _FakeCompleted:
     returncode = 0
     stdout = ""
@@ -664,7 +669,77 @@ def test_box_train_spawn_that_raises_puts_the_earlier_dataset_back():
             _close(tmp)
 
 
+# ---------------------------------------------------------------------------
+# a stop after acceptance: the reopen swaps the earlier dataset back
+# ---------------------------------------------------------------------------
+
+KILL_CHILD_FLAG = "--killed-train"
+KILLED_EXIT_CODE = 137
+# Where the child dies: after the build is swapped in, before the spawn; or
+# in the middle of the swap, after the earlier dataset was moved aside and
+# before the build was moved in.
+KILL_AFTER_SWAP = "after-swap"
+KILL_MID_SWAP = "mid-swap"
+
+
+def _killed_train(run_dir, mode):
+    """Child process: open the project, press Train with new settings, die as mode says."""
+    client = appmod.create_app().test_client()
+    r = client.post("/api/project/open", json={"project_dir": run_dir})
+    if r.status_code != 200:
+        os._exit(2)
+
+    def accept_then_die(step, *args, **kwargs):
+        """Pass the acceptance the runner asks for, then die before the spawn."""
+        appmod.runner.before_spawn(step)
+        os._exit(KILLED_EXIT_CODE)
+    appmod.runner.run_cli_stage = accept_then_die
+    if mode == KILL_MID_SWAP:
+        real_rename = os.rename
+
+        def rename(src, dst):
+            """Die as the build is about to move in."""
+            if os.path.basename(str(src)).startswith(".dataset_build_") and str(dst).endswith("dataset"):
+                os._exit(KILLED_EXIT_CODE)
+            return real_rename(src, dst)
+        os.rename = rename
+    client.post("/api/step/6/run", json={"config": {"run_name": "killed", "device": "0"}})
+    os._exit(1)
+
+
+def test_stop_after_acceptance_puts_the_earlier_dataset_back():
+    """Train killed after the swap, or in its middle: the reopen puts the earlier dataset back, the same files."""
+    for mode in (KILL_AFTER_SWAP, KILL_MID_SWAP):
+        client, tmp, run_dir, _dataset = _open_bbox_project(pairs=12)
+        try:
+            _train_once(client)
+            before = _tree_state(run_dir)
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+            subprocess.Popen = _REAL_POPEN
+            try:
+                done = _REAL_RUN([sys.executable, "-B", os.path.abspath(__file__), KILL_CHILD_FLAG, mode, run_dir],
+                                 env=env, capture_output=True, timeout=300, text=True)
+            finally:
+                subprocess.Popen = _blocked_popen
+            check(done.returncode == KILLED_EXIT_CODE,
+                  f"{mode}: the child was killed (rc {done.returncode}, {done.stderr[-600:]!r})")
+            check(appmod.pm.rollback_record_paths(run_dir), f"{mode}: the record survived the kill")
+            appmod.pm._ACTIVE_CHANGES.clear()
+            outcome = appmod.pm.recover_settings_change(run_dir)
+            check(outcome == appmod.pm.RECOVERY_RESTORED, f"{mode}: the reopen restores ({outcome})")
+            after = _tree_state(run_dir)
+            for state in (before, after):
+                state["project.json"] = state["project.json"][0]
+            changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+            check(not changed, f"{mode}: the run folder changed: {changed[:8]}")
+        finally:
+            subprocess.Popen = _blocked_popen
+            _close(tmp)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == KILL_CHILD_FLAG:
+        _killed_train(sys.argv[3], sys.argv[2])
     print("TASK N2: bbox training projects\n")
     print("STATE:")
     run(test_state_marks_a_training_project_generically)
@@ -681,6 +756,7 @@ if __name__ == "__main__":
     run(test_step6_really_builds_the_split)
     run(test_box_train_refused_by_the_gpu_gate_leaves_the_dataset_exactly)
     run(test_box_train_spawn_that_raises_puts_the_earlier_dataset_back)
+    run(test_stop_after_acceptance_puts_the_earlier_dataset_back)
     print("UI:")
     run(test_box_dataset_hides_the_source_and_class_cards)
     run(test_spa_keys_off_the_generic_flag)

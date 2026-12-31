@@ -944,6 +944,13 @@ KILL_BEFORE_ACCEPT = "before-accept"
 KILL_INSIDE_LAUNCH = "inside"
 KILL_AFTER_ACCEPT = "accepted"
 KILL_AFTER_UNMARKED_ACCEPT = "accepted-unmarked"
+# Stops after acceptance that leave a stage's prepared change behind: Choose
+# Images after its prior screening file is written, Choose Images after the
+# file is noted in the record and before it is written, and Inference after
+# its output folder is made.
+KILL_PREPARED_FILE = "prepared-file"
+KILL_BEFORE_FILE_WRITE = "before-file-write"
+KILL_PREPARED_FOLDER = "prepared-folder"
 ACCEPTED_PID = 4242
 
 
@@ -970,7 +977,19 @@ def _killed_start(project_dir, mode):
     def accept(step, *args, **kwargs):
         """Accept the launch the way run_cli_stage does."""
         return _accept_like_runner(step, ACCEPTED_PID)
-    if mode == KILL_BEFORE_ACCEPT:
+    appmod._screening.screened_by_stem = _screened
+    if mode in (KILL_PREPARED_FILE, KILL_BEFORE_FILE_WRITE, KILL_PREPARED_FOLDER):
+        appmod.runner.run_cli_stage = accept_then_die
+        appmod.runner.run_flask_stage = accept_then_die
+        if mode == KILL_BEFORE_FILE_WRITE:
+            appmod._write_file_atomic = die
+        if mode == KILL_PREPARED_FOLDER:
+            appmod.PYTHON_PATHS[8] = sys.executable
+            run_dir = os.path.join(state["steps"]["6"]["dir"], "runs", "r1")
+            client.post("/api/step/8/run", json={"_revision": revision(), "config": {
+                "run_dir": run_dir, "source_type": "dir", "source_dir": project_dir}})
+            os._exit(1)
+    elif mode == KILL_BEFORE_ACCEPT:
         appmod.runner.run_cli_stage = die
         appmod.runner.run_flask_stage = die
     elif mode == KILL_INSIDE_LAUNCH:
@@ -1690,6 +1709,204 @@ def test_inference_spawn_that_raises_removes_the_folder_it_made():
     finally:
         appmod.runner.processes.pop(8, None)
         _done(project_dir)
+
+
+# ── a Start with no settings: refused, it writes nothing either ───────────
+
+def test_bare_start_refusals_write_nothing():
+    """Starts with no settings, as the Coral Intel driver sends them, refused three ways: nothing written."""
+    import stage_runner
+    cases = ("point fetch at the GPU gate", "choose images by its stage", "choose images as busy")
+    for what in cases:
+        client, project_dir = make_project()
+        real_check, real_is_running = stage_runner.gpu_claim.check, appmod.runner.is_running
+        try:
+            entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+            with _WriteWatch(project_dir) as watch:
+                if what.startswith("point fetch"):
+                    stage_runner.gpu_claim.check = _gpu_refused
+                    r = client.post("/api/step/4/run", json={"_revision": rev})
+                elif what.endswith("stage"):
+                    r = _with_screening(lambda: _with_runner(_RefusingRunner(), lambda: client.post(
+                        "/api/step/3/run", json={"_revision": rev})))
+                else:
+                    appmod.runner.processes[3] = _FakeProcess()
+                    appmod.runner.is_running = lambda step: False
+                    r = _with_screening(lambda: client.post("/api/step/3/run"))
+            check(r.status_code >= 400, f"{what}: refused (got {r.status_code} {r.get_json()})")
+            watch.assert_never_written(what)
+            check(tree_entries(project_dir) == entries, f"{what}: folders or files added")
+            assert_unchanged(client, project_dir, before, rev, what)
+        finally:
+            stage_runner.gpu_claim.check, appmod.runner.is_running = real_check, real_is_running
+            appmod.runner.processes.pop(3, None)
+            _done(project_dir)
+
+
+def test_accepted_bare_start_records_its_launch():
+    """A Start with no settings that is accepted still records its launch stamp, before the spawn."""
+    client, project_dir = make_project(step_status="pending")
+    seen = {}
+
+    def accept(step, cmd, cwd=None, env_extra=None):
+        """Accept like the runner, then read what is on disk at the spawn."""
+        refusal = _accept_like_runner(step)
+        seen["status"] = json.loads(Path(project_dir, "project.json").read_text())["steps"]["3"]["status"]
+        return refusal
+    try:
+        r = _with_runner(accept, lambda: client.post("/api/step/3/run", json={"_revision": revision()}))
+        check(r.status_code == 200, f"accepted (got {r.status_code} {r.get_json()})")
+        check(seen.get("status") == "running", f"the launch stamp was on disk at the spawn ({seen})")
+        check(not pm.rollback_record_paths(project_dir), "the record is removed")
+    finally:
+        appmod.runner.processes.pop(3, None)
+        _done(project_dir)
+
+
+# ── a stop after acceptance: the reopen undoes every prepared change ──────
+
+def _recover_after_kill(project_dir, mode, what):
+    """Run the killed child, check its record, then recover as a reopen does."""
+    _run_killed_child(project_dir, mode)
+    records = pm.rollback_record_paths(project_dir)
+    check(len(records) == 1, f"{what}: one record survived the kill ({records})")
+    pm._ACTIVE_CHANGES.clear()
+    check(pm.recover_settings_change(project_dir) == pm.RECOVERY_RESTORED, f"{what}: the reopen restores")
+    check(not pm.rollback_record_paths(project_dir), f"{what}: the record is removed")
+
+
+def test_stop_after_acceptance_undoes_the_prepared_file():
+    """Killed after the prior screening file is written, or before: the reopen puts it back, absent or byte for byte."""
+    for mode in (KILL_PREPARED_FILE, KILL_BEFORE_FILE_WRITE):
+        for present in (False, True):
+            client, project_dir = make_project()
+            what = f"{mode}, file {'present' if present else 'absent'}"
+            try:
+                path = _prior_file(project_dir, present)
+                entries, before = tree_entries(project_dir), tree_digest(project_dir)
+                _recover_after_kill(project_dir, mode, what)
+                check(tree_entries(project_dir) == entries,
+                      f"{what}: entries differ {sorted(set(tree_entries(project_dir)) ^ set(entries))}")
+                after = tree_digest(project_dir)
+                check(after == before, f"{what}: files differ {sorted(k for k in before if before[k] != after.get(k))}")
+                if present:
+                    check(path.read_bytes() == PRIOR_SCREENING_EARLIER, f"{what}: the earlier bytes are back")
+            finally:
+                pm._ACTIVE_CHANGES.clear()
+                _done(project_dir)
+
+
+def test_stop_after_acceptance_removes_the_output_folder():
+    """Inference killed after its output folder is made: the reopen removes the folder and puts project.json back."""
+    client, project_dir = make_project()
+    try:
+        _evaluate_fixture(project_dir)
+        entries, before = tree_entries(project_dir), tree_digest(project_dir)
+        _recover_after_kill(project_dir, KILL_PREPARED_FOLDER, "inference folder")
+        check(tree_entries(project_dir) == entries,
+              f"the folder is gone ({sorted(set(tree_entries(project_dir)) ^ set(entries))})")
+        check(tree_digest(project_dir) == before, "every file is as before")
+    finally:
+        pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+# ── the undo of a box dataset swap, from every point a stop can leave ─────
+
+def _swap_fixture():
+    """A step folder with an earlier dataset and a staged build; (folder, final, staged, aside)."""
+    root = Path(tempfile.mkdtemp(dir=_TMP_ROOT))
+    final, staged, aside = root / "dataset", root / ".dataset_build_x", root / ".dataset_old_y"
+    for folder, names in ((final, ("a.jpg", "a.txt")), (staged, ("b.jpg", "b.txt"))):
+        (folder / "train").mkdir(parents=True)
+        for name in names:
+            (folder / "train" / name).write_bytes(name.encode() * 3)
+    return root, str(final), str(staged), str(aside)
+
+
+def _folder_state(root):
+    """Every folder and file under root: files by bytes and inode."""
+    out = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = str(path.relative_to(root))
+        out[rel] = (path.read_bytes(), path.stat().st_ino) if path.is_file() else "folder"
+    return out
+
+
+def test_dataset_swap_undo_from_every_stop():
+    """Each state a stop can leave mid swap is undone to the earlier dataset, the same files; twice is the same."""
+    def nothing_done(final, staged, aside):
+        """The stop came before the swap."""
+
+    def aside_made(final, staged, aside):
+        """The stop came after the aside folder was made."""
+        os.mkdir(aside)
+
+    def old_moved_aside(final, staged, aside):
+        """The stop came after the earlier dataset was moved aside."""
+        os.mkdir(aside)
+        os.rename(final, os.path.join(aside, "dataset"))
+
+    def swapped(final, staged, aside):
+        """The stop came after the build was moved in."""
+        old_moved_aside(final, staged, aside)
+        os.rename(staged, final)
+    for stop in (nothing_done, aside_made, old_moved_aside, swapped):
+        root, final, staged, aside = _swap_fixture()
+        try:
+            earlier = _folder_state(final)
+            entry = {"kind": "dataset", "final": final, "staged": staged, "aside": aside, "had_previous": True}
+            stop(final, staged, aside)
+            for attempt in (1, 2):
+                errors = pm.undo_prepared_changes([entry])
+                check(not errors, f"{stop.__name__}, attempt {attempt}: no error ({errors})")
+                check(_folder_state(final) == earlier, f"{stop.__name__}, attempt {attempt}: the earlier dataset is back")
+                check(sorted(os.listdir(root)) == ["dataset"], f"{stop.__name__}: nothing else is left ({os.listdir(root)})")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_dataset_swap_undo_with_no_earlier_dataset():
+    """No earlier dataset: before or after the build moved in, the undo leaves no dataset and no build."""
+    for moved in (False, True):
+        root, final, staged, aside = _swap_fixture()
+        try:
+            shutil.rmtree(final)
+            if moved:
+                os.rename(staged, final)
+            entry = {"kind": "dataset", "final": final, "staged": staged, "aside": aside, "had_previous": False}
+            for attempt in (1, 2):
+                check(not pm.undo_prepared_changes([entry]), f"moved {moved}, attempt {attempt}: no error")
+                check(not os.listdir(root), f"moved {moved}: the folder is empty again ({os.listdir(root)})")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def test_dataset_swap_undo_whose_build_removal_fails_keeps_the_dataset():
+    """The unused build cannot be removed: the earlier dataset is still back in place, the build left as a stray folder."""
+    root, final, staged, aside = _swap_fixture()
+    real_rmtree = pm.shutil.rmtree
+
+    def busy(path, *args, **kwargs):
+        """Fail as a busy file does."""
+        raise OSError(16, "Device or resource busy", str(path))
+    try:
+        earlier = _folder_state(final)
+        os.mkdir(aside)
+        os.rename(final, os.path.join(aside, "dataset"))
+        os.rename(staged, final)
+        pm.shutil.rmtree = busy
+        try:
+            errors = pm.undo_prepared_changes([{"kind": "dataset", "final": final, "staged": staged,
+                                                "aside": aside, "had_previous": True}])
+        finally:
+            pm.shutil.rmtree = real_rmtree
+        check(errors and "busy" in errors[0], f"the failed removal is reported ({errors})")
+        check(_folder_state(final) == earlier, "the earlier dataset is in place, the same files")
+        check(os.path.isdir(staged), "the unused build is left beside it, never in its place")
+    finally:
+        pm.shutil.rmtree = real_rmtree
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def main():
