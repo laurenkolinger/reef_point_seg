@@ -5965,6 +5965,42 @@ def create_app():
             problem = _include_classes_problem(data["include_classes"])
             if problem:
                 return problem, HTTP_BAD_REQUEST
+        if step == 7:
+            problem = _evaluate_config_problem(data)
+            if problem:
+                return problem
+        return None
+
+    def _evaluate_config_problem(data):
+        """Why Evaluate settings must be refused when saved, or None.
+
+        A run pick is checked the way Evaluate checks it at the start
+        (_evaluate_pick), so a pick it would refuse is never stored beside the
+        project's own evaluation; an empty pick clears the selection and is
+        allowed. A typed image size must be one Evaluate accepts. A new pick
+        while Evaluate is still running is refused, because the saved pick
+        and the saved evaluation folder describe one evaluation, and the
+        running one has not written its folder yet.
+        Parameters: the requested Step 7 settings. Returns (message, HTTP
+        status) or None.
+        """
+        if "run_dir" in data:
+            raw = data["run_dir"]
+            if not isinstance(raw, str):
+                return "run_dir must be a folder path.", HTTP_BAD_REQUEST
+            raw = raw.strip()
+            saved = str(current_project["steps"]["7"]["config"].get("run_dir") or "").strip()
+            if raw and raw != saved and runner.is_running(7):
+                return (f"{step_ref(7)} is still running. Pick another run once it has "
+                        f"finished."), HTTP_CONFLICT
+            if raw:
+                _pick, reason = _evaluate_pick(raw)
+                if reason:
+                    return reason, HTTP_BAD_REQUEST
+        if "imgsz" in data:
+            _imgsz, reason = _parse_eval_imgsz(data["imgsz"])
+            if reason:
+                return reason, HTTP_BAD_REQUEST
         return None
 
     def _save_step_config(step, data, expected):
@@ -8115,6 +8151,85 @@ def create_app():
                                    "counts": split_summary.get("counts")}
         return result
 
+    def _evaluate_pick(raw_run_dir):
+        """Check the run picked for Evaluate, and find everything a launch on it needs.
+
+        The same checks run when the pick is saved (_step_config_problem)
+        and when Evaluate starts (_run_step7), so a pick Evaluate would
+        refuse is never stored.
+        Parameters: the run folder as sent, stripped.
+        Returns (pick, "") with pick holding owned, run_dir, run_name,
+        dataset_dir and rounds_dir; or (None, reason) when the pick cannot be
+        evaluated.
+
+        A run of the open project is scored on the project's own dataset,
+        and its ledger row goes to the project's rounds.csv. A run that
+        belongs to someone else (a model lab under inprocess/_models/, or
+        another project) is scored on its own dataset, and its ledger row
+        goes to its own rounds.csv.
+        """
+        step6_dir = current_project["steps"].get("6", {}).get("dir", "")
+        pick_a_run = ("Select a training run to evaluate. Expected a path like "
+                      f"{step6_dir}/runs/<run_name>/")
+        if not raw_run_dir:
+            return None, pick_a_run
+        # Whose run is this? A run under the open project's own runs/ folder
+        # keeps every path it has always had; anything else is foreign.
+        # Containment is decided on real paths, the way labruns._contained
+        # does it, so neither a '..' segment nor a symlink can pass a foreign
+        # run off as one of this project's. A project with no step 6 folder
+        # (nothing loaded yet) owns nothing.
+        project_runs_dir = os.path.join(step6_dir, "runs") if step6_dir else ""
+        owned = bool(project_runs_dir) and _contained(
+            os.path.realpath(raw_run_dir), os.path.realpath(project_runs_dir))
+        if owned:
+            # The project's own run: a run folder that exists but has no
+            # weights yet is still refused by the evaluator with its own
+            # wording rather than here.
+            if not os.path.isdir(raw_run_dir):
+                return None, pick_a_run
+            run_dir = raw_run_dir
+        else:
+            # Someone else's run. validate_run_dir resolves the path, refuses
+            # anything outside the module's inprocess folder, and requires
+            # weights/best.pt, so a typed path can neither escape the module
+            # nor name a folder that is not a finished run.
+            run_dir, reason = _labruns.validate_run_dir(raw_run_dir, root=_inprocess_root())
+            if reason:
+                return None, reason
+            # An evaluation writes a ledger row beside the run it scored, so
+            # the run's own folder must really sit inside the module. A link
+            # from outside the module that points into a lab would put that
+            # row outside the module, so it is refused rather than followed.
+            ledger_dir = _labruns.rounds_dir_for_run(run_dir)
+            if not _contained(os.path.realpath(ledger_dir), os.path.realpath(_inprocess_root())):
+                return None, (
+                    f"The run folder is reached through a link from outside "
+                    f"{_inprocess_root()}, so VEGA cannot write its evaluation "
+                    f"ledger row beside it. Pick the run where it really sits, "
+                    f"under that folder.")
+        run_name = os.path.basename(run_dir.rstrip("/"))
+        if owned:
+            # Whatever the split step wrote for this project.
+            dataset_dir = os.path.join(step6_dir, "dataset")
+            if not os.path.isdir(dataset_dir):
+                return None, f"No dataset at {dataset_dir}. Has {step_ref(6)} run?"
+            rounds_dir = step6_dir
+        else:
+            # The dataset beside the run's own runs/ parent: a lab's dataset/
+            # for a lab run, that project's dataset/ for another project's.
+            dataset_dir = _labruns.dataset_for_run(run_dir)
+            if not dataset_dir:
+                return None, (
+                    f"The run '{run_name}' is not part of the open project and its own "
+                    f"dataset folder is missing: VEGA expected "
+                    f"{os.path.join(_labruns.rounds_dir_for_run(run_dir), 'dataset')} "
+                    f"with a data.yaml inside it. A run is scored only on the dataset "
+                    f"it was trained on.")
+            rounds_dir = _labruns.rounds_dir_for_run(run_dir)
+        return {"owned": owned, "run_dir": run_dir, "run_name": run_name,
+                "dataset_dir": dataset_dir, "rounds_dir": rounds_dir}, ""
+
     def _run_step7(step, cfg, step_dir):
         """Run ultralytics val on a trained run + emit metrics JSON + PDF report.
 
@@ -8141,26 +8256,17 @@ def create_app():
         """
         step6_dir = current_project["steps"].get("6", {}).get("dir", "")
         raw_run_dir = (cfg.get("run_dir") or "").strip()
-        pick_a_run = ("Select a training run to evaluate. Expected a path like "
-                      f"{step6_dir}/runs/<run_name>/")
 
         def _refuse(message, http_status=HTTP_BAD_REQUEST):
-            """Refuse this launch and forget the run that was picked.
+            """Refuse this launch and forget, in memory, the run that was picked.
 
-            Inside a Start this save is held with every other one and dropped
+            The save is held with every other one of the Start and dropped
             with the refusal (_PendingLaunch), so project.json keeps the pick
-            it had before the press; the note below explains why a refused
-            pick must never stay in the saved selection. Before Starts held
-            their writes, the client saved the pick into
-            steps.7.config.run_dir (PUT /api/project/config/7) first. Nothing was
-            launched, so steps.7.outputs still describes this project's own
-            last evaluation, and a refused pick left beside it would be
-            paired with that folder by _resolve_evaluation on the next report
-            card, PDF download or PDF copy asked without a run_dir, which is
-            what the panel asks after a page reload: this project's numbers
-            would be served under a run that was never scored. Forgetting the
-            pick restores the pair, because the fallback reads the run back
-            out of the evaluation folder's own eval_<run name> leaf.
+            it had before the press. A pick Evaluate refuses can never have
+            been stored by a save either: _evaluate_config_problem refuses it
+            there, with the same checks (_evaluate_pick). steps.7.outputs
+            still describes this project's own last evaluation, and
+            _resolve_evaluation names the run from that folder.
 
             Parameters:
                 message: what the reader is told.
@@ -8172,90 +8278,28 @@ def create_app():
             _save_step_entry("7")
             return {"error": message, "http_status": http_status}
 
-        if not raw_run_dir:
-            return _refuse(pick_a_run)
-
-        # Whose run is this? A run under the open project's own runs/ folder
-        # keeps every path it has always had; anything else is foreign.
-        # Containment is decided on real paths, the way labruns._contained
-        # does it, so neither a '..' segment nor a symlink can pass a foreign
-        # run off as one of this project's. A project with no step 6 folder
-        # (nothing loaded yet) owns nothing.
-        project_runs_dir = os.path.join(step6_dir, "runs") if step6_dir else ""
-        owned = bool(project_runs_dir) and _contained(
-            os.path.realpath(raw_run_dir), os.path.realpath(project_runs_dir))
+        pick, reason = _evaluate_pick(raw_run_dir)
+        if reason:
+            return _refuse(reason)
+        owned, run_dir, run_name = pick["owned"], pick["run_dir"], pick["run_name"]
+        dataset_dir, rounds_dir = pick["dataset_dir"], pick["rounds_dir"]
 
         if not owned:
-            # The client writes the picked run into this project's Step 7
-            # config (PUT /api/project/config/7) before this route sees it, so
-            # a run that is not this project's is sitting there right now. It
-            # cannot stay. steps.7.outputs still points at this project's own
-            # last evaluation, and _resolve_evaluation pairs that folder with
-            # steps.7.config.run_dir every time the report card, the PDF
-            # download or the PDF copy is asked without a run_dir, which is
-            # what the panel asks after a page reload. Paired with a foreign
-            # name, this project's own numbers would be served under another
-            # run's name. Forgetting the selection restores the pair: the
+            # A save (PUT /api/project/config/7, the Coral Intel driver's
+            # way) may have put the picked run into this project's Step 7
+            # config before this route sees it. A run that is not this
+            # project's cannot stay there. steps.7.outputs still points at
+            # this project's own last evaluation, and _resolve_evaluation
+            # pairs that folder with steps.7.config.run_dir every time the
+            # report card, the PDF download or the PDF copy is asked without
+            # a run_dir. Forgetting the selection keeps the pair: the
             # fallback reads the run back out of the evaluation folder's own
             # eval_<run name> leaf. Nothing the operator can see is lost,
-            # because the runs card re-selects a foreign run on every Evaluate
-            # press, and the run list the panel rebuilds on a reload holds
-            # this project's own runs only. A foreign pick that is then
-            # refused is forgotten here as well as by _refuse, which does the
-            # same for a refused pick of one of this project's own runs.
+            # because the runs card re-selects a foreign run on every
+            # Evaluate press. Inside a Start this save is held and written at
+            # acceptance with the rest.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
             _save_step_entry("7")
-
-        if owned:
-            # The project's own run: the gate stays what it was, so a run
-            # folder that exists but has no weights yet is still refused by
-            # the evaluator with its own wording rather than here.
-            if not os.path.isdir(raw_run_dir):
-                return _refuse(pick_a_run)
-            run_dir = raw_run_dir
-        else:
-            # Someone else's run. validate_run_dir resolves the path, refuses
-            # anything outside the module's inprocess folder, and requires
-            # weights/best.pt, so a typed path can neither escape the module
-            # nor name a folder that is not a finished run.
-            run_dir, reason = _labruns.validate_run_dir(
-                raw_run_dir, root=_inprocess_root())
-            if reason:
-                return _refuse(reason)
-            # An evaluation writes a ledger row beside the run it scored, so
-            # the run's own folder must really sit inside the module. A link
-            # from outside the module that points into a lab would put that
-            # row outside the module, so it is refused rather than followed.
-            ledger_dir = _labruns.rounds_dir_for_run(run_dir)
-            if not _contained(os.path.realpath(ledger_dir),
-                              os.path.realpath(_inprocess_root())):
-                return _refuse(
-                    f"The run folder is reached through a link from outside "
-                    f"{_inprocess_root()}, so VEGA cannot write its evaluation "
-                    f"ledger row beside it. Pick the run where it really sits, "
-                    f"under that folder.")
-
-        run_name = os.path.basename(run_dir.rstrip("/"))
-
-        # Dataset, evaluation folder and ledger, each following the run.
-        if owned:
-            # Whatever the split step wrote for this project.
-            dataset_dir = os.path.join(step6_dir, "dataset")
-            if not os.path.isdir(dataset_dir):
-                return _refuse(f"No dataset at {dataset_dir}. Has {step_ref(6)} run?")
-            rounds_dir = step6_dir
-        else:
-            # The dataset beside the run's own runs/ parent: a lab's dataset/
-            # for a lab run, that project's dataset/ for another project's.
-            dataset_dir = _labruns.dataset_for_run(run_dir)
-            if not dataset_dir:
-                return _refuse(
-                    f"The run '{run_name}' is not part of the open project and its own "
-                    f"dataset folder is missing: VEGA expected "
-                    f"{os.path.join(_labruns.rounds_dir_for_run(run_dir), 'dataset')} "
-                    f"with a data.yaml inside it. A run is scored only on the dataset "
-                    f"it was trained on.")
-            rounds_dir = _labruns.rounds_dir_for_run(run_dir)
 
         py = PYTHON_PATHS.get(7)
         if not py or not os.path.isfile(py):
