@@ -72,16 +72,21 @@ _REAL_POPEN = subprocess.Popen
 
 
 _READER_AT_TAG_RE = re.compile(r'^v\d+\.\d+\.\d+:tcrmp_site_metadata/reader\.py$')
+_LIST_AT_COMMIT_RE = re.compile(r'^[0-9a-f]{40}:RELEASES\.csv$')
 
 
 def _is_reader_read(argv, kwargs):
-    """True only for the one command the code runs (site_table._git_reader): git showing the
-    site package's reader at a release tag in the clone of record, without git locks."""
+    """True only for the three read-only git commands site_table runs in the clone of record,
+    without git locks: the main line's commit, the release list at that commit, and the
+    reader at a release tag."""
     import site_table as ST
-    return (isinstance(argv, list) and len(argv) == 5 and argv[:2] == [ST.GIT, '-C']
-            and argv[2] == str(ST.clone_of_record()) and argv[3] == 'show'
-            and bool(_READER_AT_TAG_RE.match(argv[4]))
-            and (kwargs.get('env') or {}).get('GIT_OPTIONAL_LOCKS') == '0')
+    if not (isinstance(argv, list) and len(argv) >= 4 and argv[:2] == [ST.GIT, '-C']
+            and argv[2] == str(ST.clone_of_record()) and (kwargs.get('env') or {}).get('GIT_OPTIONAL_LOCKS') == '0'):
+        return False
+    rest = argv[3:]
+    return (rest == ['rev-parse', '--verify', '--quiet', ST.MAIN_LINE + '^{commit}']
+            or (len(rest) == 2 and rest[0] == 'show'
+                and bool(_READER_AT_TAG_RE.match(rest[1]) or _LIST_AT_COMMIT_RE.match(rest[1]))))
 
 
 def _run(*a, **k):
@@ -495,11 +500,18 @@ def test_every_route_answers_423_while_vega_is_locked():
 
 
 def test_the_process_stub_lets_through_only_the_reader_read():
-    """The stub lets through exactly the command the code runs, nothing looser."""
+    """The stub lets through exactly the commands the code runs, nothing looser."""
     import site_table as ST
     clone, env = str(ST.clone_of_record()), {'GIT_OPTIONAL_LOCKS': '0'}
     good = [ST.GIT, '-C', clone, 'show', 'v0.1.0:tcrmp_site_metadata/reader.py']
     check(_is_reader_read(good, {'env': env}), "the reader read at a release tag passes")
+    for ok in ([ST.GIT, '-C', clone, 'rev-parse', '--verify', '--quiet', 'refs/heads/main^{commit}'],
+               [ST.GIT, '-C', clone, 'show', 'a' * 40 + ':RELEASES.csv']):
+        check(_is_reader_read(ok, {'env': env}), f"the release list read passes: {ok}")
+    for bad in ([ST.GIT, '-C', clone, 'rev-parse', 'HEAD'], [ST.GIT, '-C', clone, 'show', 'HEAD:RELEASES.csv'],
+                [ST.GIT, '-C', clone, 'show', 'a' * 40 + ':RELEASES.csv', '--output=/x'],
+                [ST.GIT, '-C', clone, 'checkout', 'main']):
+        check(not _is_reader_read(bad, {'env': env}), f"refused: {bad}")
     for bad, kw in ((good, {'env': {}}), (good, {}),
                     ([ST.GIT, '-C', '/elsewhere', 'show', good[4]], {'env': env}),
                     ([ST.GIT, '-C', clone, 'show', 'main:tcrmp_site_metadata/reader.py'], {'env': env}),

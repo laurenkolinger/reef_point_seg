@@ -7,7 +7,8 @@ Purpose: Read a release of the TCRMP site package (TCRMP_site_metadata: sites,
          the package's own reader, and resolve the site code an image name
          carries to the site it means, aliases first: MSR in a name is read as
          MRS, Meri Shoal. Only a release is read: a zip whose sha256 is a row
-         of the release list (RELEASES.csv) in the package's clone of record.
+         of the release list (RELEASES.csv) as committed on the main line of
+         the package's clone of record; the working file is never read.
          A package folder is refused before any of its code runs, because a
          working folder moves on, and a freeze that read one could never be
          verified again. VEGA's code holds no copy of the tables; a freeze
@@ -68,6 +69,8 @@ DEFAULT_FOLDER = 'site_table_releases'   # under VEGA's data folder (run_snapsho
 KEPT_FOLDER = 'site_tables'              # beside a freeze file
 READER_SUFFIX = '.reader.py'
 GIT = '/usr/bin/git'
+MAIN_LINE = 'refs/heads/main'
+COMMIT_RE = re.compile(r'^[0-9a-f]{40}$')
 PACKAGE_SECONDS = 300
 # A release is about 210 KB; anything larger than these is no release.
 MAX_ZIP_BYTES = 16 * 1024 * 1024
@@ -128,19 +131,47 @@ def named_source(settings_path=None):
         raise SiteTableError(f"The site table setting cannot be read: {e}.") from e
 
 
-def release_list(clone):
-    """The rows of the clone's release list (RELEASES.csv): version, zip_file, zip_sha256, oldest first.
+def _git(clone, args, what, where):
+    """The output bytes of one read-only git command in the clone, without git locks.
 
-    Raises SiteTableError when the list is missing or a row is not a release.
+    Raises SiteTableError, saying what could not be read from where, when git fails or gives nothing.
+    """
+    try:
+        done = subprocess.run([GIT, '-C', str(clone), *args], capture_output=True,
+                              env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'), stdin=subprocess.DEVNULL,
+                              timeout=PACKAGE_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SiteTableError(f"{what} cannot be read from {where} ({e}).") from e
+    if done.returncode != 0 or not isinstance(done.stdout, bytes) or not done.stdout:
+        err = done.stderr if isinstance(done.stderr, bytes) else str(done.stderr or '').encode()
+        words = err.decode('utf-8', 'replace').strip().splitlines()
+        raise SiteTableError(f"{what} cannot be read from {where} ({words[-1] if words else 'git gave nothing back'}).")
+    return done.stdout
+
+
+def release_list(clone):
+    """(rows, commit): the release list (RELEASES.csv) as committed on the main line of the clone.
+
+    rows are dicts with version, zip_file and zip_sha256, oldest first; commit is the main
+    line's commit the list was read at. The working file is never read, so a row nobody
+    committed is no release. Raises SiteTableError when the list is missing or a row is
+    not a release.
     """
     path = Path(clone) / RELEASES_FILE
-    try:
-        with open(path, newline='', encoding='utf-8') as fh:
-            rows = list(csv.DictReader(fh))
-    except FileNotFoundError as e:
+    if not Path(clone).is_dir():
         raise SiteTableError(f"The release list {path} of {TABLE_WORDS} is missing, so no release can be "
-                             "told from another file.") from e
-    except (OSError, UnicodeDecodeError, csv.Error) as e:
+                             "told from another file.")
+    where = f"the main line of {clone}"
+    commit = _git(clone, ['rev-parse', '--verify', '--quiet', MAIN_LINE + '^{commit}'],
+                  f"The release list {path} of {TABLE_WORDS}", where).decode('ascii', 'replace').strip()
+    if not COMMIT_RE.match(commit):
+        raise SiteTableError(f"The main line of {clone} names no commit ({commit[:60]!r}), so the release list "
+                             f"of {TABLE_WORDS} cannot be read.")
+    data = _git(clone, ['show', f"{commit}:{RELEASES_FILE}"], f"The release list {path} of {TABLE_WORDS}",
+                f"commit {commit[:12]} of {where}")
+    try:
+        rows = list(csv.DictReader(io.StringIO(data.decode('utf-8'))))
+    except (UnicodeDecodeError, csv.Error) as e:
         raise SiteTableError(f"The release list {path} of {TABLE_WORDS} cannot be read ({e}).") from e
     for n, r in enumerate(rows, start=2):
         if not (VERSION_RE.match(r.get('version') or '') and ZIP_FILE_RE.match(r.get('zip_file') or '')
@@ -149,7 +180,7 @@ def release_list(clone):
                                  "zip_sha256 must each be filled in), so no release can be read.")
     if not rows:
         raise SiteTableError(f"The release list {path} of {TABLE_WORDS} names no release.")
-    return rows
+    return rows, commit
 
 
 def newest(rows):
@@ -176,19 +207,8 @@ def _read_once(path, what):
 def _git_reader(clone, version):
     """The bytes of the package's reader at the release's tag in the clone. Raises SiteTableError."""
     tag = TAG_PREFIX + version
-    try:
-        done = subprocess.run([GIT, '-C', str(clone), 'show', f"{tag}:{READER_PATH}"], capture_output=True,
-                              env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'), stdin=subprocess.DEVNULL,
-                              timeout=PACKAGE_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise SiteTableError(f"The reader of {TABLE_WORDS} release {version} cannot be read from tag {tag} in "
-                             f"{clone} ({e}).") from e
-    if done.returncode != 0 or not isinstance(done.stdout, bytes) or not done.stdout:
-        err = done.stderr if isinstance(done.stderr, bytes) else str(done.stderr or '').encode()
-        words = err.decode('utf-8', 'replace').strip().splitlines()
-        raise SiteTableError(f"The reader of {TABLE_WORDS} release {version} cannot be read from tag {tag} in "
-                             f"{clone} ({words[-1] if words else 'git gave nothing back'}).")
-    return done.stdout
+    return _git(clone, ['show', f"{tag}:{READER_PATH}"], f"The reader of {TABLE_WORDS} release {version}",
+                f"tag {tag} in {clone}")
 
 
 def _members(data, label):
@@ -234,14 +254,15 @@ class SiteTable:
     Attributes:
         source: the zip read. form: 'release zip'. version, sha256, zip_file:
         the release and its row of the release list (release_list names the
-        list). reader: where the reader came from; reader_sha256 its hash.
+        list, release_list_commit the main line's commit it was read at).
+        reader: where the reader came from; reader_sha256 its hash.
         zip_bytes, reader_bytes: what was read, for keep.
     """
 
-    def __init__(self, source, row, release_list_path, zip_bytes, reader_bytes, reader_label):
+    def __init__(self, source, row, release_list_path, zip_bytes, reader_bytes, reader_label, list_commit=''):
         self.source, self.form = str(source), FORM_ZIP
         self.version, self.sha256, self.zip_file = row['version'], row['zip_sha256'], row['zip_file']
-        self.release_list = str(release_list_path)
+        self.release_list, self.release_list_commit = str(release_list_path), list_commit
         self.zip_bytes, self.reader_bytes = zip_bytes, reader_bytes
         self.reader, self.reader_sha256 = reader_label, _sha(reader_bytes)
         reader = _reader_module(reader_bytes, self.reader_sha256, reader_label)
@@ -259,7 +280,8 @@ class SiteTable:
     def record(self):
         """What a freeze keeps of the table: the release, its row of the list, and the reader."""
         return {'source': self.source, 'form': self.form, 'version': self.version, 'sha256': self.sha256,
-                'zip_file': self.zip_file, 'release_list': self.release_list, 'reader': self.reader,
+                'zip_file': self.zip_file, 'release_list': self.release_list,
+                'release_list_commit': self.release_list_commit, 'reader': self.reader,
                 'reader_sha256': self.reader_sha256}
 
     def resolve(self, code):
@@ -283,11 +305,11 @@ class SiteTable:
         return f"{site} ({name})" if name else site
 
 
-def _table(source, row, list_path, zip_bytes, reader_bytes, reader_label):
-    """A SiteTable, read once per file, release and reader."""
-    key = (str(source), row['zip_sha256'], _sha(reader_bytes), reader_label)
+def _table(source, row, list_path, zip_bytes, reader_bytes, reader_label, list_commit=''):
+    """A SiteTable, read once per file, release, reader and commit of the release list."""
+    key = (str(source), row['zip_sha256'], _sha(reader_bytes), reader_label, list_commit)
     if key not in _CACHE:
-        _CACHE[key] = SiteTable(source, row, list_path, zip_bytes, reader_bytes, reader_label)
+        _CACHE[key] = SiteTable(source, row, list_path, zip_bytes, reader_bytes, reader_label, list_commit)
     return _CACHE[key]
 
 
@@ -371,7 +393,7 @@ def load(source=None, settings_path=None):
                              f"package's release list ({RELEASES_FILE}) holds, because a folder moves on and a "
                              f"freeze made from it could not be verified again. {NAME_A_RELEASE}")
     clone = clone_of_record(settings_path)
-    rows = release_list(clone)
+    rows, commit = release_list(clone)
     list_path = clone / RELEASES_FILE
     if named is not None:
         path, data = named, _read_once(named, f"{TABLE_START} release")
@@ -381,10 +403,11 @@ def load(source=None, settings_path=None):
     row = next((r for r in rows if r['zip_sha256'] == digest), None)
     if row is None:
         raise SiteTableError(f"The file {path} is not a release of {TABLE_WORDS}: its sha256 {digest} is in no row "
-                             f"of the release list {list_path}. {NAME_A_RELEASE}")
+                             f"of the release list {list_path} as committed on the main line (commit {commit[:12]}); "
+                             f"a row not committed there does not count. {NAME_A_RELEASE}")
     reader_bytes = _git_reader(clone, row['version'])
     label = f"{READER_PATH} at tag {TAG_PREFIX}{row['version']} of {clone}"
-    return _table(path, row, list_path, data, reader_bytes, label)
+    return _table(path, row, list_path, data, reader_bytes, label, commit)
 
 
 # ---------------------------------------------------------------- kept copies
@@ -476,7 +499,8 @@ def load_kept(record, folder):
     row = {'version': record.get('version'), 'zip_sha256': record.get('sha256'), 'zip_file': record.get('zip_file')}
     try:
         return _table(_kept_path(folder, kept['zip']), row, record.get('release_list', ''), found['zip'],
-                      found['reader'], str(_kept_path(folder, kept['reader']))), []
+                      found['reader'], str(_kept_path(folder, kept['reader'])),
+                      record.get('release_list_commit', '')), []
     except SiteTableError as e:
         return None, [str(e)]
 

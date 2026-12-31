@@ -87,6 +87,8 @@ FREEZE_KIND = 'vega_thesis_freeze'
 # kept (the zip and the reader of its tag, copied into site_tables/ beside the
 # freeze file), and verify reads every site from the kept copies; an image name
 # with no site code refuses the freeze, so holdout.images_without_site is gone.
+# The release list is read as committed on the package's main line, and
+# site_table.release_list_commit names that commit (an added field, still 4).
 # Older freezes: a schema 3 freeze made from a release zip is checked against
 # that zip where it was; one made from a package folder is reported as not
 # re-verifiable against a release, never as changed.
