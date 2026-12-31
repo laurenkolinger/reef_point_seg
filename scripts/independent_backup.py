@@ -67,7 +67,22 @@ holds the lock).
 
 Repeat runs. A file whose source path, size, modification time and SHA-256
 equal the newest finished backup in the same target is a hard link to it, so
-a second backup costs only what changed.
+a second backup costs only what changed. Backups that share a hard link hold
+one physical copy of that file: its mode and bytes belong to every name it
+has. Never chmod -R or edit a backup; prune and clean-partial remove one by
+unlinking names only, so the others keep every file as it was.
+
+Room. The free space on the target disk must cover the bytes to write (the
+files that are not hard links, plus their manifest rows and folders) and
+--margin-gib, which may not be under MIN_MARGIN_GIB (10 GiB). It is read
+before the copy and again before every file; a disk that falls under the
+margin stops the run, which leaves its marked .partial for clean-partial.
+
+Status. Every real backup run writes status.json in
+~/.local/state/vicarius/vega_independent_backup/ (VEGA_INDEPENDENT_BACKUP_STATE_DIR
+moves it): running when it starts, then done, findings, refused or failed,
+with the message, the exit code and the last good backup, for the desktop and
+the run board to show.
 
 The target. Without --target, the location reef_point_seg/independent_backup
 declared in module.yaml, read through the platform locations library: the
@@ -119,8 +134,18 @@ restore-check BACKUP --into DIR [--expect JSON]
                be none) or anything else under the VICARIUS drive. Writes
                DIR/RESTORE_CHECK.json.
 clean-partial  [--target DIR] [--run]
-               Lists the unfinished copies in the target; with --run removes
-               those that hold this tool's marker.
+               Lists the unfinished copies in the target with their sizes;
+               with --run removes those that hold this tool's marker.
+prune          [--target DIR] [--run] [--keep-newest N] [--keep-months M]
+               Lists, with exact paths, sizes and the bytes removal would
+               free, the backups outside the keep rule: the newest N (default
+               KEEP_NEWEST 14, or VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST) and the
+               oldest of each of the M most recent months (default KEEP_MONTHS
+               12, or VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS). With --run removes
+               them. It never removes the newest backup that verifies, a
+               backup whose verify fails (a finding), or a folder whose
+               BACKUP.json does not name this tool, and it waits for no run:
+               a run holding the lock refuses it.
 
 Outputs of a backup
 -------------------
@@ -164,7 +189,8 @@ REPO_DIR = SCRIPTS_DIR.parent
 MODULE_ROOT = REPO_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-TOOL_VERSION = '1.0.0'
+TOOL_VERSION = '1.1.0'
+TOOL_PATH = 'scripts/independent_backup.py'  # written in BACKUP.json; prune removes only backups naming it
 AST = timezone(timedelta(hours=-4))  # Atlantic Standard Time, no daylight saving
 STAMP_FORMAT = '%Y%m%d-%H%M%S'
 STAMP_PATTERN = re.compile(r'\d{8}-\d{6}')
@@ -213,6 +239,19 @@ SQLITE_STAGE = '.sqlite_stage'  # staging folders beside a database's copy, remo
 
 GIB = 1 << 30
 DEFAULT_MARGIN_GIB = 10
+MIN_MARGIN_GIB = 10  # the floor: a smaller --margin-gib is refused, so the home disk never fills
+MANIFEST_BYTES_PER_FILE = 1024  # SHA256SUMS, SOURCES.tsv and LINKS.tsv rows per file, rounded up
+FOLDER_BYTES = 4096  # one directory entry block per folder
+
+# The keep rule of prune, the same shape as the nightly copy's: the newest KEEP_NEWEST
+# backups and the oldest backup of each of the KEEP_MONTHS most recent calendar months.
+KEEP_NEWEST, KEEP_MONTHS = 14, 12
+KEEP_NEWEST_ENV, KEEP_MONTHS_ENV = 'VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST', 'VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS'
+
+# The status file the desktop and the run board read: the outcome of the last real run.
+STATE_ENV = 'VEGA_INDEPENDENT_BACKUP_STATE_DIR'
+DEFAULT_STATE_DIR = Path.home() / '.local' / 'state' / 'vicarius' / 'vega_independent_backup'
+STATUS_NAME = 'status.json'
 MARGIN_BYTES = DEFAULT_MARGIN_GIB * GIB
 DEFAULT_MAX_ROUNDS = 3
 MAX_ROUNDS_LIMIT = 10
@@ -992,7 +1031,9 @@ def settle(files: list, partial: Path, max_rounds: int, log: Log) -> int:
                           f'round(s): {names}. Someone may be saving in VEGA; run the backup again once the '
                           'annotators are closed.')
         for item in changed:
-            log.line(f'{escape_text(item.rel)} changed during the copy and is copied again (round {round_number + 1}).')
+            log.line(f'{escape_text(item.rel)} differs between the source and the copy and is copied again (round '
+                     f'{round_number + 1}): the source was saved meanwhile, or the copy\'s file, which earlier '
+                     'backups share through a hard link, was changed.')
             place_file(item, partial / item.rel, None, {})
             again += 1
         pending = changed
@@ -1191,8 +1232,9 @@ def summarize(plan: Plan, log: Log) -> None:
 
 
 def needed_bytes(plan: Plan, prev_rows: dict) -> int:
-    """Bytes the run will write: every file not expected to be a hard link to the previous backup."""
-    total = 0
+    """Bytes the run will write: every file not expected to be a hard link to the previous backup,
+    plus the manifest rows of every file and a block per folder."""
+    total = len(plan.files) * MANIFEST_BYTES_PER_FILE + len(plan.dirs) * FOLDER_BYTES
     for item in plan.files:
         row = prev_rows.get(str(item.src))
         if not (row and item.kind == 'file' and row['size'] == str(item.size) and row['mtime_ns'] == str(item.mtime_ns)):
@@ -1252,6 +1294,12 @@ def leftover_findings(leftovers: list, target: Path) -> list:
     return out
 
 
+def open_lock(target: Path):
+    """Open the target's lock file for flock: read only when it exists (a listing writes nothing), else create it."""
+    path = target / LOCK_NAME
+    return open(path, 'r') if path.is_file() and not path.is_symlink() else open(path, 'a')
+
+
 def run_clean_partial(args) -> int:
     """The clean-partial command: list, and with --run remove, the unfinished copies this tool made in the target."""
     target = Path(args.target) if args.target else locate_target()[0]
@@ -1259,7 +1307,7 @@ def run_clean_partial(args) -> int:
     if not leftovers:
         print(f'No unfinished copies in {target}.')
         return EXIT_OK
-    lock = open(target / LOCK_NAME, 'a')
+    lock = open_lock(target)
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1270,21 +1318,229 @@ def run_clean_partial(args) -> int:
             if not row['marked']:
                 print(f'kept: {folder} carries no marker of this tool')
                 continue
+            size = tree_bytes(folder)
             if not args.run:
-                print(f'would remove: {folder} (add --run)')
+                print(f'would remove: {folder} ({size:,} bytes in its files; add --run)')
                 continue
-            make_writable_tree(folder)
-            shutil.rmtree(folder)
-            print(f'removed: {folder}' if not os.path.lexists(folder) else f'not removed: {folder}')
+            remove_tree(folder)
+            print(f'removed: {folder} ({size:,} bytes)' if not os.path.lexists(folder) else f'not removed: {folder}')
     finally:
         lock.close()
     return EXIT_OK
 
 
 def make_writable_tree(folder: Path) -> None:
-    """Give the owner write permission on every folder under folder (links untouched), so it can be removed."""
+    """Give the owner write permission on every folder under folder, so its entries can be unlinked.
+
+    Folders only: a file may be a hard link shared with another backup, and
+    its mode belongs to every name it has, so no file is ever chmodded.
+    """
     for root, dirs, files in os.walk(folder, followlinks=False):
         os.chmod(root, stat.S_IMODE(os.stat(root).st_mode) | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRUSR)
+
+
+def remove_tree(folder: Path) -> None:
+    """Remove a backup or unfinished copy by unlinking its names, never changing a file.
+
+    Folders are made writable (make_writable_tree); files and links are
+    unlinked, so a file another backup shares keeps its mode and bytes there;
+    folders are removed deepest first. Links are never followed.
+    """
+    if folder.is_symlink() or not folder.is_dir():
+        raise BackupError(f'{folder} is not a real folder, so it is not removed.')
+    make_writable_tree(folder)
+    for root, dirs, files in os.walk(folder, topdown=False, followlinks=False):
+        for name in files:
+            os.unlink(os.path.join(root, name))
+        for name in dirs:
+            full = os.path.join(root, name)
+            if os.path.islink(full):
+                os.unlink(full)
+            else:
+                os.rmdir(full)
+    os.rmdir(folder)
+
+
+def tree_bytes(folder: Path) -> int:
+    """The sizes of every file under folder added up (links not followed)."""
+    total = 0
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        for name in files:
+            total += os.lstat(os.path.join(root, name)).st_size
+    return total
+
+
+def tree_inodes(folder: Path) -> dict:
+    """{(device, inode): size} of every regular file under folder."""
+    out = {}
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        for name in files:
+            st = os.lstat(os.path.join(root, name))
+            if stat.S_ISREG(st.st_mode):
+                out[(st.st_dev, st.st_ino)] = st.st_size
+    return out
+
+
+# ---------------------------------------------------------------- retention
+def own_backups(target: Path) -> tuple[list, list]:
+    """(this tool's finished backups oldest first, other stamp-named folders) in target.
+
+    A backup is this tool's when its BACKUP.json names this tool and it holds SHA256SUMS.
+    """
+    ours, others = [], []
+    if not target.is_dir():
+        return ours, others
+    for p in sorted(target.iterdir()):
+        if not STAMP_PATTERN.fullmatch(p.name):
+            continue
+        if p.is_symlink() or not p.is_dir():
+            others.append(p)
+            continue
+        try:
+            meta = json.loads((p / META_NAME).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and meta.get('tool') == TOOL_PATH and (p / SUMS_NAME).is_file():
+            ours.append(p)
+        else:
+            others.append(p)
+    return ours, others
+
+
+def keep_by_rule(backups: list, keep_newest: int, keep_months: int) -> set:
+    """Names the keep rule keeps: the newest keep_newest, and the oldest of each of the keep_months newest months."""
+    names = sorted(b.name for b in backups)
+    keep = set(names[-keep_newest:]) if keep_newest else set()
+    oldest = {}
+    for name in names:
+        oldest.setdefault(name[:6], name)
+    for month in sorted(oldest, reverse=True)[:keep_months]:
+        keep.add(oldest[month])
+    return keep
+
+
+def run_prune(args) -> int:
+    """The prune command: list, and with --run remove, the backups outside the keep rule.
+
+    Never removed: the newest backup that verifies, a backup whose verify
+    fails (it is reported), and any folder this tool did not make. Removal
+    unlinks names only (remove_tree), so the backups that stay keep every
+    shared file as it was.
+    """
+    target = Path(args.target) if args.target else locate_target()[0]
+    ours, others = own_backups(target)
+    for p in others:
+        print(f'left alone: {p} is not a backup this tool made')
+    if not ours:
+        print(f'No backups of this tool in {target}.')
+        return EXIT_OK
+    lock = open_lock(target)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused(f'A backup run holds {target / LOCK_NAME}; prune waits until it finishes.')
+        keep = keep_by_rule(ours, args.keep_newest, args.keep_months)
+        verified = {}
+        for backup in reversed(ours):
+            verified[backup.name] = not verify_backup(backup)
+            if verified[backup.name]:
+                keep.add(backup.name)
+                print(f'kept: {backup} is the newest backup that verifies')
+                break
+        findings = []
+        candidates = []
+        for backup in ours:
+            if backup.name in keep:
+                continue
+            if backup.name not in verified:
+                verified[backup.name] = not verify_backup(backup)
+            if not verified[backup.name]:
+                keep.add(backup.name)
+                findings.append(f'{backup} does not verify, so it is kept for a person to look at')
+                continue
+            candidates.append(backup)
+        kept_inodes = {}
+        for backup in ours:
+            if backup.name in keep:
+                kept_inodes.update(tree_inodes(backup))
+        counted, total_freed = set(), 0
+        print(f'keep rule: the newest {args.keep_newest} and the oldest of each of the {args.keep_months} most recent '
+              f'months; {len(ours)} backup(s), {len(candidates)} outside the rule')
+        for backup in candidates:
+            inodes = tree_inodes(backup)
+            freed = sum(size for key, size in inodes.items() if key not in kept_inodes and key not in counted)
+            counted.update(inodes)
+            total_freed += freed
+            size = tree_bytes(backup)
+            if not args.run:
+                print(f'would remove: {backup} ({size:,} bytes in its files, {freed:,} bytes freed)')
+                continue
+            remove_tree(backup)
+            print(f'removed: {backup} ({size:,} bytes in its files, {freed:,} bytes freed)'
+                  if not os.path.lexists(backup) else f'not removed: {backup}')
+        print(f'{"freed" if args.run else "would free"}: {total_freed:,} bytes'
+              + ('' if args.run or not candidates else '; add --run to remove'))
+        for finding in findings:
+            print(f'finding: {finding}')
+    finally:
+        lock.close()
+    return EXIT_FINDINGS if findings else EXIT_OK
+
+
+# ---------------------------------------------------------------- status for the desktop
+def state_dir() -> Path:
+    """The folder of the status file: VEGA_INDEPENDENT_BACKUP_STATE_DIR, else DEFAULT_STATE_DIR."""
+    return Path(os.environ.get(STATE_ENV) or DEFAULT_STATE_DIR)
+
+
+def write_status(state: str, code: int, message: str, started: str, target: str, backup: str = '') -> None:
+    """Write status.json atomically: the outcome of one real backup run, and the last good backup.
+
+    state is running, done, findings, refused or failed. A status that cannot
+    be written is said on stderr and never changes the run's exit code.
+    """
+    path = state_dir() / STATUS_NAME
+    last_good = ''
+    try:
+        old = json.loads(path.read_text(encoding='utf-8'))
+        last_good = old.get('last_good_backup', '') if isinstance(old, dict) else ''
+    except (OSError, ValueError):
+        pass
+    if state in ('done', 'findings') and backup:
+        last_good = backup
+    status = {'tool': TOOL_PATH, 'state': state, 'exit': code, 'message': message, 'started': started,
+              'written': now_ast().strftime(TEXT_TIME), 'target': target, 'backup': backup,
+              'last_good_backup': last_good, 'pid': os.getpid()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f'{STATUS_NAME}.{os.getpid()}.tmp')
+        temp.write_text(json.dumps(status, indent=2) + '\n', encoding='utf-8')
+        os.replace(temp, path)
+    except OSError as exc:
+        print(f'The status file {path} cannot be written: {exc}', file=sys.stderr)
+
+
+def run_backup_with_status(args) -> int:
+    """Run the backup command; for a real run, record its outcome in the status file."""
+    if not args.run:
+        return run_backup(args)
+    started = now_ast().strftime(TEXT_TIME)
+    target = args.target or str(locate_target()[0])
+    write_status('running', -1, 'a backup run is writing', started, target)
+    try:
+        code = run_backup(args)
+    except Refused as exc:
+        write_status('refused', EXIT_REFUSED, str(exc), started, target)
+        raise
+    except BaseException as exc:
+        write_status('failed', EXIT_REFUSED, f'{type(exc).__name__}: {exc}', started, target)
+        raise
+    found = getattr(args, 'findings', [])
+    write_status('findings' if code == EXIT_FINDINGS else 'done', code,
+                 f'{len(found)} finding(s): {found[0]}' if found else 'backup written',
+                 started, target, getattr(args, 'written', ''))
+    return code
 
 
 def run_backup(args) -> int:
@@ -1354,7 +1610,13 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
                           'holds only its log.')
     for rel in plan.dirs:
         (partial / rel).mkdir(parents=True, exist_ok=True)
+    margin = int(args.margin_gib * GIB)
     for item in plan.files:
+        free = free_bytes(partial)
+        if free < item.size + margin:
+            raise Refused(f'The target disk fell to {free / GIB:.1f} GiB free while the copy was written, under the '
+                          f'{margin / GIB:.0f} GiB margin; the run stopped and left {partial} (clean-partial removes '
+                          'it). Free room on the disk, then run again.')
         try:
             place_file(item, partial / item.rel, previous, prev_rows)
         except FileNotFoundError:
@@ -1382,7 +1644,7 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
         plan.extra += [f'{prefix}: {problem}' for problem in c['problems']]
     findings = plan.findings
     meta = {
-        'tool': 'scripts/independent_backup.py', 'version': TOOL_VERSION, 'code': tool_commit(),
+        'tool': TOOL_PATH, 'version': TOOL_VERSION, 'code': tool_commit(),
         'started': started.strftime(TEXT_TIME), 'finished': now_ast().strftime(TEXT_TIME),
         'places': {'projects_dir': str(places.projects_dir), 'archive_dir': str(places.archive_dir or ''),
                    'standalone_dir': str(places.standalone_dir or ''), 'former_dirs': [str(p) for p in places.former_dirs]},
@@ -1408,6 +1670,7 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
     make_read_only(partial)
     os.rename(partial, final)
     print(f'Backup written: {final}')
+    args.written, args.findings = str(final), findings
     return EXIT_FINDINGS if findings else EXIT_OK
 
 
@@ -1649,7 +1912,8 @@ def run_restore(args) -> int:
 def open_with_vega(into: Path, meta: dict) -> dict:
     """Open every restored project that has a project.json with VEGA's own reader, project_manager.load_project.
 
-    load_project reconciles the state and saves it back, in the restored copy only.
+    load_project reconciles the state and saves it back; the restored project.json is then put back byte
+    for byte, so the restored copy stays equal to the backup.
     Returns {'opened': n, 'errors': [sentences]}.
     """
     out = {'opened': 0, 'errors': [], 'reader': 'scripts/pipeline_orchestrator/project_manager.py load_project'}
@@ -1663,6 +1927,7 @@ def open_with_vega(into: Path, meta: dict) -> dict:
         folder = into / root['backup_prefix']
         if root['kind'] == KIND_SHARED or not (folder / 'project.json').is_file():
             continue
+        before = (folder / 'project.json').read_bytes()
         try:
             state = project_manager.load_project(str(folder))
             if Path(state['project_dir']) != folder.resolve() and Path(state['project_dir']) != folder:
@@ -1670,6 +1935,9 @@ def open_with_vega(into: Path, meta: dict) -> dict:
             out['opened'] += 1
         except Exception as exc:  # noqa: BLE001 - every failure to open is a finding
             out['errors'].append(f'{root["backup_prefix"]}: {exc}')
+        finally:
+            # The reader saved its reconciled state; the copy is put back as restored.
+            (folder / 'project.json').write_bytes(before)
     return out
 
 
@@ -1769,11 +2037,21 @@ def places_from(args) -> Places:
 
 
 def _margin(text: str) -> float:
-    """argparse type: a margin in GiB, zero or more."""
+    """argparse type: a margin in GiB, MIN_MARGIN_GIB or more."""
     value = float(text)
-    if not value >= 0:
-        raise argparse.ArgumentTypeError('the margin must be zero or more GiB')
+    if not value >= MIN_MARGIN_GIB:
+        raise argparse.ArgumentTypeError(f'the margin must be {MIN_MARGIN_GIB} GiB or more, so the disk never fills')
     return value
+
+
+def _count(low: int):
+    """argparse type factory: a whole number from low up."""
+    def parse(text: str) -> int:
+        value = int(text)
+        if value < low:
+            raise argparse.ArgumentTypeError(f'must be {low} or more')
+        return value
+    return parse
 
 
 def _rounds(text: str) -> int:
@@ -1785,7 +2063,7 @@ def _rounds(text: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line: backup (default), verify, restore, restore-check, clean-partial."""
+    """The command line: backup (default), verify, restore, restore-check, clean-partial, prune."""
     parser = argparse.ArgumentParser(prog='independent_backup.py', description=__doc__.split('\n\n')[1])
     sub = parser.add_subparsers(dest='command', required=True)
     b = sub.add_parser('backup', help='copy the annotation projects to another device (dry run without --run)')
@@ -1799,7 +2077,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument('--standalone-dir')
     b.add_argument('--former-dir', action='append')
     b.add_argument('--external-root', action='append')
-    b.add_argument('--margin-gib', type=_margin, default=DEFAULT_MARGIN_GIB)
+    b.add_argument('--margin-gib', type=_margin, default=DEFAULT_MARGIN_GIB,
+                   help=f'free space kept on the target disk, in GiB ({MIN_MARGIN_GIB} or more)')
     b.add_argument('--max-rounds', type=_rounds, default=DEFAULT_MAX_ROUNDS)
     v = sub.add_parser('verify', help='recheck one backup')
     v.add_argument('backup')
@@ -1813,6 +2092,11 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser('clean-partial', help='list, and with --run remove, unfinished copies this tool left')
     c.add_argument('--target')
     c.add_argument('--run', action='store_true')
+    pr = sub.add_parser('prune', help='list, and with --run remove, the backups outside the keep rule')
+    pr.add_argument('--target')
+    pr.add_argument('--run', action='store_true')
+    pr.add_argument('--keep-newest', type=_count(1), default=int(os.environ.get(KEEP_NEWEST_ENV) or KEEP_NEWEST))
+    pr.add_argument('--keep-months', type=_count(0), default=int(os.environ.get(KEEP_MONTHS_ENV) or KEEP_MONTHS))
     return parser
 
 
@@ -1822,8 +2106,8 @@ def main(argv=None) -> int:
     if not argv or argv[0].startswith('-') and argv[0] not in ('-h', '--help'):
         argv = ['backup', *argv]
     args = build_parser().parse_args(argv)
-    handlers = {'backup': run_backup, 'verify': run_verify, 'restore-check': run_restore_check,
-                'restore': run_restore, 'clean-partial': run_clean_partial}
+    handlers = {'backup': run_backup_with_status, 'verify': run_verify, 'restore-check': run_restore_check,
+                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune}
     try:
         return handlers[args.command](args)
     except Refused as exc:
