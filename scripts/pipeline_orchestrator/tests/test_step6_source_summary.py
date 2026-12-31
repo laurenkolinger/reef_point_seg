@@ -589,6 +589,265 @@ def test_outline_singular_pictures_sentence():
 
 
 # ---------------------------------------------------------------------------
+# A SOURCE WHOSE RECORD CANNOT BE READ (code check of d288951, D2b)
+# ---------------------------------------------------------------------------
+
+_OTHER_TERMS = re.compile(r"\b(frames?|pictures?)\b", re.IGNORECASE)
+
+
+def _tree(root):
+    """{relative path: file bytes, or None for a folder} for every entry under root."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in dirnames:
+            out[os.path.relpath(os.path.join(dirpath, d), root)] = None
+        for fn in filenames:
+            path = os.path.join(dirpath, fn)
+            try:
+                with open(path, "rb") as f:
+                    out[os.path.relpath(path, root)] = f.read()
+            except OSError:
+                out[os.path.relpath(path, root)] = "unreadable"
+    return out
+
+
+@contextlib.contextmanager
+def _saved_project_client():
+    """(client, project_dir) with an ordinary project open and its project.json on disk."""
+    tmp = tempfile.mkdtemp(prefix="step6_summary_saved_")
+    state = _make_project_state(tmp)
+    with open(os.path.join(tmp, "project.json"), "w") as f:
+        json.dump(state, f)
+    appmod.current_project = state
+    try:
+        yield appmod.create_app().test_client(), tmp
+    finally:
+        appmod.current_project = None
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _press_start_training(client, source):
+    """Press Start Training on source with the stage runner stubbed.
+    Returns (status, body, launched): launched holds the command when a run was started."""
+    launched = {}
+    orig = appmod.runner.run_cli_stage
+    appmod.runner.run_cli_stage = (
+        lambda step, cmd, cwd=None, env_extra=None: launched.update(cmd=cmd) or {"pid": 1})
+    try:
+        appmod.current_project["steps"]["6"]["config"]["source_dir"] = source
+        r = client.post("/api/step/6/run")
+    finally:
+        appmod.runner.run_cli_stage = orig
+    return r.status_code, (r.get_json() or {}), launched
+
+
+def _plain_sentence(text):
+    """True for one plain sentence: a capital first, a full stop last, no log wording, image as the term."""
+    return (bool(text) and text[0].isupper() and text.endswith(".") and "WARNING" not in text
+            and "(s)" not in text and not _OTHER_TERMS.search(text) and "\n" not in text)
+
+
+def _check_said_and_refused(src, what, *words, status=409):
+    """The panel answers status with one plain sentence holding words, and Start
+    Training refuses with the same sentence, launching nothing and writing nothing."""
+    with _saved_project_client() as (client, project_dir):
+        code, data = _get_summary(client, source_dir=src)
+        sentence = data.get("error") or ""
+        check(code == status and _plain_sentence(sentence) and all(w in sentence for w in words),
+              f"{what}: the panel says it in one plain sentence ({code} {data})")
+        before_project, before_source = _tree(project_dir), _tree(src)
+        code, body, launched = _press_start_training(client, src)
+        check(code == status and body.get("error") == sentence,
+              f"{what}: Start Training refuses with the same sentence ({code} {body})")
+        check(body.get("settings_saved") is False and not launched,
+              f"{what}: nothing is saved and no run starts ({body}, {launched})")
+        check(_tree(project_dir) == before_project and _tree(src) == before_source,
+              f"{what}: the refused Start writes nothing in the project or the source")
+    return sentence
+
+
+def _two_image_set(roots, name):
+    """A set folder with a.jpg and b.jpg, each with one outline."""
+    return _make_outline_source(roots.composite, name, {"a.jpg": [0], "b.jpg": [0]})
+
+
+def _write(path, data):
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f:
+        f.write(data)
+
+
+def test_a_release_that_cannot_be_read_is_said_and_refused():
+    """A release Train cannot read, or one that lists a file that is not there,
+    is said on the panel in one sentence, and Start Training refuses with it."""
+    with _Roots() as roots:
+        src = _two_image_set(roots, "rel_bad_json")
+        rel = os.path.join(src, "release.json")
+        _write(rel, "{not json")
+        _write(os.path.join(src, "composite.json"), '{"negatives": []}')
+        _check_said_and_refused(src, "a set's release that is not JSON", rel, "cannot be read",
+                                "not valid JSON", "rebuild the set on the coverage matrix")
+        src = _two_image_set(roots, "rel_no_table")
+        _write(os.path.join(src, "release.json"), '{"schema_version": 1}')
+        _check_said_and_refused(src, "a release with no images table", "names no images")
+        src = _two_image_set(roots, "rel_gone_image")
+        _write(os.path.join(src, "release.json"),
+               json.dumps({"schema_version": 1, "images": {"a.jpg": "a.txt", "gone.jpg": "gone.txt"}}))
+        _check_said_and_refused(src, "a release naming an image that is not there",
+                                "lists 1 file that is missing, the image gone.jpg")
+        src = _two_image_set(roots, "rel_gone_label")
+        _write(os.path.join(src, "release.json"),
+               json.dumps({"schema_version": 1, "images": {"a.jpg": "a.txt", "b.jpg": "gone.txt"}}))
+        _check_said_and_refused(src, "a release naming a label file that is not there",
+                                "lists 1 file that is missing, the label file gone.txt")
+        src = _two_image_set(roots, "rel_gone_two")
+        _write(os.path.join(src, "release.json"),
+               json.dumps({"schema_version": 1, "images": {"a.jpg": "a.txt", "gone1.jpg": "g1.txt",
+                                                           "b.jpg": "gone2.txt"}}))
+        _check_said_and_refused(src, "a release naming two missing files",
+                                "lists 2 files that are missing (1 image and 1 label file), the first gone1.jpg")
+        if os.geteuid() != 0:
+            src = _two_image_set(roots, "rel_unreadable")
+            rel = os.path.join(src, "release.json")
+            _write(rel, json.dumps({"schema_version": 1, "images": {"a.jpg": "a.txt"}}))
+            os.chmod(rel, 0)
+            try:
+                _check_said_and_refused(src, "a release that cannot be opened", rel, "cannot be read",
+                                        "Permission denied")
+            finally:
+                os.chmod(rel, 0o644)
+
+
+def test_an_old_record_that_cannot_be_read_is_said_and_refused():
+    """The same for a source made before releases: its export manifest, its
+    composite.json or its composite_manifest.csv cannot be read."""
+    with _Roots() as roots:
+        src = _two_image_set(roots, "man_not_text")
+        man = os.path.join(src, "export_manifest.csv")
+        _write(man, b"basename,image_file\n\xff\xfe\xfa,x\n")
+        _check_said_and_refused(src, "a manifest that is not text", man, "cannot be read",
+                                "not UTF-8 text", "export again from the annotator")
+        src = _two_image_set(roots, "comp_not_json")
+        comp = os.path.join(src, "composite.json")
+        _write(comp, "{not json")
+        _check_said_and_refused(src, "a composite.json that is not JSON", comp, "cannot be read",
+                                "not valid JSON", "rebuild the set on the coverage matrix")
+        src = _two_image_set(roots, "comp_a_list")
+        comp = os.path.join(src, "composite.json")
+        _write(comp, "[]")
+        _check_said_and_refused(src, "a composite.json that is not an object", comp, "cannot be read",
+                                "not a JSON object")
+        src = _two_image_set(roots, "comp_bad_manifest")
+        _write(os.path.join(src, "composite.json"), '{"negatives": []}')
+        cman = os.path.join(src, "composite_manifest.csv")
+        _write(cman, b"basename\n\xff\xfe\n")
+        _check_said_and_refused(src, "a composite_manifest.csv that is not text", cman, "cannot be read",
+                                "not UTF-8 text")
+        if os.geteuid() != 0:
+            for name, fn, body in (("man_unreadable", "export_manifest.csv", "basename,image_file\n"),
+                                   ("comp_unreadable", "composite.json", '{"negatives": []}')):
+                src = _two_image_set(roots, name)
+                path = os.path.join(src, fn)
+                _write(path, body)
+                os.chmod(path, 0)
+                try:
+                    _check_said_and_refused(src, f"a {fn} that cannot be opened", path, "cannot be read",
+                                            "Permission denied")
+                finally:
+                    os.chmod(path, 0o644)
+
+
+def test_an_old_record_naming_a_missing_file_says_which_and_trains_on_the_rest():
+    """A source made before releases skips a file its record names but the
+    folder lacks, as Train does; the panel line gives the count and the first
+    name, and Start Training goes ahead on the rest."""
+    head = "basename,n_masks,label_file,image_file,outcome,preview_file,batch_name,image_path\n"
+    with _Roots() as roots:
+        src = _two_image_set(roots, "man_gone_image")
+        _write(os.path.join(src, "export_manifest.csv"),
+               head + "a,1,a.txt,a.jpg,exported_with_masks,,b,\nb,1,b.txt,b.jpg,exported_with_masks,,b,\n"
+               "gone,1,gone.txt,gone.jpg,exported_with_masks,,b,\n")
+        one = (f"The source's export manifest names the image gone.jpg, which is not in "
+               f"{os.path.join(src, 'all_images')}, so Train skips it.")
+        with _saved_project_client() as (client, _project_dir):
+            code, data = _get_summary(client, source_dir=src)
+            check(code == 200 and one in (data.get("source_notes") or []),
+                  f"a manifest naming a missing image says which: {data}")
+            code, body, launched = _press_start_training(client, src)
+            check(code == 200 and launched, f"and Start Training trains on the rest: {code} {body}")
+        src = _two_image_set(roots, "man_gone_label")
+        _write(os.path.join(src, "export_manifest.csv"),
+               head + "a,1,a.txt,a.jpg,exported_with_masks,,b,\nb,1,gone.txt,b.jpg,exported_with_masks,,b,\n")
+        lbl = (f"The source's export manifest names the label file gone.txt, which is not in "
+               f"{os.path.join(src, 'all_labels')}, so Train skips its image.")
+        with _saved_project_client() as (client, _project_dir):
+            code, data = _get_summary(client, source_dir=src)
+            check(code == 200 and lbl in (data.get("source_notes") or []),
+                  f"a manifest naming a missing label file says which: {data}")
+        src = _two_image_set(roots, "man_gone_two")
+        _write(os.path.join(src, "export_manifest.csv"),
+               head + "a,1,a.txt,a.jpg,exported_with_masks,,b,\n"
+               "g1,1,g1.txt,gone1.jpg,exported_with_masks,,b,\ng2,1,g2.txt,gone2.jpg,exported_with_masks,,b,\n")
+        two = (f"The source's export manifest names 2 images that are not in "
+               f"{os.path.join(src, 'all_images')}, the first gone1.jpg, so Train skips them.")
+        with _saved_project_client() as (client, _project_dir):
+            code, data = _get_summary(client, source_dir=src)
+            check(code == 200 and two in (data.get("source_notes") or []), f"two read plural: {data}")
+        src = _two_image_set(roots, "comp_gone")
+        _write(os.path.join(src, "composite.json"), json.dumps({"negatives": ["gone.jpg"]}))
+        _write(os.path.join(src, "composite_manifest.csv"), "basename\na\nb\n")
+        os.unlink(os.path.join(src, "all_labels", "b.txt"))
+        img = (f"The set's composite.json names the image gone, which is not in "
+               f"{os.path.join(src, 'all_images')}, so Train skips it.")
+        lbl = (f"The set's composite.json names the label file b.txt, which is not in "
+               f"{os.path.join(src, 'all_labels')}, so Train skips its image.")
+        with _saved_project_client() as (client, _project_dir):
+            code, data = _get_summary(client, source_dir=src)
+            notes = data.get("source_notes") or []
+            check(code == 200 and img in notes and lbl in notes,
+                  f"a composite.json naming a missing image and a missing label file says which: {notes}")
+            check(all(_plain_sentence(n) for n in notes), f"each a plain sentence: {notes}")
+
+
+def test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence():
+    """Any other failure to read the source is never taken for an empty source:
+    the panel answers 500 with a sentence and Start Training refuses with it."""
+    if os.geteuid() == 0:
+        return
+    with _Roots() as roots:
+        src = _two_image_set(roots, "unlistable")
+        images = os.path.join(src, "all_images")
+        os.chmod(images, 0o300)
+        try:
+            _check_said_and_refused(src, "a folder that cannot be listed", "VICARIUS could not read the training source",
+                                    images, "Permission denied", status=500)
+        finally:
+            os.chmod(images, 0o755)
+
+
+def test_the_source_readers_catch_only_named_errors():
+    """No catch-all on the path from a source to the panel and to Start
+    Training, and the panel draws an error once, on the image count row."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "app.py"), encoding="utf-8") as f:
+        app_src = f.read()
+    a = app_src.find("def _step6_read_source(")
+    b = app_src.find("def _step6_min_samples_dropped(")
+    check(0 < a < b, "one reader serves the panel and Start Training")
+    block = app_src[a:b]
+    check("except (OSError, ValueError)" not in block and "except Exception" not in block
+          and "except:" not in block, "the readers catch only named errors")
+    check("_step6_source_problem(src_dir)" in app_src[app_src.find("def _run_step6("):],
+          "Start Training asks the same reader before it launches")
+    with open(os.path.join(here, "..", "static", "orchestrator.js"), encoding="utf-8") as f:
+        js = f.read()
+    f0 = js.find("async function refreshStep6DataSummary(")
+    err = js[js.find("if (data && data.error) {", f0):]
+    err = err[:err.find("return;")]
+    check("picEl.textContent = data.error" in err and "splitEl.textContent = ''" in err,
+          "an error shows once, on the image count row, and the split row is cleared")
+
+
+# ---------------------------------------------------------------------------
 # BBOX
 # ---------------------------------------------------------------------------
 
@@ -802,6 +1061,12 @@ if __name__ == "__main__":
     run(test_bbox_background_images_counted)
     run(test_bbox_project_blank_source_dir)
     run(test_bbox_source_refuses_a_segmentation_preview)
+    print("A SOURCE WHOSE RECORD CANNOT BE READ:")
+    run(test_a_release_that_cannot_be_read_is_said_and_refused)
+    run(test_an_old_record_that_cannot_be_read_is_said_and_refused)
+    run(test_an_old_record_naming_a_missing_file_says_which_and_trains_on_the_rest)
+    run(test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence)
+    run(test_the_source_readers_catch_only_named_errors)
     print("ERRORS:")
     run(test_missing_folder_is_400)
     run(test_empty_all_images_does_not_crash)
