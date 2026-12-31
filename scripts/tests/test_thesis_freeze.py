@@ -927,6 +927,27 @@ def test_a_freeze_that_fails_its_second_read_is_taken_back_inside_the_lock():
     check(F.verify_freeze(first)['problems'] == [], "the earlier freeze still verifies")
 
 
+def test_the_freezes_words_name_each_thing_once():
+    """D3 and N24 of the panel check: the site table is a release, a freeze is a freeze, and
+    one more image is one image."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_words_', pa_frames=MERI)
+    out = os.path.join(QT.tmpdir('a07_words_out_'), 'freeze.json')
+    make([pa, mc], out)
+    statement = _load(out)['holdout']['statement']
+    check('site table release 0.1.0' in statement and 'version 0.1.0' not in statement,
+          f"the site table is named by its release: {statement}")
+    msg = refused(lambda: make([pa, mc], os.path.join(os.path.dirname(out), 'again.json'), supersedes=out),
+                  ['thesis-v1', 'already used', 'nothing was frozen'])
+    check('definition' not in msg, f"a freeze is called a freeze: {msg}")
+    for extra, words in ((['N8.jpg'], 'N8.jpg and 1 more image carry'), (['N8.jpg', 'N7.jpg'], 'and 2 more images')):
+        frames = dict(PA_FRAMES)
+        for name in ['N9.jpg'] + extra:
+            frames[name] = _pos('PA')
+        root, (pa2, mc2) = two_releases('a07_words_n_', pa_frames=frames)
+        refused(lambda: make([pa2, mc2], os.path.join(QT.tmpdir('a07_words_n_out_'), 'f.json')), [words])
+
+
 def test_an_image_name_with_no_site_code_refuses_the_freeze():
     """N12: an image whose name carries no site code cannot be shown to sit in one split."""
     frames = dict(PA_FRAMES)

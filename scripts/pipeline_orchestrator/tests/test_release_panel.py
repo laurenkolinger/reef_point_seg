@@ -414,6 +414,32 @@ def _page():
         w.close()
 
 
+# Filters whose label and options say everything a tooltip would (the tooltip rule).
+LABEL_SAYS_ALL = ('rel-f-kind', 'rel-f-state')
+
+
+def _static(name):
+    with open(os.path.join(ORCH, 'static', name), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def test_each_image_name_shows_whole_and_each_code_its_name():
+    """D1 and D2 of the panel check: an image name is never cut to the prefix every row
+    shares, and a code in the freeze result carries its full name."""
+    css, js = _static('release_panel.css'), _static('release_panel.js')
+    for rule in re.findall(r'([^{}]*\.rel-image[^{}]*)\{([^}]*)\}', css):
+        check('ellipsis' not in rule[1] and 'nowrap' not in rule[1], f"an image name is never cut: {rule}")
+    check('wbr' in js and 'function breakable' in js, "an image name breaks after each underscore, never mid-code")
+    check("' never asked about ', named(" in js, "a class never asked about carries its full name")
+
+
+def test_one_term_per_thing_on_the_panel():
+    """D3 of the panel check: a verify that found problems is not a refusal."""
+    js = _static('release_panel.js')
+    check("kind === 'problems' ? 'Problems'" in js, "the chip of a verify with problems says Problems")
+    check(re.search(r"d\.problems\.length > 3[^;]*'problems'\)", js), "a verify with problems uses that chip")
+
+
 def test_the_panel_is_in_the_main_window_with_a_tooltip_on_every_field():
     html = _page()
     check('data-step="release"' in html and 'id="panel-release"' in html, "a sidebar entry and its panel")
@@ -424,8 +450,13 @@ def test_the_panel_is_in_the_main_window_with_a_tooltip_on_every_field():
     fields = re.findall(r'<(input|select|textarea)\b[^>]*>', panel)
     check(len(fields) >= 7, f"the fields are there: {len(fields)}")
     for tag in re.findall(r'<(?:input|select|textarea)\b[^>]*>', panel):
-        check('title="' in tag and 'id="' in tag, f"a tooltip and an id on {tag}")
-        ident = re.search(r'id="([^"]+)"', tag).group(1)
+        ident = re.search(r'id="([^"]+)"', tag)
+        check(ident, f"an id on {tag}")
+        ident = ident.group(1)
+        if ident in LABEL_SAYS_ALL:
+            check('title="' not in tag, f"no tooltip on {ident}, whose label and options say everything")
+        else:
+            check('title="' in tag, f"a tooltip on {tag}")
         check(f'for="{ident}"' in panel, f"a visible label for {ident}")
     for btn in re.findall(r'<button\b[^>]*class="btn[^"]*"[^>]*>', panel):
         check('title="' in btn, f"a tooltip on {btn}")
