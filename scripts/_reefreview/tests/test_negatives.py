@@ -291,6 +291,31 @@ def main():
     check(N.labels_confirmed_absent(frame(masks='x'), ['PA']) is False, "unreadable: False")
     check(N.labels_confirmed_absent('x', ['PA']) is False, "not a record: False")
 
+    section("export_status: the state of a frame for an export of a label set (A04-1, A04-3)")
+    es = getattr(N, 'export_status', None)
+    check(callable(es), "the rule module names a frame's state for an export of a label set")
+    if callable(es):
+        both = {'PA': absent(), 'OA': absent()}
+        check(es(frame(label_outcomes=both), ['PA', 'OA']) == N.CONFIRMED_NEGATIVE,
+              "every export label answered absent and signed: a confirmed negative")
+        check(es(frame(), ['PA', 'OA']) == N.UNANSWERED, "PA answered, OA not: unanswered")
+        check(es(frame(label_outcomes={'XX': absent()}), ['PA']) == N.UNANSWERED,
+              "an absent answer only for a code outside the export: unanswered")
+        check(es(frame(label_outcomes=both), []) == N.UNANSWERED, "an export naming no label: unanswered")
+        oa = mask(species='OA')
+        check(es(frame(masks=[oa, mask('pending', species='PA')]), ['PA', 'OA']) == N.PENDING,
+              "an OA outline beside an undecided PA mask: pending")
+        check(es(frame(masks=[oa, mask('pending', species='')]), ['PA', 'OA']) == N.PENDING,
+              "an OA outline beside an undecided mask with no label: pending")
+        check(es(frame(masks=[oa, mask('pending', species='ZZ')]), ['PA', 'OA']) == N.POSITIVE,
+              "an undecided mask of a code outside the export does not hold the frame")
+        check(es(frame(masks=[oa, mask('pending', species='PA', review=True)]), ['PA', 'OA']) == N.POSITIVE,
+              "an expert flag beside an outline goes to the expert, as before")
+        check(es(frame(masks=[oa]), ['PA', 'OA']) == N.POSITIVE, "an OA outline alone: positive")
+        check(es(frame(masks=[mask('pending')]), ['PA']) == N.PENDING, "an undecided mask alone: pending, as before")
+        check(es(frame(masks='x'), ['PA']) == N.UNREADABLE, "unreadable stays unreadable")
+        check(es(frame(scrapped=True), ['PA']) == N.SCRAPPED, "scrapped stays scrapped")
+
 
 try:
     main()
