@@ -5,11 +5,17 @@ Module:  reef_point_seg / questionable_records
 Purpose: List every record of one annotator's projects and of the training
          sets that a person has to rule on before a release is built from
          them, each with its evidence, a disposition marked proposed and the
-         reason for it, as a decisions file the person edits; then apply an
-         edited decisions file to a NEW release folder, never to a project
+         reason for it, as a decisions file; then apply a decided
+         decisions file to a NEW release folder, never to a project
          or a training set in place. Nothing scientific is decided here:
          every disposition the list step writes is a proposal, and the apply
          step refuses while any record of its source is undecided.
+         Decisions are made in the Decide + Release panel of VEGA's main
+         window, which writes each decisions file through write_decisions:
+         every row carries a signature over its content key and its
+         decision, so a decision edited by hand or moved to another row (a
+         sheet whose decision columns alone were sorted) is refused, naming
+         the row, and never carried into the next file.
 Inputs:  list   --root     the inprocess folder (default: the module's own)
                 --owner    the annotator's initials (two to four letters);
                            every training set under <root>/_composite is listed too
@@ -21,7 +27,7 @@ Inputs:  list   --root     the inprocess folder (default: the module's own)
                            prediction of a row's labels orders the review and
                            fills model_hint, never a proposal
          status --decisions  a decisions file
-         apply  --decisions  an edited decisions file
+         apply  --decisions  a decisions file saved in the Decide + Release panel
                 --source   a project folder (run_*), its export folder, or a
                            training set folder under _composite
                 --out      the new release folder (must not exist; never
@@ -102,7 +108,7 @@ KIND_WORDS = {
 ACTION_WORDS = {KEEP: 'Keep', EXCLUDE: 'Exclude', RELABEL: 'Relabel', NEGATIVE: 'Record as negative'}
 DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'label_name', 'evidence', 'model_hint', 'choices',
                    'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note',
-                   'content_key']
+                   'content_key', 'signature']
 # What a decision is about: the content key is a hash over these, written in
 # the last column, so a row edited by hand or a sheet sorted on some columns
 # only no longer matches its own key and is refused, naming the row.
@@ -113,6 +119,14 @@ LISTED_FIELDS = ('scope', 'kind', 'image', 'label', 'evidence', 'choices', 'prop
 KEY_PREFIX = 'K-'
 KEY_HEX = 16
 PERSON_FIELDS = ('decision', 'relabel_to', 'decided_by', 'decided_at', 'note')
+# The signature binds a row's decision to its record: a hash over the content
+# key and the person's columns, written by write_decisions in the last column.
+# It catches an edit or a sort that moves a decision; it is a checksum, not a
+# proof of who decided, which decided_by and decided_at record.
+SIGNED_FIELDS = ('content_key',) + PERSON_FIELDS
+SIGNATURE_PREFIX = 'S-'
+# What a code the platform species table does not name reads beside it.
+UNNAMED = 'no name in the species table'
 PROPOSED_PREFIX = 'proposed: '
 # The label codes Step 5's category popup offers beside a project's own
 # labels (scripts/TCRMPclip_segmentImages/src/app.py, POPUP_CATEGORY_CODES;
@@ -172,9 +186,12 @@ def species_names():
 
 
 def named(code):
-    """'PA (Porites astreoides)' for a code the species table names, else the code as it is."""
+    """'PA (Porites astreoides)' for a code the species table names, 'GORG (no name in
+    the species table)' for one it does not, and '' for no code."""
+    if not code:
+        return ''
     name = species_names().get(code)
-    return f"{code} ({name})" if name else code
+    return f"{code} ({name or UNNAMED})"
 
 
 def named_list(codes, empty='none'):
@@ -505,6 +522,17 @@ def content_key(row):
     return KEY_PREFIX + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:KEY_HEX]
 
 
+def signature(row):
+    """The signature over a row's content key and its decision, relabel, initials, time and note."""
+    seed = '\0'.join(str(row.get(f) or '') for f in SIGNED_FIELDS)
+    return SIGNATURE_PREFIX + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:KEY_HEX]
+
+
+def signature_holds(row):
+    """True when a row read from a file carries the signature of its own key and decision."""
+    return bool(row.get('signature')) and row.get('signature') == signature(row)
+
+
 def _plural(n, noun):
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
@@ -789,8 +817,10 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
 def carry_decisions(new_rows, old_rows):
     """new_rows with a person's decision copied from old_rows wherever the
     content key (record id, kind, image, label and evidence) is unchanged and
-    the old row still matches its own key; a changed record starts undecided."""
-    old = {r.get('content_key'): r for r in old_rows if r.get('content_key') == content_key(r)}
+    the old row still matches its own key and signature; a changed record, and
+    a row whose decision was edited or moved since it was saved, start undecided."""
+    old = {r.get('content_key'): r for r in old_rows
+           if r.get('content_key') == content_key(r) and signature_holds(r)}
     out = []
     for row in new_rows:
         row = dict(row)
@@ -803,7 +833,7 @@ def carry_decisions(new_rows, old_rows):
 
 # ---------------------------------------------------------------- the decisions file
 def write_decisions(path, rows):
-    """Write rows as a new decisions file; an existing file is never overwritten.
+    """Write rows as a new decisions file, each signed (signature); an existing file is never overwritten.
 
     Raises:
         DecisionError: the file exists or cannot be written.
@@ -816,7 +846,7 @@ def write_decisions(path, rows):
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=DECISION_FIELDS, lineterminator='\n', extrasaction='ignore')
     w.writeheader()
-    w.writerows(rows)
+    w.writerows({**r, 'signature': signature(r)} for r in rows)
     try:
         fd, tmp = tempfile.mkstemp(prefix='.decisions-', suffix='.part', dir=folder)
         with os.fdopen(fd, 'w', encoding='utf-8', newline='') as fh:
@@ -947,6 +977,9 @@ def decision_counts(rows):
         if r.get('content_key') != content_key(r):
             problems.append(f"{_row_name(r, i + 2)} no longer matches the record it was listed as")
             continue
+        if not signature_holds(r):
+            problems.append(f"{_row_name(r, i + 2)} carries a decision that was not saved with it")
+            continue
         p = row_problem(r)
         if p is None:
             undecided.append(r)
@@ -1023,9 +1056,11 @@ def _check_decided(rows, src, path):
     """Refuse while any record is undecided or any decision cannot be applied."""
     decided, undecided, problems = decision_counts(rows)
     if undecided:
-        eg = ', '.join(f"{r['record_id']} ({r['kind']} {r['image'] or r['scope']})" for r in undecided[:5])
+        eg = ', '.join(f"{r['record_id']} ({KIND_WORDS.get(r['kind'], r['kind'])}, {r['image'] or r['scope']})"
+                       for r in undecided[:5])
         raise DecisionError(f"{_plural(len(undecided), 'record')} of {path} {'is' if len(undecided) == 1 else 'are'} "
-                            f"undecided, so no release was built: {eg}. Fill in each decision and apply again.")
+                            f"undecided, so no release was built: {eg}. Decide each in the Decide + Release panel, "
+                            "save, and build again.")
     codes = set(src.class_map) | set(src.labels)
     problems += [p for r in rows if r['scope'] == src.scope for p in [row_problem(r, codes)] if p]
     if problems:
@@ -1037,8 +1072,8 @@ def _check_decided(rows, src, path):
 
 def _row_name(row, number):
     """'row N (record Q-..., kind image label)' as a spreadsheet numbers it."""
-    what = ' '.join(p for p in (row.get('kind'), row.get('image') or row.get('scope'), named(row.get('label') or ''))
-                    if p)
+    what = ', '.join(p for p in (KIND_WORDS.get(row.get('kind'), row.get('kind')), row.get('image') or row.get('scope'),
+                                 named(row.get('label') or '')) if p)
     return f"row {number} (record {row.get('record_id') or 'with no id'}, {what})"
 
 
@@ -1052,6 +1087,11 @@ def _check_bound(rows, path):
                                 "it was listed as: its record id, kind, image, label or evidence was edited, or the sheet "
                                 "was sorted on some of its columns only, so no release was built. List the records "
                                 "again carrying the earlier file's decisions, or sort every column together.")
+        if not signature_holds(r):
+            raise DecisionError(f"In {path}, {_row_name(r, i + 2)} carries a decision that was not saved with it: "
+                                "its decision, relabel label, initials, time or note was edited, or the decision "
+                                "columns were sorted apart from the rest of the sheet, so no release was built. "
+                                "Decide it again in the Decide + Release panel, save, and build again.")
 
 
 def _check_unchanged(rows, src, root):
@@ -1222,7 +1262,7 @@ def build_release(src, rows, data, out):
 
 
 def apply_decisions(decisions_path, source, out=None):
-    """Apply an edited decisions file to a NEW release built from one source.
+    """Apply a decided decisions file to a NEW release built from one source.
 
     Args:
         decisions_path: the decisions file (every record decided and signed).

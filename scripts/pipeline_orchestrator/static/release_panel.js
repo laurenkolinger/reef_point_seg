@@ -22,6 +22,8 @@
   const PAGE_SIZE = 50;
   const REMEMBERED_KEY = 'vega_release_initials';
   const INITIALS_RE = /^[A-Z]{2,4}$/;
+  // What a code the platform species table does not name reads beside it (questionable_records.UNNAMED).
+  const UNNAMED = 'no name in the species table';
   const S = { data: null, edits: new Map(), page: 0, shown: [], releases: [], freezes: [], started: false };
   const $ = (id) => document.getElementById(id);
 
@@ -126,7 +128,18 @@
     chip.className = 'rel-chip';
     chip.textContent = code;
     span.append(chip);
+    if (!name) {
+      const gap = document.createElement('span');
+      gap.className = 'rel-unnamed';
+      gap.textContent = UNNAMED;
+      span.append(gap);
+    }
     return span;
+  }
+
+  /** 'Porites astreoides (PA)', or 'GORG (no name in the species table)', for a select option. */
+  function optionText(code, name) {
+    return name ? name + ' (' + code + ')' : code + ' (' + UNNAMED + ')';
   }
 
   function current(rec) {
@@ -164,7 +177,7 @@
       target.setAttribute('aria-label', 'Label to relabel as');
       target.title = 'Pick the label these outlines train as.';
       target.append(new Option('Pick a label', ''));
-      (S.data.labels[rec.scope] || []).forEach((l) => target.append(new Option((l.name || l.code) + ' ' + l.code, l.code)));
+      (S.data.labels[rec.scope] || []).forEach((l) => target.append(new Option(optionText(l.code, l.name), l.code)));
       target.value = now.relabel_to || '';
       target.hidden = sel.value !== 'relabel';
       target.addEventListener('change', () => edit(rec, { relabel_to: target.value }));

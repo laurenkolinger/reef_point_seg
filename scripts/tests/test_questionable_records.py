@@ -342,7 +342,8 @@ def test_list_reads_only_and_never_overwrites():
 def test_carry_keeps_decisions_only_where_the_evidence_is_unchanged():
     Q = _qr()
     root, proj = stand_in('a06_carry_')
-    old = decide_all(listed(root))
+    # The decisions carried are read from a saved, signed file, as every carry reads them.
+    old = Q.read_decisions(_write(decide_all(listed(root)), tmpdir('a06_carry_old_')))
     gen = os.path.realpath(os.path.join(proj, 'step4test_combinedAnnotate', '_export', 'current'))
     with open(os.path.join(gen, 'all_labels', 'U1.txt'), 'a') as fh:
         fh.write(OFRA + '\n')
@@ -622,14 +623,16 @@ def test_a_decision_moved_apart_from_its_record_is_refused():
     Q = _qr()
     root, proj = stand_in('a06_sig_')
     src = os.path.join(proj, 'step4test_combinedAnnotate')
-    over = {('unrecorded_negative', 'N1.jpg', ''): 'exclude', ('unrecorded_negative', 'N2.jpg', ''): 'record_as_negative'}
+    # Two records whose kinds allow the same decisions, decided differently, so a
+    # swap of their decisions alone is valid for each kind and only the signature can tell.
+    over = {('pending_mask', 'D1.jpg', ''): 'exclude', ('edited_after_export', 'E1.jpg', ''): 'keep'}
     d = tmpdir('a06_sig_out_')
     path = _write(decide_to_build(listed(root), over), d)
     rows = Q.read_decisions(path)
     check(all(r.get('signature', '').startswith('S-') and r['signature'] == Q.signature(r) for r in rows),
           "every row is written with the signature over its key and its decision")
-    i = next(n for n, r in enumerate(rows) if r['image'] == 'N1.jpg' and r['kind'] == 'unrecorded_negative')
-    j = next(n for n, r in enumerate(rows) if r['image'] == 'N2.jpg' and r['kind'] == 'unrecorded_negative')
+    i = next(n for n, r in enumerate(rows) if (r['kind'], r['image']) == ('pending_mask', 'D1.jpg'))
+    j = next(n for n, r in enumerate(rows) if (r['kind'], r['image']) == ('edited_after_export', 'E1.jpg'))
     moved = [dict(r) for r in rows]
     for f in Q.PERSON_FIELDS:  # the decision columns sorted apart from the rest of the sheet
         moved[i][f], moved[j][f] = rows[j][f], rows[i][f]
