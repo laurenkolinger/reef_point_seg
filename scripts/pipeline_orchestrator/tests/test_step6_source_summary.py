@@ -421,6 +421,30 @@ def test_outline_image_with_no_label_is_excluded():
             check(data["n_labels"] == 2, f"{data}")
 
 
+def test_outline_counts_only_what_the_release_names():
+    """A05: the preview counts the files Train reads, which are only those the
+    source's release.json, or an older export_manifest.csv, names."""
+    with _Roots() as roots:
+        images = {"named_a.jpg": [0], "named_b.jpg": [0], "stray.jpg": [0]}
+        src = _make_outline_source(roots.composite, "set_rel", images)
+        with open(os.path.join(src, "release.json"), "w") as f:
+            json.dump({"schema_version": 1, "images": {"named_a.jpg": "named_a.txt",
+                                                       "named_b.jpg": "named_b.txt"}}, f)
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=src)
+            check(status == 200, f"status {status}: {data}")
+            check(data["n_images"] == 2, f"a picture the release does not name is not counted: {data}")
+        os.unlink(os.path.join(src, "release.json"))
+        with open(os.path.join(src, "export_manifest.csv"), "w") as f:
+            f.write("basename,n_masks,label_file,image_file,outcome,preview_file,batch_name,image_path\n"
+                    "named_a,1,named_a.txt,named_a.jpg,exported_with_masks,,b,\n"
+                    "stray,0,,,left_out_unanswered,,b,\n")
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=src)
+            check(status == 200 and data["n_images"] == 1,
+                  f"an older export is counted by the rows its manifest marks exported: {data}")
+
+
 def test_outline_hostile_basenames():
     """Spaces, a quote, an apostrophe and a control character in the file
     name must not crash the route."""
@@ -686,6 +710,7 @@ if __name__ == "__main__":
     run(test_outline_transect_mode_manifest_carries_no_upgrade_warning)
     run(test_outline_include_classes_filtering)
     run(test_outline_image_with_no_label_is_excluded)
+    run(test_outline_counts_only_what_the_release_names)
     run(test_outline_hostile_basenames)
     run(test_outline_1500_image_timing_sanity)
     run(test_outline_default_source_is_the_project_export)

@@ -4401,6 +4401,8 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
     outline entering counted with 0, because the splitter then keeps it as a
     background example. A source whose data.yaml names no class counts any
     integer class id, as the splitter does when it has no names to read.
+    "Every image" is every picture the source's release names
+    (_step6_source_files), the same files the splitter reads.
 
     Parameters:
         src_dir: a validated outline source directory.
@@ -4410,12 +4412,12 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
     Returns:
         (counted, n_labels, n_classes, n_no_outline, all_basenames): counted
         is {basename: n_lines} for every counted image; n_labels is the sum
-        of outline lines across all_images/; n_classes is how many named,
-        ticked classes survive dropped_ids; n_no_outline is how many images
-        under all_images/ carry no outline, counted the same way whichever
-        way outlines_only is set; all_basenames is every image under
-        all_images/, sorted, which the split preview needs because the
-        splitter decides its holdout over every image.
+        of outline lines across those images; n_classes is how many named,
+        ticked classes survive dropped_ids; n_no_outline is how many of them
+        carry no outline, counted the same way whichever way outlines_only
+        is set; all_basenames is every named image, sorted, which the split
+        preview needs because the splitter decides its holdout over every
+        image.
     """
     named = _step6_summary_class_names(src_dir, include_ids)
     kept_names = {cid: nm for cid, nm in named.items() if cid not in dropped_ids}
@@ -4425,12 +4427,7 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
         wanted_ids = set(include_ids) - set(dropped_ids)
     else:
         wanted_ids = None
-    images_dir = os.path.join(src_dir, "all_images")
-    labels_dir = os.path.join(src_dir, "all_labels")
-    try:
-        all_basenames = sorted(os.listdir(images_dir))
-    except OSError:
-        all_basenames = []
+    all_basenames, _images_dir, labels_dir = _step6_source_files(src_dir)
     counted, n_labels, n_no_outline = {}, 0, 0
     for bn in all_basenames:
         n = _step6_outline_label_lines(labels_dir, bn, wanted_ids)
@@ -4440,6 +4437,24 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
         if n or not outlines_only:
             counted[bn] = n
     return counted, n_labels, len(kept_names), n_no_outline, all_basenames
+
+
+def _step6_source_files(src_dir):
+    """The pictures Train would read from a training source, and the folders
+    they are in, by the splitter's own reader (pinned_split.build_image_index):
+    only what the source's release, or its older export manifest, names.
+
+    Returns:
+        (sorted picture names, all_images folder, all_labels folder);
+        ([], <src>/all_images, <src>/all_labels) when the source cannot be
+        read, which Start Training then refuses with the reason.
+    """
+    ps = _load_pinned_split()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ps.build_image_index(src_dir)
+    except (OSError, ValueError):
+        return [], os.path.join(src_dir, "all_images"), os.path.join(src_dir, "all_labels")
 
 
 def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
@@ -4468,9 +4483,8 @@ def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
     named = _step6_summary_class_names(src_dir, include_ids)
     if not named or not min_samples:
         return frozenset(), ""
-    try:
-        all_basenames = sorted(os.listdir(os.path.join(src_dir, "all_images")))
-    except OSError:
+    all_basenames, _images_dir, labels_dir = _step6_source_files(src_dir)
+    if not all_basenames:
         return frozenset(), ""
     pins = {bn: "train" for bn in all_basenames}
     if pin_split:
@@ -4481,7 +4495,7 @@ def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
     ps = _load_pinned_split()
     with contextlib.redirect_stdout(io.StringIO()):
         dropped, _ = ps.apply_min_samples_and_coverage(
-            pins, os.path.join(src_dir, "all_labels"), min_samples, set(named), named)
+            pins, labels_dir, min_samples, set(named), named)
     if not dropped:
         return frozenset(), ""
     dropped_names = ", ".join(str(named.get(cid, cid)) for cid in sorted(dropped))
