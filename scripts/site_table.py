@@ -149,6 +149,19 @@ def _git(clone, args, what, where):
     return done.stdout
 
 
+def _refuse_repeats(rows, path):
+    """Raise SiteTableError naming both rows when a version, zip file or zip hash appears twice."""
+    seen = {}
+    for n, r in enumerate(rows, start=2):
+        for column in LEDGER_COLUMNS:
+            first = seen.setdefault((column, r[column]), n)
+            if first != n:
+                what = f"version {r[column]}" if column == 'version' else f"the {column} of row {first}"
+                raise SiteTableError(f"Row {n} of the release list {path} repeats {what}"
+                                     + (f" of row {first}" if column == 'version' else '')
+                                     + ", so no release can be told apart and none was read.")
+
+
 def release_list(clone):
     """(rows, commit): the release list (RELEASES.csv) as committed on the main line of the clone.
 
@@ -178,6 +191,7 @@ def release_list(clone):
                 and SHA_RE.match(r.get('zip_sha256') or '')):
             raise SiteTableError(f"Row {n} of the release list {path} is not a release (version, zip_file and "
                                  "zip_sha256 must each be filled in), so no release can be read.")
+    _refuse_repeats(rows, path)
     if not rows:
         raise SiteTableError(f"The release list {path} of {TABLE_WORDS} names no release.")
     return rows, commit
