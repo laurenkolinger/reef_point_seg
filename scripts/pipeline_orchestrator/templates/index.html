@@ -315,7 +315,7 @@
         {{ sec("VEGA trains and runs the models that find reef organisms in survey imagery. Work down the numbered steps at the left one at a time; VEGA keeps every setting, run and report inside this project's own folder.", "this window") }}
         {% if family == 'detect' %}
         <span id="topbar-pipeline" class="topbar-chain"
-            title="The order this project works in: read the folder of pictures whose boxes are already drawn, then train and run a model that draws a box round every organism it finds. VEGA skips the survey-point, picture-pull and outline stages, which this folder has already been through.">
+            title="The order this project works in: read the folder of images whose boxes are already drawn, then train and run a model that draws a box round every organism it finds. VEGA skips the survey-point, picture-pull and outline stages, which this folder has already been through.">
             {#- Word for word what static/orchestrator.js PIPELINE_LINES.detection
                 writes over it once the project state arrives, so the line does not
                 change under the reader on load. Sentence case: uppercase on this
@@ -1100,7 +1100,7 @@
                 </div>
                 <div id="s6-bbox-source-note" class="hint" style="display:none;margin-bottom:12px;padding:10px;
                     background:var(--surface-light);border-radius:var(--radius-lg);font-size:13px"
-                    title="This project trains on the folder named here, which holds pictures with a box already drawn round every organism. There is nothing to choose: the Train step keeps some pictures back to score the model on, and every kind of organism in the folder is learned."></div>
+                    title="This project trains on the folder named here, which holds images with a box already drawn round every organism. There is nothing to choose: the Train step keeps some images back to score the model on, and every kind of organism in the folder is learned."></div>
 
                 <!-- Images line (spec 2026-09-21): one sentence the server
                      writes, rewritten whenever the source, the ticked classes or

@@ -14,7 +14,7 @@
    Version 3 (Lauren, 2026-09-17, walking the tour): three faults fixed.
      1. No step lives on a page the tour is not wired into. The two steps that
         used to sit on the Bounding Boxes page are gone: one step on the
-        pipeline window now says plainly where a folder of boxed pictures is
+        pipeline window now says plainly where a folder of boxed images is
         prepared and that the page opens in its own tab, what such a folder
         holds is taught on the Train panel that names it, and the difference
         between a box and an outline is one sentence on the step that already
@@ -102,11 +102,11 @@
   var tracks = {
     boxes: {
       name: 'Boxes round each organism',
-      blurb: 'Start from pictures whose boxes are already drawn, and train a model to box new ones.'
+      blurb: 'Start from images whose boxes are already drawn, and train a model to box new ones.'
     },
     outlines: {
       name: 'Outlines traced round each organism',
-      blurb: 'Trace outlines in VEGA, then train a model to trace them on new pictures.'
+      blurb: 'Trace outlines in VEGA, then train a model to trace them on new images.'
     }
   };
 
@@ -115,7 +115,7 @@
     {
       id: 'welcome', stage: 1, track: 'both', surface: 'any', anchor: null,
       title: 'Welcome to VEGA',
-      body: 'VEGA teaches a computer to find organisms in reef pictures. VEGA traces outlines itself, but never draws boxes, so boxes arrive already drawn on the pictures. Choose which kind to learn.',
+      body: 'VEGA teaches a computer to find organisms in reef images. VEGA traces outlines itself, but never draws boxes, so boxes arrive already drawn on the images. Choose which kind to learn.',
       advance: 'input',
       fallback: 'Choose one of the two kinds to begin the tutorial.'
     },
@@ -128,7 +128,7 @@
       id: 'open-tutorial-boxes', stage: 2, track: 'boxes', surface: 'launcher',
       anchor: ['[data-tutorial="boxes"]', '#runs-list'],
       title: 'Open the tutorial project',
-      body: 'A project is one folder holding a set of pictures and everything VEGA makes from them. Opening one opens the pipeline window, where the rest of the tutorial runs. Press Open beside TUTORIAL boxes.',
+      body: 'A project is one folder holding a set of images and everything VEGA makes from them. Opening one opens the pipeline window, where the rest of the tutorial runs. Press Open beside TUTORIAL boxes.',
       advance: 'click', handoff: 'orchestrator',
       fallback: 'The two TUTORIAL projects are in the project list on the VEGA page of the VICARIUS desktop.'
     },
@@ -136,7 +136,7 @@
       id: 'open-tutorial-outlines', stage: 2, track: 'outlines', surface: 'launcher',
       anchor: ['[data-tutorial="outlines"]', '#runs-list'],
       title: 'Open the tutorial project',
-      body: 'A project is one folder holding a set of pictures and everything VEGA makes from them. Opening one opens the pipeline window, where the rest of the tutorial runs. Press Open beside TUTORIAL outlines.',
+      body: 'A project is one folder holding a set of images and everything VEGA makes from them. Opening one opens the pipeline window, where the rest of the tutorial runs. Press Open beside TUTORIAL outlines.',
       advance: 'click', handoff: 'orchestrator',
       fallback: 'The two TUTORIAL projects are in the project list on the VEGA page of the VICARIUS desktop.'
     },
@@ -145,13 +145,13 @@
     // One step, on a page the tour is on. The Bounding Boxes page carries no
     // tour, so the tour stays in the pipeline window while the student looks,
     // and the next step is waiting when they come back. What a folder of boxed
-    // pictures holds is taught on the Train panel that names it (see
+    // images holds is taught on the Train panel that names it (see
     // train-source-boxes), and the box against outline idea is one sentence on
     // boxes-annotator-note.
     {
       id: 'boxes-prepared', stage: 3, track: 'boxes', surface: 'orchestrator', anchor: 'a[href="/boxes"]',
       title: 'Where the boxes came from',
-      body: 'Each tutorial picture already has a box drawn round every organism, saved in a short text file beside it. The Bounding Boxes page, where such folders are prepared, opens in its own tab. Press Bounding Boxes to look.',
+      body: 'Each tutorial image already has a box drawn round every organism, saved in a short text file beside it. The Bounding Boxes page, where such folders are prepared, opens in its own tab. Press Bounding Boxes to look.',
       advance: 'click',
       fallback: 'Bounding Boxes is one of the tools under the stages in the pipeline window.'
     },
@@ -185,7 +185,7 @@
       title: 'Place a point',
       body: 'One click is enough: VEGA asks a model to trace the outline round whatever was clicked. VEGA calls each finished outline a mask. Click once on an organism.',
       advance: 'click',
-      fallback: 'The picture fills the middle of the annotator review screen.'
+      fallback: 'The image fills the middle of the annotator review screen.'
     },
     {
       id: 'ann-refine', stage: 4, track: 'outlines', surface: 'annotator', anchor: '#btn-mode-refine',
@@ -210,17 +210,17 @@
     },
     {
       id: 'ann-next', stage: 4, track: 'outlines', surface: 'annotator', anchor: '#btn-next-frame',
-      title: 'Move through the pictures',
-      body: 'A batch is the pictures opened together, and the counter says which one is open. VEGA saves them all when the batch closes. Press Next (or finish).',
+      title: 'Move through the images',
+      body: 'A batch is the images opened together, and the counter says which one is open. VEGA saves them all when the batch closes. Press Next (or finish).',
       advance: 'click',
-      fallback: 'The picture buttons and the counter sit in the bar across the top of the annotator.'
+      fallback: 'The image buttons and the counter sit in the bar across the top of the annotator.'
     },
     {
       id: 'ann-export', stage: 4, track: 'outlines', surface: 'annotator', anchor: '#btn-save-close',
       title: 'Export the batch',
-      body: 'Next on the last picture offers the export, which writes one short text file of outlines per picture for the trainer to read. Press Save and close.',
+      body: 'Next on the last image offers the export, which writes one short text file of outlines per image for the trainer to read. Press Save and close.',
       advance: 'click',
-      fallback: 'The export dialog opens from the last picture of the batch, and Save and close returns to the pipeline window.'
+      fallback: 'The export dialog opens from the last image of the batch, and Save and close returns to the pipeline window.'
     },
 
     // -- Stage 4: the annotator, seen from a box project -------------------
@@ -238,28 +238,28 @@
     {
       id: 'tools-matrix', stage: 5, track: 'both', surface: 'orchestrator', anchor: 'a[href="/matrix"]',
       title: 'Open the Coverage Matrix',
-      body: 'The Coverage Matrix is one grid of every picture ever surveyed against every label, across all projects. It opens in its own tab. Press Coverage Matrix.',
+      body: 'The Coverage Matrix is one grid of every image ever surveyed against every label, across all projects. It opens in its own tab. Press Coverage Matrix.',
       advance: 'click', handoff: 'matrix',
       fallback: 'Coverage Matrix is one of the tools under the stages in the pipeline window.'
     },
     {
       id: 'matrix-grid', stage: 5, track: 'both', surface: 'matrix', anchor: '#mx-rescan',
       title: 'Read the grid',
-      body: 'Each row is one picture, each column is one label, and an empty square means nobody has looked at that pair yet. Press Rescan to read every project again.',
+      body: 'Each row is one image, each column is one label, and an empty square means nobody has looked at that pair yet. Press Rescan to read every project again.',
       advance: 'click',
       fallback: 'The grid is the first tab of the Coverage Matrix.'
     },
     {
       id: 'matrix-legend', stage: 5, track: 'both', surface: 'matrix', anchor: '#mx-legend',
       title: 'What the colours mean',
-      body: 'Five colours cover what happened to a picture and label pair, and only accepted outlines ever reach training. Click a colour key to read what it means.',
+      body: 'Five colours cover what happened to an image and label pair, and only accepted outlines ever reach training. Click a colour key to read what it means.',
       advance: 'click',
       fallback: 'The colour key sits under the Coverage Matrix headline.'
     },
     {
       id: 'matrix-training-tab', stage: 5, track: 'both', surface: 'matrix', anchor: '#mx-tab-training',
       title: 'Where training sets come from',
-      body: 'A training set is the folder of pictures and outlines a model learns from, gathered from the outlines reviewers accepted. Press Training Sets.',
+      body: 'A training set is the folder of images and outlines a model learns from, gathered from the outlines reviewers accepted. Press Training Sets.',
       advance: 'navigate', target: '#mx-tab-training[aria-selected="true"]',
       fallback: 'Training Sets is the third tab of the Coverage Matrix.'
     },
@@ -282,42 +282,42 @@
     {
       id: 'train-tile', stage: 6, track: 'both', surface: 'orchestrator', anchor: 'li[data-step="6"]',
       title: 'Go to Train Model',
-      body: 'Train Model divides the pictures three ways: most to learn from, a few to say when to stop, and a few kept back to score the result. Press Train Model.',
+      body: 'Train Model divides the images three ways: most to learn from, a few to say when to stop, and a few kept back to score the result. Press Train Model.',
       advance: 'navigate', target: '#panel-6.active',
       fallback: 'Train Model is the first stage a box project shows and the fifth on an outline project.'
     },
     {
       id: 'train-source', stage: 6, track: 'outlines', surface: 'orchestrator', anchor: '#s6-source',
-      title: 'Check the training pictures',
-      body: 'The list holds this project\'s own outlines, every training set built on the Coverage Matrix, and every folder of boxed pictures. Press the list and keep the tutorial set.',
+      title: 'Check the training images',
+      body: 'The list holds this project\'s own outlines, every training set built on the Coverage Matrix, and every folder of boxed images. Press the list and keep the tutorial set.',
       advance: 'click',
-      fallback: 'The first choice on the Train Model panel names the pictures to train on.'
+      fallback: 'The first choice on the Train Model panel names the images to train on.'
     },
     {
       id: 'train-source-boxes', stage: 6, track: 'boxes', surface: 'orchestrator', anchor: '#s6-source',
       title: 'What the box folder holds',
-      body: 'The chosen training data is a folder of pictures, a short text file of boxes beside each one, and the list of names those boxes use. Press the list and keep the tutorial folder.',
+      body: 'The chosen training data is a folder of images, a short text file of boxes beside each one, and the list of names those boxes use. Press the list and keep the tutorial folder.',
       advance: 'click',
-      fallback: 'The first choice on the Train Model panel names the pictures to train on.'
+      fallback: 'The first choice on the Train Model panel names the images to train on.'
     },
     {
       id: 'train-model', stage: 6, track: 'both', surface: 'orchestrator', anchor: '#s6-model',
       title: 'Choose the model size',
-      body: 'A bigger model learns more from a big set of pictures and takes far longer, which this small tutorial does not need. Press the model list and choose YOLO11 nano.',
+      body: 'A bigger model learns more from a big set of images and takes far longer, which this small tutorial does not need. Press the model list and choose YOLO11 nano.',
       advance: 'click',
       fallback: 'The model picker is on the Train Model panel under Starting model.'
     },
     {
       id: 'train-epochs', stage: 6, track: 'both', surface: 'orchestrator', anchor: '#s6-epochs',
       title: 'Set the epochs',
-      body: 'An epoch is one pass over every training picture, and ten passes over the tutorial set take a minute or two. Type 10.',
+      body: 'An epoch is one pass over every training image, and ten passes over the tutorial set take a minute or two. Type 10.',
       advance: 'input',
       fallback: 'Epochs is a number field on the Train Model panel.'
     },
     {
       id: 'train-imgsz', stage: 6, track: 'boxes', surface: 'orchestrator', anchor: '#s6-imgsz',
-      title: 'Set the picture size',
-      body: 'The trainer reads every picture at this size, and the tutorial pictures are 256 pixels square. Type 256.',
+      title: 'Set the image size',
+      body: 'The trainer reads every image at this size, and the tutorial images are 256 pixels square. Type 256.',
       advance: 'input',
       fallback: 'Image size is a number field on the Train Model panel.'
     },
@@ -340,7 +340,7 @@
     {
       id: 'train-wait', stage: 7, track: 'both', surface: 'orchestrator', anchor: '#s6-progress',
       title: 'Wait and watch',
-      body: 'Each pass, the trainer scores how wrong its guesses are, a number the log calls the loss, and adjusts itself. The pictures kept back are never shown to it. Wait and watch.',
+      body: 'Each pass, the trainer scores how wrong its guesses are, a number the log calls the loss, and adjusts itself. The images kept back are never shown to it. Wait and watch.',
       advance: 'event', event: 'step:6',
       fallback: 'The progress bar and the log fill on the Train Model panel while a run is live.'
     },
@@ -349,7 +349,7 @@
     {
       id: 'evaluate-open', stage: 8, track: 'both', surface: 'orchestrator', anchor: 'li[data-step="7"]',
       title: 'Go to Evaluate Model',
-      body: 'Evaluate Model scores a finished model on the pictures kept back from it and writes a report. Press Evaluate Model.',
+      body: 'Evaluate Model scores a finished model on the images kept back from it and writes a report. Press Evaluate Model.',
       advance: 'navigate', target: '#panel-7.active',
       fallback: 'Evaluate Model is the stage after Train Model in the pipeline window.'
     },
@@ -374,15 +374,15 @@
     },
     {
       id: 'evaluate-split', stage: 8, track: 'both', surface: 'orchestrator', anchor: '#s7-split',
-      title: 'Score on pictures kept back',
-      body: 'The test pictures were kept back from both learning and stopping, so this score says how the model does on pictures it has never seen. Press the split list and keep test.',
+      title: 'Score on images kept back',
+      body: 'The test images were kept back from both learning and stopping, so this score says how the model does on images it has never seen. Press the split list and keep test.',
       advance: 'click',
       fallback: 'The split picker is on the Evaluate Model panel beside the run picker.'
     },
     {
       id: 'evaluate-start', stage: 8, track: 'both', surface: 'orchestrator', anchor: '#s7-run-btn',
       title: 'Run the evaluation',
-      body: 'VEGA scores every kept-back picture with that model\'s best pass and fills the report. Press Run Evaluation.',
+      body: 'VEGA scores every kept-back image with that model\'s best pass and fills the report. Press Run Evaluation.',
       advance: 'event', event: 'step:7',
       fallback: 'Run Evaluation is the primary button on the Evaluate Model panel.'
     },
@@ -412,7 +412,7 @@
     {
       id: 'infer-open', stage: 9, track: 'both', surface: 'orchestrator', anchor: 'li[data-step="8"]',
       title: 'Go to Model Inference',
-      body: 'Model Inference runs the trained model over pictures it has never seen, which is where its blind spots show. Press Model Inference.',
+      body: 'Model Inference runs the trained model over images it has never seen, which is where its blind spots show. Press Model Inference.',
       advance: 'navigate', target: '#panel-8.active',
       fallback: 'Model Inference is the last stage in the pipeline window.'
     },
@@ -425,22 +425,22 @@
     },
     {
       id: 'infer-source-boxes', stage: 9, track: 'boxes', surface: 'orchestrator', anchor: 'input[name="s8-src"][value="dir"]',
-      title: 'Choose the pictures',
-      body: 'The tutorial pictures were seen in training and would flatter the model. Press Directory to run over a folder it has never seen.',
+      title: 'Choose the images',
+      body: 'The tutorial images were seen in training and would flatter the model. Press Directory to run over a folder it has never seen.',
       advance: 'click',
       fallback: 'The source choice is on the Model Inference panel under Source.'
     },
     {
       id: 'infer-dir-boxes', stage: 9, track: 'boxes', surface: 'orchestrator', anchor: '#s8-source-dir',
       title: 'Name the folder',
-      body: 'VEGA reads every picture directly inside the folder and none of its subfolders. Type the path of a folder of reef photographs.',
+      body: 'VEGA reads every image directly inside the folder and none of its subfolders. Type the path of a folder of reef photographs.',
       advance: 'input',
       fallback: 'The source directory field appears on the Model Inference panel once Directory is chosen.'
     },
     {
       id: 'infer-source-outlines', stage: 9, track: 'outlines', surface: 'orchestrator', anchor: 'input[name="s8-src"][value="unused"]',
-      title: 'Choose the pictures',
-      body: 'Unused survey frames takes pictures from the archive this project never chose, so the model meets ones it has never seen. Press Unused survey frames.',
+      title: 'Choose the images',
+      body: 'Unused survey frames takes images from the archive this project never chose, so the model meets ones it has never seen. Press Unused survey frames.',
       advance: 'click',
       fallback: 'The source choice is on the Model Inference panel under Source.'
     },
@@ -454,14 +454,14 @@
     {
       id: 'infer-start', stage: 9, track: 'both', surface: 'orchestrator', anchor: '#s8-run-btn',
       title: 'Run the model',
-      body: 'VEGA saves a copy of each picture with the finds drawn on it, plus a list of what it found. Press Run Inference.',
+      body: 'VEGA saves a copy of each image with the finds drawn on it, plus a list of what it found. Press Run Inference.',
       advance: 'event', event: 'step:8',
       fallback: 'Run Inference is the primary button on the Model Inference panel.'
     },
     {
       id: 'infer-gallery', stage: 9, track: 'both', surface: 'orchestrator', anchor: '#s8-gallery-refresh',
       title: 'Read the gallery',
-      body: 'Each picture shows what the model found, and the small counts beside it say how many of each species. Press Refresh to read the batch again.',
+      body: 'Each image shows what the model found, and the small counts beside it say how many of each species. Press Refresh to read the batch again.',
       advance: 'click',
       fallback: 'The gallery fills at the foot of the Model Inference panel once a batch has run.'
     },
@@ -483,10 +483,10 @@
     },
     {
       id: 'iterate-holdout', stage: 10, track: 'both', surface: 'orchestrator', anchor: 'li[data-step="7"]',
-      title: 'Keep the kept-back pictures out',
-      body: 'A model that already saw a picture finds its organisms again, so a score on it would measure memory rather than skill. Press Evaluate Model to see the pictures every round is scored on.',
+      title: 'Keep the kept-back images out',
+      body: 'A model that already saw an image finds its organisms again, so a score on it would measure memory rather than skill. Press Evaluate Model to see the images every round is scored on.',
       advance: 'navigate', target: '#panel-7.active',
-      fallback: 'The pictures kept back are the test ones every evaluation scores on.'
+      fallback: 'The images kept back are the test ones every evaluation scores on.'
     },
     {
       id: 'resume', stage: 10, track: 'both', surface: 'orchestrator', anchor: '#topbar-actions .btn',

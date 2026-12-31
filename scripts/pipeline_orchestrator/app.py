@@ -98,7 +98,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a05-images-row"
+ASSET_VERSION = "20261231-a05-images-words"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over

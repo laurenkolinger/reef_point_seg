@@ -460,7 +460,7 @@ function applyStep6BoxDatasetMode() {
             const name = state.training_source_name || '';
             // 2026-09-17 (LO): says what the folder holds, not what the code calls it.
             note.innerHTML = 'Learning from <strong>' + escapeHtml(name)
-                + '</strong>, a folder of pictures with a box already drawn round every organism. '
+                + '</strong>, a folder of images with a box already drawn round every organism. '
                 + 'Every kind of organism in it is learned.';
         }
         note.style.display = projectIsBox ? 'block' : 'none';

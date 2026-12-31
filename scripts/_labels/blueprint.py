@@ -39,7 +39,7 @@ _PKG = os.path.dirname(os.path.abspath(__file__))
 # or a browser keeps the old copy. The one constant _matrix/blueprint.py's
 # MATRIX_ASSET_VERSION pins for the Coverage Matrix; this page pins its own
 # the same way instead of sharing the orchestrator's unrelated ASSET_VERSION.
-LABELS_ASSET_VERSION = "20260917-plain"
+LABELS_ASSET_VERSION = "20261231-images-words"
 
 
 def make_blueprint(paths_provider, *, name='labels', log_fn=None):
