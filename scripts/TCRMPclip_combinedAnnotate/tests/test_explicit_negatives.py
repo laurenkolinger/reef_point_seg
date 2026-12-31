@@ -266,7 +266,22 @@ def test_export_route():
           f"the reviewed frame exports as a confirmed negative: {data.get('exported_empty')} {data.get('left_out')}")
 
 
-for fn in (test_export_batch, test_ledger_outcomes, test_export_route):
+def test_summary_line_in_both_pages():
+    """Both annotators' export summary shows the left-out sentence (markup
+    only: the line is rendered by doExport from the route's answer)."""
+    section("7. the export summary of both annotators names the frames left out")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ('TCRMPclip_combinedAnnotate', 'TCRMPclip_editMasks'):
+        page = os.path.join(here, '..', '..', name, 'src', 'templates', 'index.html')
+        src = open(page, encoding='utf-8').read()
+        start = src.find('async function doExport(')
+        body = src[start:src.find('\n}\n', start)] if start >= 0 else ''
+        check('data.left_out_total' in body and '${data.left_out_text}' in body
+              and 'They stay in the queue.' in body,
+              f"{name}: doExport shows the left-out sentence and says the frames stay in the queue")
+
+
+for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_summary_line_in_both_pages):
     try:
         fn()
     except Exception:
