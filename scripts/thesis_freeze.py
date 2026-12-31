@@ -533,8 +533,8 @@ def supersedes_record(path, version, classes, names):
             'images_added': sorted(set(names) - old_names), 'images_removed': sorted(old_names - set(names))}
 
 
-def freezes_in(folder):
-    """{path: version} of every freeze file directly in folder."""
+def _freeze_files(folder):
+    """{real path: freeze dict} of every freeze file directly in folder."""
     out = {}
     for name in sorted(os.listdir(folder)):
         path = os.path.join(folder, name)
@@ -546,14 +546,32 @@ def freezes_in(folder):
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and data.get('kind') == FREEZE_KIND:
-            out[os.path.realpath(path)] = data.get('version')
+            out[os.path.realpath(path)] = data
     return out
 
 
+def freezes_in(folder):
+    """{path: version} of every freeze file directly in folder."""
+    return {p: d.get('version') for p, d in _freeze_files(folder).items()}
+
+
+def _replaced_by(held, path):
+    """The freeze in held that already replaces the freeze at path, or None."""
+    real = os.path.realpath(path)
+    for p, data in held.items():
+        named = (data.get('supersedes') or {}).get('path') if isinstance(data.get('supersedes'), dict) else None
+        if named and os.path.realpath(named) == real:
+            return p
+    return None
+
+
 def check_version(folder, version, supersedes):
-    """Refuse a version already used by a freeze in folder, and a second
-    freeze in a folder that does not name the one it replaces."""
-    held = freezes_in(folder)
+    """Refuse a version already used by a freeze in folder, a second freeze in a
+    folder that does not name the one it replaces, and a freeze naming one that
+    another freeze already replaces (a freeze is replaced once). The caller holds
+    the folder lock, so two freezes at the same moment are checked one after the other."""
+    files = _freeze_files(folder)
+    held = {p: d.get('version') for p, d in files.items()}
     used = sorted(p for p, v in held.items() if v == version)
     if used:
         raise FreezeError(f"The version {version} is already used by {used[0]}; a new definition takes a new "
@@ -561,6 +579,11 @@ def check_version(folder, version, supersedes):
     if held and (not supersedes or os.path.realpath(supersedes) not in held):
         raise FreezeError(f"The folder {folder} already holds {', '.join(os.path.basename(p) for p in held)}: name "
                           "the freeze this one replaces, so nothing was frozen.")
+    newer = _replaced_by(files, supersedes) if supersedes else None
+    if newer:
+        raise FreezeError(f"The freeze {os.path.basename(supersedes)} was already replaced by "
+                          f"{os.path.basename(newer)}, and a freeze is replaced once, so nothing was frozen: name "
+                          f"{os.path.basename(newer)} as the freeze this one replaces.")
 
 
 def _check_out_folder(out, sources):
