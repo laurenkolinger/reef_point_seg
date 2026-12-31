@@ -688,9 +688,9 @@ function renumberPanelHeading(key, num) {
 // minted from a prepared source starts further along, so it says so.
 const PIPELINE_LINES = {
     detection: {
-        text: 'Box dataset -> YOLO11 detector',
+        text: 'Box dataset -> YOLO detector',
         tip: 'The route this project takes: VEGA splits the staged box dataset it was '
-            + 'made from, then trains and runs a YOLO11 detector, which draws a box '
+            + 'made from, then trains and runs a YOLO detector, which draws a box '
             + 'around each object it finds.',
     },
     segmentation: {
@@ -1174,16 +1174,11 @@ function populateConfigs() {
 
     // Step 3
     const s3 = state.steps['3'].config;
-    // Default to EMPTY so a brand-new project starts with NOTHING selected
-    // (no checked rows, no chips). A saved project still restores whatever
-    // target_species the user previously picked. The old build seeded every
-    // project with a hardcoded 7-species default; treat that exact legacy
-    // string as "not a deliberate choice" so projects created before this
-    // change also open with nothing checked.
-    const LEGACY_S3_DEFAULT = 'OFRA, PA, OA, OFAV, AL, MC, AA';
-    let savedS3 = (s3.target_species || '').trim();
-    if (savedS3 === LEGACY_S3_DEFAULT) savedS3 = '';
+    // A saved roster is authoritative, including historical seven-code projects.
+    const savedS3 = (s3.target_species || '').trim();
     setVal('s3-species', savedS3);
+    const labels = document.getElementById('saved-labels');
+    if (labels) labels.textContent = savedS3 ? 'Saved labels · ' + savedS3 : 'No labels selected';
     setVal('s3-target', s3.target_instances || 1000);
     setVal('s3-min-year', s3.min_year || 2014);
     setVal('s3-max-year', s3.max_year || 2025);
@@ -1690,8 +1685,23 @@ async function runStep(step) {
         alert('Select at least one target label before running image selection.');
         return;
     }
-    const saved = await put(`/api/project/config/${step}`, cfg);
+    if (step === 6 && Array.isArray(cfg.include_classes) && !cfg.include_classes.length) {
+        return alert('Select at least one training class.');
+    }
+    const owner = state;
+    let saved;
+    try {
+        saved = await put(`/api/project/config/${step}`, { ...cfg, _revision: owner.config_revision });
+    } catch (e) {
+        return alert('Save could not be verified. Check the connection and reopen this project.');
+    }
+    if (owner !== state || !saved || !saved.success || !saved.config_revision) {
+        return alert(saved?.error || 'The project changed. Reopen the intended project.');
+    }
+    state.config_revision = saved.config_revision;
     Object.assign(state.steps[step].config, cfg);
+    const labels = document.getElementById('saved-labels');
+    if (step === 3 && labels) labels.textContent = 'Saved labels · ' + cfg.target_species;
     // The config PUT returns the project's current name (auto names are rebuilt
     // on every save), so the topbar tracks the rename right away.
     if (saved && typeof saved.name === 'string' && saved.name) {
@@ -1704,7 +1714,8 @@ async function runStep(step) {
     // result that belonged to another project) is about that run and not this
     // one, so the new launch takes it off the screen.
     showStepStatusNote(step, 'warning', []);
-    const data = await post(`/api/step/${step}/run`, {});
+    const data = await post(`/api/step/${step}/run`, { _revision: saved.config_revision });
+    if (state !== owner) return;
     if (data._locked) {
         return alert(data.message ||
             'Under development. Please come back later. Email Lauren for questions.');
@@ -2385,7 +2396,7 @@ async function openStep4test() {
     serviceWindows['step4test'] = win;
     let r = null;
     try {
-        r = await post('/api/step/step4test/run', { config: collectStep4testConfig() });
+        r = await post('/api/step/step4test/run', { config: collectStep4testConfig(), _revision: state.config_revision });
     } catch (e) {
         // Keep the popup open on failure: it is the only loader now, so closing it
         // would leave the operator with no message at all.
@@ -4537,7 +4548,7 @@ async function onStep7RunChange() {
 // custom sentinel) and s<step>-device-custom (a free-form string shown only
 // for that sentinel). The value is forwarded as ultralytics `device=`.
 const DEVICE_CUSTOM_SENTINEL = '__custom__';
-const TRAIN_DEVICE_DEFAULT = '0,1';
+const TRAIN_DEVICE_DEFAULT = '0';
 const INFER_DEVICE_DEFAULT = '0';
 
 function stepDeviceElements(step) {
@@ -5018,14 +5029,12 @@ function applyStep6TaskToModelPicker(task) {
     if (dg) dg.hidden = !detect;
 }
 
-// Same size, other task: yolo11m-seg.pt <-> yolo11m.pt. Only the two stock
-// YOLO11 catalogs convert; a YOLO26 pick is left alone, and the server
-// refuses it if the pairing is genuinely wrong.
+// Preserve generation and size across stock detection and segmentation weights.
 function step6SiblingWeights(value, task) {
     const v = String(value || '');
-    const m = v.match(/^yolo11([nsmlx])(-seg)?\.pt$/);
+    const m = v.match(/^yolo(11|26)([nsmlx])(-seg)?\.pt$/);
     if (!m) return '';
-    return task === 'detect' ? `yolo11${m[1]}.pt` : `yolo11${m[1]}-seg.pt`;
+    return task === 'detect' ? `yolo${m[1]}${m[2]}.pt` : `yolo${m[1]}${m[2]}-seg.pt`;
 }
 
 /**
@@ -5323,7 +5332,7 @@ function collectStep6IncludedClasses() {
         total++;
         if (cb.checked) selected.push(parseInt(cb.dataset.classId));
     });
-    if (selected.length === total) return null;
+    if (total && selected.length === total) return null;
     return selected;
 }
 

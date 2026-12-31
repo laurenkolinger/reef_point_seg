@@ -8,7 +8,7 @@ info:
     training-data-summary reads, the project-free training record route, and the two
     dashboard pages the orchestrator mounts natively (Coverage Matrix, Label
     Manager). Every route answers JSON unless noted. A refusal is {error: one
-    sentence} with a 4xx or 5xx status. The one write route (project open) is tested
+    sentence} with a 4xx or 5xx status. Project and configuration writes are tested
     only against a project the test itself mints inside the throwaway run folder.
     While the platform lock registry marks the module locked, every route answers
     423 with {error: locked, message} before it runs, except a page a person opens
@@ -57,6 +57,26 @@ paths:
                 $ref: '#/components/schemas/ProjectState'
         '423':
           $ref: '#/components/responses/Locked'
+  /api/project/config/{step}:
+    put:
+      operationId: update_project_config
+      tags: [project]
+      parameters:
+        - {name: step, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [_revision]
+              properties:
+                _revision: {type: string}
+              additionalProperties: true
+      responses:
+        '200': {description: Configuration saved with new config_revision.}
+        '400': {description: Invalid configuration.}
+        '409': {description: Stale revision or protected annotations.}
   /api/project/open:
     post:
       operationId: open_project

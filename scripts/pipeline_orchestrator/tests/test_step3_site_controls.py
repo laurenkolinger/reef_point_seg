@@ -69,6 +69,8 @@ class _FakeCompleted:
 subprocess.run = lambda *a, **k: _FakeCompleted()
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm  # noqa: E402
 
 # Test isolation (2026-09-28 review): _kill_all_annotators' flush-before-kill

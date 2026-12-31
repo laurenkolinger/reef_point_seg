@@ -68,7 +68,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VEGA</title>
+    <title>Vega C</title>
     <!-- Fonts: exactly the link the workflow page design names (spec section 2). -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -311,7 +311,7 @@
 <!-- ── Top Bar ──────────────────────────────────────────────── -->
 <div class="topbar">
     <div style="display:flex;align-items:center;gap:10px">
-        <h1>VEGA</h1>
+        <h1>Vega C</h1>
         {{ sec("VEGA trains and runs the models that find reef organisms in survey imagery. Work down the numbered steps at the left one at a time; VEGA keeps every setting, run and report inside this project's own folder.", "this window") }}
         {% if family == 'detect' %}
         <span id="topbar-pipeline" class="topbar-chain"
@@ -320,12 +320,12 @@
                 writes over it once the project state arrives, so the line does not
                 change under the reader on load. Sentence case: uppercase on this
                 page is reserved for the window title and the buttons. -#}
-            Box dataset -> YOLO11 detector
+            Box dataset -> YOLO detector
         </span>
         {% else %}
         <span id="topbar-pipeline" class="topbar-chain"
             title="The order this project works in: read the survey point counts (CVR), pull the matching video still frames (CLIP), segment each organism with SAM3, then train and run a YOLO11 segmentation model.">
-            CVR -> CLIP -> SAM3 -> YOLO11
+            CVR -> CLIP -> SAM3 -> YOLO
         </span>
         {% endif %}
         <span class="project-name" id="topbar-project-name" title="Project name: initials, target labels, image count, date created. The labels join the name when Step 3 runs and the image count when Step 3 completes."></span>
@@ -344,7 +344,7 @@
      bounce; it carries no create/open forms. -->
 <div id="setup-screen" class="setup-container"{% if project_loaded %} style="display:none" data-state="hidden"{% endif %}>
     <div class="logo">
-        <h1>VEGA</h1>
+        <h1>Vega C</h1>
         <p>CVR &rarr; CLIP &rarr; SAM3 &rarr; YOLO11</p>
     </div>
     <div class="card" style="text-align:center">
@@ -645,6 +645,7 @@
                         <div id="s3-label-chips" class="label-chips"><span class="muted">None selected yet.</span></div>
                     </div>
                     <!-- Hidden store read by collectConfig(); keeps the target_species wire format. -->
+                    <div id="saved-labels" class="hint" role="status" style="overflow-wrap:anywhere"></div>
                     <input type="hidden" id="s3-species">
                 </div>
 
@@ -1249,7 +1250,7 @@
                         <optgroup label="YOLO11 outline models: nano is fastest, x-large is strongest, medium is recommended" id="s6-model-seg-optgroup">
                             <option value="yolo11n-seg.pt">YOLO11 nano, outlines</option>
                             <option value="yolo11s-seg.pt">YOLO11 small, outlines</option>
-                            <option value="yolo11m-seg.pt" selected>YOLO11 medium, outlines</option>
+                            <option value="yolo11m-seg.pt">YOLO11 medium, outlines</option>
                             <option value="yolo11l-seg.pt">YOLO11 large, outlines</option>
                             <option value="yolo11x-seg.pt">YOLO11 x-large, outlines</option>
                         </optgroup>
@@ -1262,11 +1263,16 @@
                             <option value="yolo11m.pt">YOLO11 medium, boxes</option>
                             <option value="yolo11l.pt">YOLO11 large, boxes</option>
                             <option value="yolo11x.pt">YOLO11 x-large, boxes</option>
+                        <option value="yolo26n.pt">YOLO26 nano, boxes</option>
+                        <option value="yolo26s.pt">YOLO26 small, boxes</option>
+                        <option value="yolo26m.pt">YOLO26 medium, boxes</option>
+                        <option value="yolo26l.pt">YOLO26 large, boxes</option>
+                        <option value="yolo26x.pt">YOLO26 x-large, boxes</option>
                         </optgroup>
-                        <optgroup label="YOLO26, outlines (newer; export problems still open)" id="s6-model-seg26-optgroup">
+                        <optgroup label="YOLO26, outlines (verify deployment export)" id="s6-model-seg26-optgroup">
                             <option value="yolo26n-seg.pt">yolo26n-seg</option>
                             <option value="yolo26s-seg.pt">yolo26s-seg</option>
-                            <option value="yolo26m-seg.pt">yolo26m-seg</option>
+                            <option value="yolo26m-seg.pt" selected>yolo26m-seg</option>
                             <option value="yolo26l-seg.pt">yolo26l-seg</option>
                             <option value="yolo26x-seg.pt">yolo26x-seg</option>
                         </optgroup>
@@ -1279,7 +1285,7 @@
                 <details class="advanced" id="s6-starts-from-details">
                     <summary title="Open a plain explanation of what a base model, training from a base model and continuing from a VEGA model mean.">What the model starts from</summary>
                     <div style="font-size:13px;color:var(--text-dim);line-height:1.5">
-                        <strong>Base model.</strong> One of the YOLO11 checkpoints Ultralytics publishes, trained on COCO, a set of everyday photographs. It knows nothing about corals or fish. Every VEGA run starts from a base model unless Continue from a VEGA model is chosen.
+                        <strong>Base model.</strong> One of the YOLO26 or YOLO11 checkpoints Ultralytics publishes, trained on COCO, a set of everyday photographs. It knows nothing about corals or fish. Every VEGA run starts from a base model unless Continue from a VEGA model is chosen.
                         <br><br>
                         <strong>Train from a base model.</strong> What VEGA does by default: load the base model's weights, replace its class head with the classes in the training data, and train every layer on that data.
                         <br><br>

@@ -79,6 +79,8 @@ def _blocked_popen(*_a, **_k):
 subprocess.Popen = _blocked_popen
 
 import app as appmod  # noqa: E402
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 import project_manager as pm  # noqa: E402
 
 _TPL = os.path.join(_ORCH, "templates", "index.html")

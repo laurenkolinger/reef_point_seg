@@ -37,6 +37,8 @@ os.environ["VICARIUS_LOCK_BYPASS"] = "1"
 
 import project_manager as pm
 import app as appmod
+import _revision_client  # noqa: E402 - saves and Starts carry the revision, as the page's do
+_revision_client.install(appmod)
 
 _fail = 0
 def check(c, m):

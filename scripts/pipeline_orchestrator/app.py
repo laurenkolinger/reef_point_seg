@@ -13,6 +13,9 @@ import glob
 import time
 import shutil
 import threading
+import ast
+import hashlib
+import functools
 import traceback
 from datetime import datetime, timezone, timedelta
 from urllib.parse import unquote, urlencode
@@ -309,6 +312,42 @@ def _training_source_of(state):
     return _TRAINING_SOURCE_LABELS.get(ptype, "training source"), str(block.get("name") or "")
 
 
+_project_change = threading.RLock()
+
+
+def _serialized(view):
+    """Keep a project switch out of a config write or checked launch."""
+    @functools.wraps(view)
+    def guarded(*args, **kwargs):
+        with _project_change:
+            return view(*args, **kwargs)
+    return guarded
+
+
+def _config_revision(state):
+    identity = [state.get("id"), state.get("project_dir"),
+                {k: v.get("config") for k, v in state["steps"].items()}]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _selection_problem():
+    """Check a historical selection without re-running the image chooser."""
+    step = current_project["steps"]["3"]
+    codes = pm.species_from_config(step["config"].get("target_species", ""))
+    if not codes:
+        return "No saved target labels. Choose images before opening the annotator."
+    path = os.path.join(step["dir"], "config_snapshot.txt")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                row = next(line for line in f if line.startswith("species:"))
+            if set(ast.literal_eval(row.split(":", 1)[1].strip())) != set(codes):
+                return "Saved labels disagree with the selection. Check the project before annotating."
+        except (ValueError, TypeError, SyntaxError, OSError, StopIteration):
+            return "Cannot verify the selection snapshot. Check the project before annotating."
+    return None
+
+
 def _state_payload(state):
     """project.json as the SPA reads it, plus five DERIVED keys the browser
     would otherwise have to work out per project type:
@@ -331,6 +370,7 @@ def _state_payload(state):
     if not state:
         return state
     out = dict(state)
+    out["config_revision"] = _config_revision(state)
     label, name = _training_source_of(state)
     out["is_training_project"] = _is_composite_training(state)
     out["training_source_label"] = label
@@ -1433,7 +1473,8 @@ def count_annotated_frames(export_dir, include_step5=True):
         for name, entry in data.items():
             if entry.get("exported") is True:
                 exported.add(name)
-            if entry.get("reviewed") is True or entry.get("exported") is True:
+            if (entry.get("reviewed") is True or entry.get("exported") is True
+                    or any(m.get("status") in ("accepted", "rejected") for m in entry.get("masks", []))):
                 annotated.add(name)
     return {"annotated": len(annotated), "exported": len(exported)}
 
@@ -5374,6 +5415,7 @@ def create_app():
     # create path (removed 2026-08-14) used an incompatible YY-MM-DD_{name}
     # naming scheme and had no remaining caller.
     @app.route("/api/project/open", methods=["POST"])
+    @_serialized
     def project_open():
         global current_project
         data = request.get_json(force=True)
@@ -5409,6 +5451,7 @@ def create_app():
         return jsonify({"loaded": True, "state": _state_payload(current_project)})
 
     @app.route("/api/project/config/<int:step>", methods=["PUT"])
+    @_serialized
     def project_config(step):
         if current_project is None:
             return jsonify({"error": "No project loaded"}), 400
@@ -5416,11 +5459,44 @@ def create_app():
         s = str(step)
         if s not in current_project["steps"]:
             return jsonify({"error": f"Invalid step {step}"}), 400
+        if not isinstance(data, dict):
+            return jsonify(error="Expected a configuration object."), 400
+        expected = data.pop("_revision", None)
+        if not expected or expected != _config_revision(current_project):
+            return jsonify(error="Project or settings changed. Reopen this project before saving."), 409
+        if step in ANNOTATION_ANCHOR_STEPS:
+            blocked = step3_block_message(_step4test_export_dir(), step_ref(step),
+                RUN_CONSEQUENCE_IMAGES if step == 3 else RUN_CONSEQUENCE_POINTS)
+            if blocked:
+                return jsonify(error=blocked), 409
+        if step == 3 and "target_species" in data:
+            raw = data["target_species"]
+            codes = [c.strip() for c in raw.split(",")] if isinstance(raw, str) else []
+            if (not codes or not all(c and c.upper() != "REVIEW" for c in codes)
+                    or len(set(c.upper() for c in codes)) != len(codes)):
+                return jsonify(error="Choose at least one distinct, valid target label."), 400
+        if step == 6 and data.get("include_classes") is not None:
+            ids = data["include_classes"]
+            if (not isinstance(ids, list) or not ids
+                    or any(type(i) is not int or i < 0 for i in ids)
+                    or len(set(ids)) != len(ids)):
+                return jsonify(error="Select one or more training classes, or select all."), 400
+
+        def apply_config(disk):
+            if _config_revision(disk) != expected:
+                raise ValueError("Another window changed the project. Reopen it before saving.")
+            disk["steps"][s]["config"].update(data)
+            pm.refresh_auto_name(disk)
+
+        try:
+            saved = pm.update_project_file(current_project["project_dir"], apply_config)
+        except (OSError, ValueError, TypeError) as exc:
+            return jsonify(error=str(exc)), 409
         current_project["steps"][s]["config"].update(data)
-        pm.save_project(current_project)
-        # save_project may have rebuilt an auto project name (name_auto);
-        # hand the current name back so the UI can refresh the topbar.
-        return jsonify({"success": True, "name": current_project.get("name", "")})
+        current_project["name"] = saved.get("name", "")
+        current_project["updated_at"] = saved["updated_at"]
+        return jsonify(success=True, name=current_project["name"],
+                       config_revision=_config_revision(current_project))
 
     @app.route("/api/project/name-preview")
     def project_name_preview():
@@ -5457,6 +5533,7 @@ def create_app():
         return jsonify({"auto": True, "name": name})
 
     @app.route("/api/project/quit", methods=["POST"])
+    @_serialized
     def project_quit():
         global current_project
         # The request body names only one thing: confirm. Anything other
@@ -5495,6 +5572,8 @@ def create_app():
                 if not _ok:
                     vic.note(f"[orch] annotator flush failed on port {_port} "
                              f"before quit: {_reason}")
+                    return jsonify(error=f"Save and close stopped. {_reason}. Save the open annotator and retry.",
+                                   running=[{"key": _annotator_key, "label": STEP_TITLES[_annotator_key]}]), 409
         # Annotate Images (review D3) is a standalone session with no
         # project of its own: Save and Close on THIS project still reaches
         # it, because the orchestrator tracks one process table regardless
@@ -5545,9 +5624,13 @@ def create_app():
         return None
 
     @app.route("/api/step/<int:step>/run", methods=["POST"])
+    @_serialized
     def step_run(step):
         if current_project is None:
             return jsonify({"error": "No project loaded"}), 400
+        payload = request.get_json(silent=True) or {}
+        if payload.get("_revision") and payload["_revision"] != _config_revision(current_project):
+            return jsonify(error="Project changed before launch. Reopen the intended project."), 409
         if step in _COMPOSITE_REFUSED_STEPS:
             refused = _refuse_for_composite()
             if refused is not None:
@@ -6297,6 +6380,12 @@ def create_app():
                    warnings=[], dropped=[],
                    message="Launching routing sub-app (placePoints)...")
         cmd = [py, pp_entry, "--port", str(pp_port)]
+        # A frozen table/CPC selection never needs a letter detector.
+        with open(selected_frames, encoding="utf-8-sig", newline="") as f:
+            routes = {row.get("route") for row in csv.DictReader(f)}
+        if routes and routes <= {"table", "cpc"}:
+            cmd.append("--no-gpu")
+            routing_env["CUDA_VISIBLE_DEVICES"] = ""
 
         # No live driver thread got us here (the in-flight guard above returns
         # first), so any routing stage still holding this slot is STRANDED - a
@@ -6893,6 +6982,10 @@ def create_app():
             batch_int = int(batch_preview)
         except (TypeError, ValueError):
             batch_int = -1
+        if "," in device_preview and batch_int > 0:
+            devices = [d.strip() for d in device_preview.split(",")]
+            if not all(devices) or len(set(devices)) != len(devices) or batch_int % len(devices):
+                return {"error": "Choose distinct GPUs and a batch divisible by the GPU count."}
         if "," in device_preview and batch_int < 1:
             gpu_count = len([d for d in device_preview.split(",") if d.strip()])
             suggested = max(2, 8 * gpu_count)
@@ -7055,6 +7148,8 @@ def create_app():
         # trains. Anything a stale saved config still carries is dropped here
         # rather than forwarded against the wrong id space.
         include_classes = None if bbox_source is not None else cfg.get("include_classes")
+        if include_classes == []:
+            return {"error": "No classes selected. Select at least one class."}
 
         # H2 (2026-08-26): the picker's ids belong to the id space of the
         # source it was loaded from (cfg.include_classes_source; a legacy
@@ -9213,6 +9308,7 @@ def create_app():
     # dedicated string routes.
     # ------------------------------------------------------------------
     @app.route("/api/step/step4test/run", methods=["POST"])
+    @_serialized
     def step4test_run():
         global step4test_cfg
         if current_project is None:
@@ -9220,6 +9316,12 @@ def create_app():
         refused = _refuse_for_composite()
         if refused is not None:
             return refused
+        supplied = (request.get_json(silent=True) or {}).get("_revision")
+        if supplied and supplied != _config_revision(current_project):
+            return jsonify(error="Project changed. Reopen the intended project."), 409
+        problem = _selection_problem()
+        if problem:
+            return jsonify(error=problem), 409
         # Capture the #panel-step4test settings (Combined Step-4+5 config). The
         # body may be empty (legacy callers) - then the launch inherits Step-5.
         body = request.get_json(silent=True) or {}

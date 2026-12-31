@@ -513,14 +513,18 @@ class StageRunner:
             if step in self.processes and self.processes[step].poll() is None:
                 return busy_result(step)
 
-        gpu_refusal = self._gpu_refusal(step, cmd, env_extra)
+        cpu_route = step == "step4test_route" and "--no-gpu" in cmd
+        gpu_refusal = None if cpu_route else self._gpu_refusal(step, cmd, env_extra)
         if gpu_refusal is not None:
             return gpu_refusal
 
         env = os.environ.copy()
         if env_extra:
             env.update(env_extra)
-        self._apply_gpu_env(step, env)
+        if cpu_route:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        else:
+            self._apply_gpu_env(step, env)
 
         self.logs[step] = deque(maxlen=_LOG_MAXLEN)
         self.log_totals[step] = 0
@@ -535,7 +539,8 @@ class StageRunner:
             text=True,
             start_new_session=True,
         )
-        self._gpu_claim_after_spawn(step, proc.pid)
+        if not cpu_route:
+            self._gpu_claim_after_spawn(step, proc.pid)
 
         with self._lock:
             self.processes[step] = proc

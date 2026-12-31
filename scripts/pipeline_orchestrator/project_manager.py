@@ -913,6 +913,14 @@ def load_project(project_dir):
                 "outputs": {},
             }
 
+    # Rebind internal stage directories on a moved/imported project. Leave
+    # external sources, historical output paths and custom stages alone.
+    for key in STEP_KEYS:
+        step = state["steps"][key]
+        step["dir"] = os.path.join(project_dir, STEP_DIRS[key])
+        step.setdefault("config", {})
+        step.setdefault("outputs", {})
+
     # Validate completed steps still have outputs
     for s in STEP_KEYS:
         step = state["steps"].get(s, {})
