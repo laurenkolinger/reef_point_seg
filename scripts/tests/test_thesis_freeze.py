@@ -24,8 +24,15 @@ folder), each turned into a release by the decisions step of A06
   (TCRMP_site_metadata, the release the temperature module pins), its
   aliases first, so one site under two codes (MRS and MSR, Meri Shoal) is
   one site in the holdout count and in the rule against a transect in two
-  splits; a code the table cannot read refuses the freeze; the freeze names
-  the table's version and hash, and verify checks them.
+  splits; a code the table cannot read, and an image name with no site
+  code, refuse the freeze;
+- the site table is read only from a release (a zip the package's release
+  list holds), a package folder is refused, and the freeze keeps its own
+  copy of the release zip and of the reader from the release's tag, so a
+  freeze made with the default (the newest release) still verifies after
+  the package's working folder moves on; verify checks both kept copies
+  and reads every site from them; an older freeze made from a folder is
+  said to be so, never reported as changed.
 
 Run: env/bin/python scripts/tests/test_thesis_freeze.py   (CUDA_VISIBLE_DEVICES="")
 """
@@ -575,6 +582,8 @@ def test_one_site_under_two_codes_is_one_site():
     check(table.get('version') == '0.1.0' and table.get('sha256') == sha(PINNED_SITES)
           and table.get('source') == PINNED_SITES and (table.get('codes_read') or {}).get('MSR') == 'MRS',
           f"the freeze names the site table it read, its version and hash: {table}")
+    kept = os.path.join(os.path.dirname(out), (table.get('kept') or {}).get('zip', 'none'))
+    check(os.path.isfile(kept) and sha(kept) == sha(PINNED_SITES), f"the freeze keeps its own copy: {table}")
     check(F.verify_freeze(out)['problems'] == [], "the freeze verifies")
 
 
@@ -611,9 +620,9 @@ def test_a_site_code_the_site_table_cannot_read_refuses_the_freeze():
     check(not os.path.exists(out), "nothing was written")
 
 
-def test_verify_checks_the_site_table_the_freeze_names():
-    """G1: the freeze names its site table by version and hash; a changed or
-    missing table, and an image whose site was edited, are named by verify."""
+def test_verify_checks_the_site_table_the_freeze_keeps():
+    """G1 and G2 (b): the freeze keeps the release zip and the reader beside it; verify
+    needs nothing outside the freeze, and names a changed kept copy or an edited site."""
     F = _tf()
     d = QT.tmpdir('a07_sitetab_')
     copy = os.path.join(d, 'TCRMP_site_metadata_v0.1.0.zip')
@@ -622,50 +631,163 @@ def test_verify_checks_the_site_table_the_freeze_names():
     out = os.path.join(QT.tmpdir('a07_sitev_out_'), 'freeze.json')
     make([pa, mc], out, site_table=copy)
     check(_load(out)['site_table']['source'] == copy and F.verify_freeze(out)['problems'] == [], "made from the copy")
-    with open(copy, 'ab') as fh:
-        fh.write(b'\0')
-    check(any('site table' in p for p in F.verify_freeze(out)['problems']), "verify names a changed site table")
     os.unlink(copy)
-    check(any('site table' in p for p in F.verify_freeze(out)['problems']), "verify names a missing site table")
+    check(F.verify_freeze(out)['problems'] == [], "verify needs nothing outside the freeze")
     refused(lambda: make([pa, mc], os.path.join(QT.tmpdir('a07_sitev_gone_'), 'f.json'), site_table=copy),
             ['site table', copy])
-    shutil.copyfile(PINNED_SITES, copy)
+    kept = _load(out)['site_table']['kept']
+    zp, rp = (os.path.join(os.path.dirname(out), kept[k]) for k in ('zip', 'reader'))
+    os.chmod(zp, 0o644)
+    with open(zp, 'ab') as fh:
+        fh.write(b'\0')
+    check(any('site table' in p and 'kept' in p for p in F.verify_freeze(out)['problems']), "a changed kept zip")
+    shutil.copyfile(PINNED_SITES, zp)
+    check(F.verify_freeze(out)['problems'] == [], "restored, it verifies")
+    os.chmod(rp, 0o644)
+    with open(rp, 'a') as fh:
+        fh.write('\n# one more line\n')
+    check(any('reader' in p for p in F.verify_freeze(out)['problems']), "N13: a changed kept reader is named")
     fz = _load(out)
     for i in fz['images']:
         if i['name'] == 'TCRMP20160301_clip_MSR_T601.jpeg':
             i['site'] = 'MSR'
     fz['freeze_sha256'] = F.content_sha(fz)
-    edited = os.path.join(QT.tmpdir('a07_sitev_edit_'), 'freeze.json')
+    edited_dir = QT.tmpdir('a07_sitev_edit_')
+    edited = os.path.join(edited_dir, 'freeze.json')
     with open(edited, 'w') as fh:
         json.dump(fz, fh)
+    os.makedirs(os.path.join(edited_dir, os.path.dirname(kept['zip'])))
+    shutil.copyfile(PINNED_SITES, os.path.join(edited_dir, kept['zip']))
+    tagged = subprocess.run(['/usr/bin/git', '-C', _clone_of_record(), 'show', 'v0.1.0:tcrmp_site_metadata/reader.py'],
+                            check=True, capture_output=True, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout
+    with open(os.path.join(edited_dir, kept['reader']), 'wb') as fh:
+        fh.write(tagged)
     check(any('TCRMP20160301_clip_MSR_T601.jpeg' in p and 'site' in p for p in F.verify_freeze(edited)['problems']),
           f"verify names an image whose site was edited: {F.verify_freeze(edited)['problems']}")
-    folder = QT.tmpdir('a07_sitev_folder_')
+    fz['site_table']['codes_read']['MSR'] = 'MSR'
+    for i in fz['images']:
+        if i['name'] == 'TCRMP20160301_clip_MSR_T601.jpeg':
+            i['site'] = 'MSR'
+    fz['freeze_sha256'] = F.content_sha(fz)
+    os.chmod(edited, 0o644)
+    with open(edited, 'w') as fh:
+        json.dump(fz, fh)
+    check(any('MSR' in p and 'MRS' in p for p in F.verify_freeze(edited)['problems']),
+          f"verify reads every code again from the kept table: {F.verify_freeze(edited)['problems']}")
+
+
+def _clone_of_record():
+    root = RSH._read_settings(RSH.settings_file())['paths']['vicarius_root']
+    return os.path.join(root, 'modules', 'tcrmp_site_metadata', 'github_repo')
+
+
+def test_a_package_folder_is_refused_in_the_freezes_own_words():
+    """G2 (a): a freeze reads only a release; a folder is refused, naming what to do."""
     import zipfile
+    folder = QT.tmpdir('a07_sitev_folder_')
     with zipfile.ZipFile(PINNED_SITES) as z:
         for n in z.namelist():
             if n.count('/') == 1 and not n.endswith('/'):
                 with open(os.path.join(folder, n.split('/', 1)[1]), 'wb') as fh:
                     fh.write(z.read(n))
-    out2 = os.path.join(QT.tmpdir('a07_sitev_out2_'), 'freeze.json')
-    make([pa, mc], out2, site_table=folder)
-    t = _load(out2)['site_table']
-    check(t['version'] == '0.1.0' and t['form'] == 'folder' and F.verify_freeze(out2)['problems'] == [],
-          f"an extracted package folder serves the same: {t}")
+    root, (pa, mc) = two_releases('a07_sitef_')
+    out = os.path.join(QT.tmpdir('a07_sitef_out_'), 'freeze.json')
+    msg = refused(lambda: make([pa, mc], out, site_table=folder), ['folder', 'release zip', 'Nothing was frozen'])
+    check('--' not in msg and '.py' not in msg, f"no command in the refusal: {msg}")
+    check(not os.path.exists(out), "nothing was written")
+
+
+def test_a_freeze_made_by_default_stays_verifiable_when_the_package_moves_on():
+    """G2: with nothing named the freeze reads the newest release, built by the package into
+    VEGA's data folder, and keeps it; the clone of record moving to a new VERSION, and the
+    built release going away, leave the freeze verifiable."""
+    import test_site_table as STT
+    F = _tf()
+    path, clone, home = STT.stand_in_platform('a07_default_')
+    saved = {k: os.environ.get(k) for k in (SITE_ENV, RSH.CONFIG_ENV)}
+    os.environ.pop(SITE_ENV, None)
+    os.environ[RSH.CONFIG_ENV] = path
+    try:
+        root, (pa, mc) = two_releases('a07_default_r_', pa_frames=MERI)
+        out = os.path.join(QT.tmpdir('a07_default_out_'), 'freeze.json')
+        make([pa, mc], out)
+        t = _load(out)['site_table']
+        row = STT.ledger_row(clone, '0.1.1')
+        check(t['form'] == 'release zip' and t['version'] == '0.1.1' and t['sha256'] == row['zip_sha256'],
+              f"the newest release of the release list: {t}")
+        check(F.verify_freeze(out)['problems'] == [], "it verifies")
+        with open(os.path.join(clone, 'VERSION'), 'w') as fh:
+            fh.write('0.1.2\n')
+        STT.git(clone, 'commit', '--quiet', '-am', 'stand-in: the package moves on')
+        built = os.path.join(home, 'site_table_releases', row['zip_file'])
+        os.chmod(built, 0o644)
+        os.unlink(built)
+        problems = F.verify_freeze(out)['problems']
+        check(problems == [], f"the freeze still verifies after the package moved on: {problems}")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_an_older_freeze_made_from_a_folder_says_so_plainly():
+    """G2: a schema 3 freeze made from a package folder cannot be re-verified against a
+    release; verify says so and never reports the table as changed."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_old_')
+    out = os.path.join(QT.tmpdir('a07_old_out_'), 'freeze.json')
+    make([pa, mc], out)
+    fz = _load(out)
+    folder = QT.tmpdir('a07_old_folder_')
+    fz['schema_version'] = 3
+    fz['site_table'] = {'source': folder, 'form': 'folder', 'version': '0.1.0', 'sha256': '0' * 64,
+                        'reader': os.path.join(folder, 'tcrmp_site_metadata', 'reader.py'), 'reader_sha256': '1' * 64,
+                        'codes_read': fz['site_table']['codes_read']}
+    fz['freeze_sha256'] = F.content_sha(fz)
+    old = os.path.join(QT.tmpdir('a07_old_file_'), 'freeze.json')
+    with open(old, 'w') as fh:
+        json.dump(fz, fh)
+    problems = F.verify_freeze(old)['problems']
+    check(any('folder' in p and 'cannot be re-verified against a release' in p for p in problems)
+          and not any('changed' in p for p in problems), f"said plainly, never a false change: {problems}")
+
+
+def test_an_image_name_with_no_site_code_refuses_the_freeze():
+    """N12: an image whose name carries no site code cannot be shown to sit in one split."""
+    frames = dict(PA_FRAMES)
+    frames['N9.jpg'] = _pos('PA')
+    root, (pa, mc) = two_releases('a07_nocode_', pa_frames=frames)
+    out = os.path.join(QT.tmpdir('a07_nocode_out_'), 'freeze.json')
+    msg = refused(lambda: make([pa, mc], out), ['N9.jpg', 'no site code', 'nothing was frozen'])
+    check('--' not in msg and '.py' not in msg, f"no command in the refusal: {msg}")
+    check(not os.path.exists(out), "nothing was written")
+
+
+def test_the_pins_sentence_writes_every_count_with_separators():
+    """N16: the counts of the pins sentence carry their separators."""
+    F = _tf()
+    table = F.ST.load(PINNED_SITES)
+    images = [{'split': 'train', 'site': 'CRB'}, {'split': 'valid', 'site': 'MRS'}]
+    split = {'manifest': '/stand/in/split_manifest.json', 'pinned': 1234, 'pins_not_frozen': ['x'] * 1001}
+    st = F.holdout(images, split, table, {'CRB': 'CRB', 'MRS': 'MRS'})['statement']
+    check('pins 1,234 of the images' in st and '1,001 pins name no frozen image' in st, st)
 
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
             run(fn)
-    for t in QT._TMP:
+    stt = sys.modules.get('test_site_table')
+    for t in QT._TMP + (stt._TMP if stt else []):
         for r, dirs, files in os.walk(t):
             for n in dirs + files:
                 p = os.path.join(r, n)
                 if not os.path.islink(p):
                     os.chmod(p, 0o755 if os.path.isdir(p) else 0o644)
         shutil.rmtree(t, ignore_errors=True)
-    left = [t for t in QT._TMP if os.path.exists(t)]
+    left = [t for t in QT._TMP + (stt._TMP if stt else []) if os.path.exists(t)]
     print("fixtures removed" if not left else f"fixtures NOT removed: {left}")
     ok = sum(1 for _, p, _ in _R if p)
     for n, p, det in _R:

@@ -1,25 +1,41 @@
-"""scripts/site_table.py: the TCRMP site package, read for VEGA.
+"""scripts/site_table.py: the TCRMP site package, read for VEGA from its releases only.
 
-Covers, against the TCRMP_site_metadata 0.1.0 release the temperature module
-pins (read only) and stand-in copies of it in a temporary folder:
-- where the package is found: VEGA_SITE_METADATA first, then
-  paths.site_metadata of the settings, then the clone of record in the
-  platform tree; a relative value is refused;
-- a release zip and an extracted folder read the same, each with its form,
-  version and hash; a zip without the tables, a missing package and a
-  package that does not hold together are refused in one sentence;
+Covers, against the package's clone of record and the TCRMP_site_metadata
+0.1.0 release the temperature module pins (both read only), and stand-in
+platform trees in a temporary folder whose clone of record is a git clone of
+the real package (its tags and its release list RELEASES.csv):
+- where the release is named: VEGA_SITE_METADATA first, then
+  paths.site_metadata of the settings, else nothing named (the default);
+  a relative value is refused;
+- only a release zip whose sha256 is a row of the clone of record's release
+  list is read; a package folder is refused before any of its code runs; a
+  zip with the same tables in other bytes is refused as no release;
+- the zip is read once: its hash and its tables come from the same bytes;
+- the reader is the package's own, taken from the release's tag in the
+  clone of record, and recorded with its hash;
+- the default is the newest release of the release list, built by the
+  package's own zip command into VEGA's data folder only when that folder
+  does not already hold it; nothing is written into the clone; a file of
+  that name with other bytes is refused and left as it is;
+- an oversized zip, and a listed release whose table member is oversized,
+  are refused without being read whole;
+- keep writes read-only copies of the zip and the reader into a folder,
+  reuses equal copies and refuses a different file under the same name;
+- load_kept reads the kept copies after checking both hashes, and names a
+  changed copy before any of its code runs;
 - a site code resolves to itself, an alias to its site (MSR to MRS, Meri
   Shoal), and a code the table does not hold raises naming it; every site
-  is written with its name;
-- code_in_name reads the code before the T number and nothing else;
-- verify_record holds for an untouched package and names a changed or a
-  missing one.
+  is written with its name; code_in_name reads the code before the T number.
 
 Run: env/bin/python scripts/tests/test_site_table.py   (CUDA_VISIBLE_DEVICES="")
 """
+import builtins
 import hashlib
+import io
 import os
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -39,7 +55,12 @@ _TMP = []
 ROOT = RSH._read_settings(RSH.settings_file())['paths']['vicarius_root']
 PINNED = os.path.join(ROOT, 'modules', 'tcrmp_temperature', 'github_repo', 'seed', 'reference',
                       'TCRMP_site_metadata_v0.1.0.zip')
-SETTINGS_TEXT = "paths:\n  vicarius_root: {root}\n  site_metadata: '{site}'\n"
+REAL_CLONE = os.path.join(ROOT, 'modules', 'tcrmp_site_metadata', 'github_repo')
+SETTINGS_TEXT = ("vicarius:\n  module_name: reef_point_seg\npaths:\n  vicarius_root: {root}\n"
+                 "  decisions_releases_dir: '{home}'\n  site_metadata: '{site}'\n")
+GIT = '/usr/bin/git'
+GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_AUTHOR_NAME='LO', GIT_AUTHOR_EMAIL='lo@example.invalid',
+               GIT_COMMITTER_NAME='LO', GIT_COMMITTER_EMAIL='lo@example.invalid')
 
 
 def check(c, m):
@@ -63,11 +84,37 @@ def tmpdir(prefix):
     return d
 
 
-def settings(site='', root=ROOT):
+def settings(site='', root=ROOT, home=None):
     path = os.path.join(tmpdir('st_settings_'), 'pipeline.yaml')
     with open(path, 'w') as fh:
-        fh.write(SETTINGS_TEXT.format(root=root, site=site))
+        fh.write(SETTINGS_TEXT.format(root=root, site=site, home=home or tmpdir('st_home_')))
     return path
+
+
+def stand_in_platform(prefix='st_platform_'):
+    """A platform tree whose clone of record is a git clone of the real package, a data
+    home, and a settings file naming both with the site setting blank.
+
+    Returns (settings path, clone folder, data home).
+    """
+    tree = tmpdir(prefix)
+    clone = os.path.join(tree, 'modules', 'tcrmp_site_metadata', 'github_repo')
+    subprocess.run([GIT, 'clone', '--quiet', '--no-hardlinks', REAL_CLONE, clone], check=True, env=GIT_ENV,
+                   capture_output=True)
+    home = os.path.join(tree, 'data_home')
+    os.makedirs(home)
+    return settings(root=tree, home=home), clone, home
+
+
+def git(clone, *args):
+    return subprocess.run([GIT, '-C', clone, *args], check=True, env=GIT_ENV, capture_output=True,
+                          text=True).stdout
+
+
+def ledger_row(clone, version):
+    import csv
+    with open(os.path.join(clone, 'RELEASES.csv'), newline='') as fh:
+        return next(r for r in csv.DictReader(fh) if r['version'] == version)
 
 
 def refused(fn, words):
@@ -95,33 +142,151 @@ def sha(path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-def test_where_the_package_is_found():
+def test_where_the_release_is_named():
     os.environ.pop(ST.ENV_KEY, None)
-    clone = os.path.join(ROOT, 'modules', 'tcrmp_site_metadata', 'github_repo')
-    check(str(ST.package_path(settings())) == clone, f"blank: the clone of record: {ST.package_path(settings())}")
-    check(str(ST.package_path(settings(PINNED))) == PINNED, "the setting wins over the clone")
+    check(ST.named_source(settings()) is None, f"blank: nothing named, so the default: {ST.named_source(settings())}")
+    check(str(ST.named_source(settings(PINNED))) == PINNED, "the setting names a release")
     os.environ[ST.ENV_KEY] = PINNED
     try:
-        check(str(ST.package_path(settings('/somewhere/else.zip'))) == PINNED, "the variable wins over the setting")
+        check(str(ST.named_source(settings('/somewhere/else.zip'))) == PINNED, "the variable wins over the setting")
         os.environ[ST.ENV_KEY] = 'relative/site.zip'
-        refused(lambda: ST.package_path(settings()), [ST.ENV_KEY, 'full path'])
+        refused(lambda: ST.named_source(settings()), [ST.ENV_KEY, 'full path'])
     finally:
         os.environ.pop(ST.ENV_KEY, None)
-    refused(lambda: ST.package_path(settings('relative/site.zip')), ['site_metadata'])
-    refused(lambda: ST.package_path(settings(root="''")), ['platform tree'])
+    refused(lambda: ST.named_source(settings('relative/site.zip')), ['site_metadata'])
+    refused(lambda: ST.load(PINNED, settings(root="''")), ['platform tree'])
 
 
-def test_a_release_zip_and_its_folder_read_the_same():
-    z = ST.load(PINNED, settings())
-    check(z.form == ST.FORM_ZIP and z.version == '0.1.0' and z.sha256 == sha(PINNED), f"the zip: {z.record()}")
+def test_a_folder_is_refused_before_any_of_its_code_runs():
+    """G2 (a) and N14: a package folder is never read, and its own reader never runs."""
     folder = extracted('st_folder_')
-    f = ST.load(folder, settings())
-    check(f.form == ST.FORM_FOLDER and f.version == '0.1.0' and len(f.sha256) == 64, f"the folder: {f.record()}")
-    for code in ('CRB', 'MRS', 'MSR', 'GKT', 'BID'):
-        check(z.resolve(code) == f.resolve(code), f"{code} reads the same both ways")
-    rec = z.record()
-    check(set(rec) == {'source', 'form', 'version', 'sha256', 'reader', 'reader_sha256'}
-          and rec['reader'].endswith(os.path.join('tcrmp_site_metadata', 'reader.py')), f"the record: {rec}")
+    os.makedirs(os.path.join(folder, 'tcrmp_site_metadata'))
+    marker = os.path.join(tmpdir('st_marker_'), 'ran')
+    with open(os.path.join(folder, 'tcrmp_site_metadata', 'reader.py'), 'w') as fh:
+        fh.write(f"open({marker!r}, 'w').write('the folder reader ran')\n")
+    refused(lambda: ST.load(folder, settings()), ['folder', 'release zip', 'RELEASES.csv'])
+    check(not os.path.exists(marker), "the folder's own reader did not run")
+
+
+def test_only_a_zip_the_release_list_holds_is_read():
+    """G2 (a): the same tables in other bytes are no release."""
+    t = ST.load(PINNED, settings())
+    check(t.form == ST.FORM_ZIP and t.version == '0.1.0' and t.sha256 == sha(PINNED)
+          and t.sha256 == ledger_row(REAL_CLONE, '0.1.0')['zip_sha256'], f"the pinned release: {t.record()}")
+    other = os.path.join(tmpdir('st_rezip_'), 'TCRMP_site_metadata_v0.1.0.zip')
+    with zipfile.ZipFile(PINNED) as src, zipfile.ZipFile(other, 'w', compression=zipfile.ZIP_DEFLATED) as dst:
+        for n in src.namelist():
+            dst.writestr(n, src.read(n))
+    refused(lambda: ST.load(other, settings()), ['not a release', sha(other), 'RELEASES.csv'])
+
+
+def test_the_zip_is_hashed_and_read_from_one_read():
+    """G2 (d) and N15: the hash and the tables come from one read of the zip's bytes."""
+    copy = os.path.join(tmpdir('st_once_'), 'TCRMP_site_metadata_v0.1.0.zip')
+    shutil.copyfile(PINNED, copy)
+    opened = []
+    real_b, real_io = builtins.open, io.open
+
+    def counting(file, *a, **k):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == copy:
+            opened.append(a[0] if a else k.get('mode', 'r'))
+        return real_b(file, *a, **k)
+    builtins.open, io.open = counting, counting
+    try:
+        ST._CACHE.clear()
+        ST.load(copy, settings())
+    finally:
+        builtins.open, io.open = real_b, real_io
+    check(len(opened) == 1, f"the zip is opened once, for both its hash and its tables: {opened}")
+
+
+def test_the_reader_comes_from_the_releases_own_tag():
+    """G2 (d): the reader is the package's own, from the release's tag in the clone of record."""
+    t = ST.load(PINNED, settings())
+    tagged = subprocess.run([GIT, '-C', REAL_CLONE, 'show', 'v0.1.0:tcrmp_site_metadata/reader.py'], check=True,
+                            capture_output=True, env=GIT_ENV).stdout
+    rec = t.record()
+    check(rec['reader_sha256'] == hashlib.sha256(tagged).hexdigest() and 'v0.1.0' in rec['reader'],
+          f"the reader of tag v0.1.0 and its hash: {rec}")
+    check({'source', 'form', 'version', 'sha256', 'zip_file', 'release_list', 'reader', 'reader_sha256'} <= set(rec),
+          f"the record names the release and the reader: {rec}")
+
+
+def test_the_default_is_the_newest_release_built_by_the_package():
+    """G2 (c): with nothing named, the newest release of the release list, built once by
+    the package's own zip command into VEGA's data folder; the clone is left as it was."""
+    os.environ.pop(ST.ENV_KEY, None)
+    path, clone, home = stand_in_platform()
+    before = git(clone, 'status', '--porcelain', '--ignored')
+    t = ST.load(None, path)
+    row = ledger_row(clone, '0.1.1')
+    built = os.path.join(home, ST.DEFAULT_FOLDER, row['zip_file'])
+    check(t.version == '0.1.1' and t.sha256 == row['zip_sha256'] and t.source == built and os.path.isfile(built)
+          and sha(built) == row['zip_sha256'], f"the newest release, built into the data folder: {t.record()}")
+    check(git(clone, 'status', '--porcelain', '--ignored') == before, "nothing was written into the clone")
+    stamp = os.stat(built).st_mtime_ns, os.stat(built).st_ino
+    ST._CACHE.clear()
+    ST.load(None, path)
+    check((os.stat(built).st_mtime_ns, os.stat(built).st_ino) == stamp, "a release already there is not built again")
+    os.chmod(built, 0o644)
+    with open(built, 'ab') as fh:
+        fh.write(b'\0')
+    ST._CACHE.clear()
+    refused(lambda: ST.load(None, path), [built, 'not the release', '0.1.1'])
+    check(os.path.getsize(built) == int(row['zip_bytes']) + 1, "the file of other bytes is left as it is")
+
+
+def test_oversized_zips_and_members_are_refused():
+    """N16: a file larger than a release, and a listed release whose table member is
+    larger than a site table, are refused without being read whole."""
+    path, clone, home = stand_in_platform('st_big_')
+    big = os.path.join(tmpdir('st_bigzip_'), 'TCRMP_site_metadata_v9.9.9.zip')
+    with open(big, 'wb') as fh:
+        fh.truncate(ST.MAX_ZIP_BYTES + 1)
+    refused(lambda: ST.load(big, path), ['bytes', 'larger than a release'])
+    bomb = os.path.join(tmpdir('st_bomb_'), 'TCRMP_site_metadata_v0.9.9.zip')
+    with zipfile.ZipFile(PINNED) as src, zipfile.ZipFile(bomb, 'w', compression=zipfile.ZIP_DEFLATED) as dst:
+        for n in src.namelist():
+            dst.writestr(n, b'0' * (ST.MAX_ZIP_MEMBER_BYTES + 1) if n.endswith('/sites.csv') else src.read(n))
+    with open(os.path.join(clone, 'RELEASES.csv'), 'a') as fh:
+        fh.write(f"0.9.9,2026-12-31T00:00:00-04:00,LO,patch,,{os.path.basename(bomb)},{sha(bomb)},"
+                 f"{os.path.getsize(bomb)},57,1,,,,\n")
+    git(clone, 'tag', 'v0.9.9', 'v0.1.1')
+    refused(lambda: ST.load(bomb, path), ['sites.csv', 'more than a site table holds'])
+
+
+def test_keep_and_load_kept():
+    """G2 (b) and N13: the kept copies are read only, reused when equal, refused when a
+    different file holds the name; a changed copy is named before its code runs."""
+    t = ST.load(PINNED, settings())
+    d = tmpdir('st_keep_')
+    kept, made = ST.keep(t, d)
+    zp, rp = os.path.join(d, kept['zip']), os.path.join(d, kept['reader'])
+    check(sha(zp) == t.sha256 and sha(rp) == t.reader_sha256 and sorted(made) == sorted([zp, rp]),
+          f"both copies written: {kept} {made}")
+    check(not os.stat(zp).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH), "the kept zip is read only")
+    again, made2 = ST.keep(t, d)
+    check(again == kept and made2 == [], "equal copies are reused")
+    rec = {**t.record(), 'kept': kept}
+    table, problems = ST.load_kept(rec, d)
+    check(problems == [] and table.resolve('MSR') == 'MRS', f"the kept copies read: {problems}")
+    marker = os.path.join(tmpdir('st_kmarker_'), 'ran')
+    os.chmod(rp, 0o644)
+    with open(rp, 'a') as fh:
+        fh.write(f"\nopen({marker!r}, 'w').write('ran')\n")
+    ST._CACHE.clear()
+    table, problems = ST.load_kept(rec, d)
+    check(table is None and any('reader' in p and 'kept' in p for p in problems) and not os.path.exists(marker),
+          f"a changed kept reader is named and never runs: {problems}")
+    refused(lambda: ST.keep(t, d), [rp, 'other bytes'])
+    os.chmod(zp, 0o644)
+    with open(zp, 'ab') as fh:
+        fh.write(b'\0')
+    table, problems = ST.load_kept(rec, d)
+    check(table is None and any('0.1.0' in p and 'kept' in p for p in problems), f"a changed kept zip: {problems}")
+    os.unlink(zp)
+    table, problems = ST.load_kept(rec, d)
+    check(table is None and any('missing' in p for p in problems), f"a missing kept zip: {problems}")
 
 
 def test_codes_resolve_with_their_aliases_and_carry_names():
@@ -141,37 +306,15 @@ def test_code_in_name():
         check(ST.code_in_name(name) == want, f"{name!r}: {ST.code_in_name(name)!r}, not {want!r}")
 
 
-def test_bad_packages_are_refused_in_one_sentence():
+def test_bad_releases_are_refused_in_one_sentence():
     gone = os.path.join(tmpdir('st_gone_'), 'TCRMP_site_metadata_v9.9.9.zip')
     refused(lambda: ST.load(gone, settings()), ['missing', gone])
-    empty = os.path.join(tmpdir('st_empty_'), 'empty.zip')
-    with zipfile.ZipFile(empty, 'w') as z:
-        z.writestr('TCRMP_site_metadata/README.md', 'nothing here')
-    refused(lambda: ST.load(empty, settings()), ['VERSION', 'not a release'])
     junk = os.path.join(tmpdir('st_junk_'), 'junk.zip')
     with open(junk, 'wb') as fh:
         fh.write(b'not a zip at all')
-    refused(lambda: ST.load(junk, settings()), ['cannot be read'])
-    broken = extracted('st_broken_')
-    with open(os.path.join(broken, 'code_aliases.csv'), 'a') as fh:
-        fh.write('MSR,short_code,NOSUCH,,,\n')
-    refused(lambda: ST.load(broken, settings()), ['does not hold together'])
-    no_reader = os.path.join(tmpdir('st_noreader_'), 'platform')
-    refused(lambda: ST.load(PINNED, settings(root=no_reader)), ['reader', 'missing'])
-
-
-def test_verify_record_names_a_changed_or_missing_package():
-    d = tmpdir('st_verify_')
-    copy = os.path.join(d, 'TCRMP_site_metadata_v0.1.0.zip')
-    shutil.copyfile(PINNED, copy)
-    rec = ST.load(copy, settings()).record()
-    check(ST.verify_record(rec) == [], "an untouched package holds")
-    with open(copy, 'ab') as fh:
-        fh.write(b'\0')
-    check(any('changed' in p and '0.1.0' in p for p in ST.verify_record(rec)), "a changed package is named")
-    os.unlink(copy)
-    check(any('missing' in p for p in ST.verify_record(rec)), "a missing package is named")
-    check(ST.verify_record({}) and ST.verify_record(None), "a freeze naming no table is named")
+    refused(lambda: ST.load(junk, settings()), ['not a release'])
+    no_clone = os.path.join(tmpdir('st_noclone_'), 'platform')
+    refused(lambda: ST.load(PINNED, settings(root=no_clone)), ['RELEASES.csv', 'missing'])
 
 
 if __name__ == "__main__":
@@ -179,6 +322,11 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             run(fn)
     for t in _TMP:
+        for r, dirs, files in os.walk(t):
+            for n in dirs + files:
+                p = os.path.join(r, n)
+                if not os.path.islink(p):
+                    os.chmod(p, 0o755 if os.path.isdir(p) else 0o644)
         shutil.rmtree(t, ignore_errors=True)
     left = [t for t in _TMP if os.path.exists(t)]
     print("fixtures removed" if not left else f"fixtures NOT removed: {left}")
@@ -187,4 +335,4 @@ if __name__ == "__main__":
         if not p:
             print(f"\n--- {n}\n{det}")
     print(f"{ok}/{len(_R)} passed")
-    sys.exit(0 if ok == len(_R) else 1)
+    sys.exit(0 if ok == len(_R) and not left else 1)
