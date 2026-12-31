@@ -291,6 +291,18 @@ def main():
     check(N.labels_confirmed_absent(frame(masks='x'), ['PA']) is False, "unreadable: False")
     check(N.labels_confirmed_absent('x', ['PA']) is False, "not a record: False")
 
+    section("left-out wording names the thing counted")
+    two = {N.UNANSWERED: 2, N.PENDING: 1}
+    check(N.left_out_heading(two) == "3 frames left out, not exported as negatives:", "frames by default")
+    try:
+        check(N.left_out_heading(two, noun='image') == "3 images left out, not exported as negatives:",
+              "a training set counts images")
+        check(N.left_out_heading({N.PENDING: 1}, noun='image') == "1 image left out, not exported as negatives:",
+              "one image in the singular")
+        check(N.left_out_sentence(two, noun='image').startswith("3 images left out"), "the sentence takes the noun too")
+    except TypeError as exc:
+        check(False, f"the left-out heading takes the noun of the thing counted ({exc})")
+
     section("export_status: the state of a frame for an export of a label set (A04-1, A04-3)")
     es = getattr(N, 'export_status', None)
     check(callable(es), "the rule module names a frame's state for an export of a label set")

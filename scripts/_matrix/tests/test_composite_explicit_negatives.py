@@ -158,10 +158,12 @@ def accepted_polygon_blocks_and_open_frames_stay_out():
         readme = open(os.path.join(out2, "README.md")).read()
         check("skipped" not in readme.split("## Counts")[1].split("##")[0],
               "the README counts use one term, left out")
-        check("3 images left out" in readme or "3 frames left out" in readme,
-              "the README names the three images left out in one line")
-        check(res2.get("left_out_heading", "").startswith("3 ") and len(res2.get("left_out_lines") or []) == 2,
-              f"the build answer carries the heading and one line per reason for the page: {res2.get('left_out_lines')}")
+        check("3 images left out" in readme and "frames left out" not in readme,
+              "the README names the three images left out in one line, in the training set's own word")
+        check(res2.get("left_out_heading", "") == "3 images left out, not exported as negatives:"
+              and len(res2.get("left_out_lines") or []) == 2,
+              f"the build answer carries the heading and one line per reason for the page: "
+              f"{res2.get('left_out_heading')!r} {res2.get('left_out_lines')}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -175,6 +177,11 @@ def page_says_left_out():
           "the negatives tooltip says what counts as a confirmed negative")
     check("j.left_out_heading" in js and "j.left_out_lines" in js and "skipped (pending review only)" not in js,
           "the result line shows the left-out heading and lines in place of the skipped line")
+    check("'class': 'mx-cell-dim left-out'" in js, "the left-out block has its own class, so it takes a row of its own")
+    css = open(os.path.join(_HERE, "..", "static", "matrix.css"), encoding="utf-8").read()
+    check(".result .left-out" in css and "flex-basis: 100%" in css.split(".result .left-out", 1)[-1].split("}", 1)[0],
+          "the left-out block takes the full width of the result box, under the built line")
+    check("j.n_negatives === 1 ? ' negative' : ' negatives'" in js, "one negative is written in the singular")
 
 
 try:
