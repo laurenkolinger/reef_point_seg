@@ -160,8 +160,8 @@ def test_template_markers():
           "template links the shared assets with the version")
     check(tpl.count('?v={{ v }}') == 9, "nine versioned asset links (2 shared, 1 css, 3 js, 3 tour) and no literal version string")
     check('20260902-theme-unify' not in tpl, "old hand-written cache-bust gone")
-    check(re.search(r'MATRIX_ASSET_VERSION\s*=\s*"20260917-plain"', bp_src) is not None,
-          "blueprint holds the version constant")
+    check(re.search(r'MATRIX_ASSET_VERSION\s*=\s*"20261231-left-out"', bp_src) is not None,
+          "blueprint holds the version constant, bumped for the left-out count and the negatives tooltip")
     check(tpl.index('vicarius_tooltips.js') < tpl.index('matrix_cell.js') < tpl.index('matrix_stats.js') < tpl.index('matrix.js'),
           "script order: tooltips, cell, stats, matrix")
     check('role="tablist"' in tpl and 'aria-controls="mx-view-stats"' in tpl, "view tabs are a tablist")
@@ -315,7 +315,8 @@ def test_contract_routes():
     for route in ("/api/stats?status=", "/api/composites", "/api/composite'", "/api/registry/purge-test-rows"):
         check(route in stats, f"matrix_stats.js calls {route}")
     for key in ("by_year", "by_site", "images_by_year", "images_by_site", "reviewers",
-                "unknown_project_rows", "test_residue_rows", "n_negatives", "skipped_review_only"):
+                "unknown_project_rows", "test_residue_rows", "n_negatives", "left_out_heading",
+                "left_out_lines"):
         check(key in stats, f"matrix_stats.js reads {key}")
     check("<svg" in stats, "stats charts are inline SVG")
     check("window.confirm(" in stats, "purge sits behind a confirm")
