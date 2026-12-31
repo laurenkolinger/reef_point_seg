@@ -341,8 +341,7 @@ def _derived_outcome(masks):
 
 def _new_image():
     """An empty per-image entry of collect()."""
-    return {"reviewed": False, "pending_review": False, "blocked_unlabeled": 0,
-            "paths": [], "by_label": {}, "records": []}
+    return {"blocked_unlabeled": 0, "paths": [], "by_label": {}, "records": []}
 
 
 def _holds_label_open(seg, label_set):
@@ -409,7 +408,7 @@ def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
     holds is absent from the result entirely (rather than exported as a
     negative). An explicit empty list matches no project.
 
-    Returns {stem: {"reviewed", "pending_review", "blocked_unlabeled",
+    Returns {stem: {"records", "blocked_unlabeled",
     "paths": [(project_id, filename, image_path_abs, width, height)],
     "by_label": {label: [candidate]}}} where a candidate is
     {project_id, name, filename, image_path, width, height, masks (raw),
@@ -432,14 +431,10 @@ def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
                 continue
             img = images.setdefault(stem, _new_image())
             img["records"].append(seg)
-            if seg.get("reviewed") is True or seg.get("exported") is True:
-                img["reviewed"] = True
             width = seg.get("image_width")
             height = seg.get("image_height")
             img["paths"].append((pid, entry["filename"], seg.get("image_path_abs") or "", width, height))
             masks = [m for m in (seg.get("masks") or []) if isinstance(m, dict)]
-            if any(_is_review_mask(m) and m.get("status") != "rejected" for m in masks):
-                img["pending_review"] = True
             accepted = [m for m in masks if m.get("status") == "accepted" and not _is_review_mask(m)]
             accepted = _filter_by_source_types(accepted, source_types)
             img["blocked_unlabeled"] += sum(1 for m in accepted if not (m.get("species") or ""))
