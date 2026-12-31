@@ -221,6 +221,34 @@ def test_the_release_list_is_read_as_committed_on_the_main_line():
     check(ST.load(bad, path).version == '0.1.9', "the working file is never read: emptied, the committed list stands")
 
 
+def test_repeated_or_malformed_rows_of_the_release_list_refuse_naming_the_row():
+    """N21 (and N19, rows checked): a release list with a repeated version, zip file or zip
+    hash, or a row that is not a release, refuses every read, naming the rows."""
+    import csv
+    with open(os.path.join(REAL_CLONE, 'RELEASES.csv'), newline='') as fh:
+        header = next(csv.reader(fh))
+    first = ledger_row(REAL_CLONE, '0.1.0')
+
+    def line(**changes):
+        row = {**first, **changes}
+        return ','.join(row[k] for k in header)
+    cases = ((line(), ['Row 4', 'repeats', 'version 0.1.0', 'row 2']),
+             (line(zip_sha256='e' * 64), ['Row 4', 'repeats', 'version 0.1.0', 'row 2']),
+             (line(version='0.1.7', zip_file='TCRMP_site_metadata_v0.1.7.zip'),
+              ['Row 4', 'repeats', 'zip_sha256', 'row 2']),
+             (line(version='0.1.7'), ['Row 4', 'repeats', 'zip_file', 'row 2']),
+             (line(version='1.0'), ['Row 4', 'not a release']),
+             (line(zip_sha256=''), ['Row 4', 'not a release']))
+    for n, (text, words) in enumerate(cases):
+        path, clone, home = stand_in_platform(f'st_n21_{n}_')
+        with open(os.path.join(clone, 'RELEASES.csv'), 'a') as fh:
+            fh.write(text + '\n')
+        git(clone, 'commit', '--quiet', '-am', 'stand-in: a bad row')
+        ST._CACHE.clear()
+        msg = refused(lambda: ST.load(PINNED, path), words + ['RELEASES.csv'])
+        check('--' not in msg and '.py' not in msg, f"no command in the refusal: {msg}")
+
+
 def test_the_zip_is_hashed_and_read_from_one_read():
     """G2 (d) and N15: the hash and the tables come from one read of the zip's bytes."""
     copy = os.path.join(tmpdir('st_once_'), 'TCRMP_site_metadata_v0.1.0.zip')
