@@ -253,6 +253,42 @@ def labels_confirmed_absent(seg, labels):
     return True
 
 
+def export_status(seg, labels):
+    """Name the state of one frame for an export that trains on `labels`.
+
+    negative_status() reads only the labels a frame has answers for. An
+    export trains on its own label set, and an empty label file says "none
+    of these labels here", so this narrows it in two ways:
+    a frame is a confirmed negative only when every label of the export
+    carries a signed absent answer (labels_confirmed_absent), and a frame
+    with an outline is held back as pending while a mask nobody decided is,
+    or could be, one of the export's labels (its outline would teach the
+    model that the undecided region is background).
+
+    Args:
+        seg: one frame record from segmentations.json.
+        labels: the export's label codes, e.g. ['PA', 'OA'].
+
+    Returns:
+        POSITIVE, CONFIRMED_NEGATIVE, SCRAPPED, or a reason in
+        LEFT_OUT_REASONS; UNANSWERED for a would-be negative when some label
+        of the export has no signed absent answer, or labels is empty.
+
+    Raises:
+        TypeError: when seg is not a dict.
+    """
+    status = negative_status(seg)
+    codes = {str(c).strip() for c in (labels or []) if str(c).strip()}
+    if status == POSITIVE:
+        open_masks = [m for m in _masks(seg) if m.get('status') != REJECTED and _undecided(m)]
+        if any(_species(m) in codes | {''} for m in open_masks):
+            return PENDING
+        return POSITIVE
+    if status == CONFIRMED_NEGATIVE and not labels_confirmed_absent(seg, sorted(codes)):
+        return UNANSWERED
+    return status
+
+
 def count_left_out(statuses):
     """Count the left-out reasons among frame states, in the fixed order.
 
