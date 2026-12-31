@@ -775,6 +775,44 @@ def test_a_freeze_refused_over_a_kept_name_leaves_no_copy_of_its_own():
           f"only the other file is left: {os.listdir(d)} {os.listdir(kept)}")
 
 
+def _rewritten_with_its_reader(out, marker):
+    """Rewrite the freeze's kept reader to write marker when it runs, and recompute both
+    hashes, so the freeze holds together; returns the freeze_sha256 it had before."""
+    F = _tf()
+    fz = _load(out)
+    cited = fz['freeze_sha256']
+    rp = os.path.join(os.path.dirname(out), fz['site_table']['kept']['reader'])
+    os.chmod(rp, 0o644)
+    with open(rp, 'a') as fh:
+        fh.write(f"\nopen({marker!r}, 'w').write('the rewritten reader ran')\n")
+    fz['site_table']['reader_sha256'] = sha(rp)
+    fz['freeze_sha256'] = F.content_sha(fz)
+    os.chmod(out, 0o644)
+    with open(out, 'w') as fh:
+        json.dump(fz, fh)
+    return cited
+
+
+def test_a_freeze_that_is_not_the_one_cited_runs_no_byte_of_its_reader():
+    """N18: a freeze rewritten with its kept reader and both hashes recomputed is named as not
+    the freeze cited, and no byte of that reader runs, in this process or through the
+    command line."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_n18_', pa_frames=MERI)
+    out = os.path.join(QT.tmpdir('a07_n18_out_'), 'freeze.json')
+    make([pa, mc], out)
+    marker = os.path.join(QT.tmpdir('a07_n18_marker_'), 'ran')
+    cited = _rewritten_with_its_reader(out, marker)
+    problems = F.verify_freeze(out, expect=cited)['problems']
+    check(not os.path.exists(marker), "the rewritten reader never ran in this process")
+    check(any('not the freeze cited' in p for p in problems), f"the mismatch is named: {problems}")
+    check(any('not read again' in p for p in problems), f"verify says the codes were not read again: {problems}")
+    r = subprocess.run([PY, '-B', SCRIPT, 'verify', '--freeze', out, '--expect', cited], capture_output=True,
+                       text=True)
+    check(r.returncode == 1 and 'not the freeze cited' in r.stdout, f"the command line names it: {r.stdout}")
+    check(not os.path.exists(marker), "the rewritten reader never ran through the command line")
+
+
 def test_an_image_name_with_no_site_code_refuses_the_freeze():
     """N12: an image whose name carries no site code cannot be shown to sit in one split."""
     frames = dict(PA_FRAMES)
