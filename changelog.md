@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-31 08:12 AST - Backups are ordered by sequence, and the listing names the record versions a removal loses (LO)
+- **The clock never decides order (`scripts/independent_backup.py`, `by_sequence`, `clock_fault`, `future_stamps`).** Every decision orders backups by the `sequence` in `BACKUP.json`; a run whose clock is behind the previous backup is written and records the fault in `clock_fault`, the log and the status; `prune` shows a folder stamped more than a day ahead as a clock fault. Rationale: one forward clock jump refused every later night until the real date caught up.
+- **The listing names lost record versions (`lost_versions`, `lost_lines`).** Under each listed backup: "older version of <path> (<size>) is lost if this backup is removed", with a warning when the newest copy is smaller or empty; the saved list carries the same lines. Image and `_external` coverage is by SHA-256 at any path. Rationale: a listed backup held the only good version of a record a later save emptied, and the list said nothing.
+- **Lock and lists (`take_lock`, `lock_holder`, `list_digest`).** A refused run names what holds the lock; an edited or copied removal list is refused by its SHA-256.
+- **Verification.** `scripts/tests/test_independent_backup.py` 248 checks; the new ones written first and seen failing (12).
+
 ## 2026-12-31 07:48 AST - Nothing removes a backup unattended; coverage is read from the files (LO)
 - **prune only lists (`scripts/independent_backup.py`, `run_prune`, `save_removal_list`).** It prints the backups that may go with exact paths and sizes and saves that list under `removal_lists/` in the status folder; `prune --run` is gone. Rationale: deleting anything is Lauren's, from a list of exact paths and sizes.
 - **remove takes paths from one saved list (`run_remove`, `read_removal_list`, `independent_backup_removal_status.json`).** It refuses a path not on the list, a list already used, a backup changed since the listing, and a backup the decision made again now would keep.

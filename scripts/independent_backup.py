@@ -72,12 +72,14 @@ one physical copy of that file: its mode and bytes belong to every name it
 has. Never chmod -R or edit a backup; remove and clean-partial remove one by
 unlinking names only, so the others keep every file as it was.
 
-Order. A run is refused, with a sentence and nothing written, when the clock
-gives a stamp that does not sort after the newest backup or unfinished copy in
-the target (a clock behind). Each backup records in BACKUP.json a sequence
-number one above the highest already recorded there; backups made before tool
-version 1.2.0 carry none and count, by name, as older than every backup that
-has one.
+Order. The clock never decides order. Each backup records in BACKUP.json a
+sequence number one above the highest already recorded in the target, and
+every decision orders backups by it; backups made before tool version 1.2.0
+carry none and count, by name, as older than every backup that has one. A run
+whose clock gives a stamp not after the previous backup's is still written;
+the fault is a sentence in BACKUP.json (clock_fault), in the log and in the
+status file. prune shows a folder stamped more than CLOCK_TOLERANCE (1 day)
+ahead of the clock as a clock fault; it blocks no later night.
 
 Removal. Nothing removes a backup unattended. prune only lists the backups
 that may go, with paths and sizes, and saves that list in the status folder;
@@ -86,9 +88,17 @@ Coverage is read from the files, never from BACKUP.json's claims: a backup's
 content is its own verified SHA256SUMS, agreeing with its SOURCES.tsv. A
 backup may go only when a newer kept backup that verifies holds every one of
 its files: an image copy (under raw/) or an _external file with the same
-SHA-256, any other file (a record people edit) at the same path. A folder
+SHA-256 (at any path), any other file (a record people edit) at the same
+path. So a removal can lose older versions of record files: the listing
+names, under each backup, every record whose version no kept backup holds,
+with its size, and warns when the newest copy is smaller or empty. A folder
 whose manifest is not the tool's own verified output covers nothing, and a
-malformed BACKUP.json is a finding in words.
+malformed BACKUP.json is a finding in words. Each list has its SHA-256 beside
+it; an edited list, or a copy under another name, is refused.
+
+Lock. Every run that writes (backup, remove, clean-partial --run) records its
+command, process and start in the lock file while it holds it; a refused run
+names that holder.
 
 Room. The free space on the target disk must cover the bytes to write (the
 files that are not hard links, plus their manifest rows and folders) and
@@ -177,13 +187,18 @@ prune          [--target DIR] [--keep-newest N] [--keep-months M]
                or whose manifest is not the tool's own (a finding); a backup
                holding a file no newer kept verified backup holds (see
                Removal); a folder whose BACKUP.json does not name this tool.
-               When sequence numbers and names disagree on the order, nothing
-               is listed. A run holding the lock refuses it.
+               Under each listed backup, every record file whose version would
+               be lost, with its size, and a warning when the newest copy is
+               smaller or empty. A folder stamped ahead of the clock is a
+               clock-fault finding. When two backups share a sequence number,
+               nothing is listed. A run holding the lock refuses it.
 remove --list LIST BACKUP [BACKUP ...]
                Removes exactly the named backups, each of which must be on
-               LIST, a list prune saved; a list serves one run (LIST.used
-               records it). Refused before anything is removed: a path not on
-               the list, a backup whose SHA256SUMS changed since the listing,
+               LIST, a list prune saved; a list serves one run
+               (removal_lists/used-<its SHA-256> records it). Refused before
+               anything is removed: a list whose SHA-256 does not match the one
+               saved beside it, a path not on the list, a backup whose
+               SHA256SUMS changed since the listing,
                and a backup the decision made now, under the keep rule the list
                records, would keep. Writes independent_backup_removal_status.json.
 
@@ -229,7 +244,7 @@ REPO_DIR = SCRIPTS_DIR.parent
 MODULE_ROOT = REPO_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-TOOL_VERSION = '1.2.0'
+TOOL_VERSION = '1.3.0'
 TOOL_PATH = 'scripts/independent_backup.py'  # written in BACKUP.json; prune removes only backups naming it
 AST = timezone(timedelta(hours=-4))  # Atlantic Standard Time, no daylight saving
 STAMP_FORMAT = '%Y%m%d-%H%M%S'
@@ -298,6 +313,10 @@ REMOVAL_STATUS_NAME = 'independent_backup_removal_status.json'
 REMOVAL_LISTS_DIR = 'removal_lists'  # inside the status folder: one file per prune listing, used by one remove run
 REMOVAL_LIST_MARKER = '# scripts/independent_backup.py removal list'
 REMOVAL_HEADER = ('path', 'bytes_in_files', 'bytes_freed', 'sums_sha256')
+REMOVAL_HASH_SUFFIX = '.sha256'  # beside each list: the list's own SHA-256, so an edited list is refused
+REMOVAL_USED_PREFIX = 'used-'  # removal_lists/used-<list sha256>: that list served its run
+CLOCK_TOLERANCE = timedelta(days=1)  # prune shows a folder stamped further ahead than this as a clock fault
+EMPTY_RECORD_MAX_BYTES = 4  # a record of this size or less ({}, [], {}\n) holds no annotations
 MANIFEST_NAMES = frozenset({'SOURCES.tsv', 'LINKS.tsv', 'BACKUP.json'})  # listed in SHA256SUMS, not data
 RUNNING_STALE_AFTER_HOURS = 6  # a whole run takes minutes; a running status older than this is stale
 MARGIN_BYTES = DEFAULT_MARGIN_GIB * GIB
@@ -843,12 +862,34 @@ def check_room(existing: Path, needed: int, margin: int) -> None:
 
 
 # ---------------------------------------------------------------- previous backup (hard links)
+def recorded_sequence(backup: Path) -> Optional[int]:
+    """The sequence number a backup's BACKUP.json records, or None (none, unreadable or not a whole number)."""
+    try:
+        meta = json.loads((backup / META_NAME).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    seq = meta.get('sequence') if isinstance(meta, dict) else None
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None
+
+
+def by_sequence(backups) -> list:
+    """Backups oldest first by their recorded sequence; those without one (made before 1.2.0) first, by name.
+
+    The clock never decides the order: a folder's name is only the time its
+    clock read.
+    """
+    def key(p):
+        seq = recorded_sequence(p)
+        return (0, 0, p.name) if seq is None else (1, seq, p.name)
+    return sorted(backups, key=key)
+
+
 def finished_backups(target: Path) -> list:
-    """The finished backup folders in target, oldest first."""
+    """The finished backup folders in target, oldest first by sequence (by_sequence)."""
     if not target.is_dir():
         return []
-    return sorted(p for p in target.iterdir() if p.is_dir() and not p.is_symlink()
-                  and STAMP_PATTERN.fullmatch(p.name) and (p / META_NAME).is_file() and (p / SUMS_NAME).is_file())
+    return by_sequence(p for p in target.iterdir() if p.is_dir() and not p.is_symlink()
+                       and STAMP_PATTERN.fullmatch(p.name) and (p / META_NAME).is_file() and (p / SUMS_NAME).is_file())
 
 
 def read_tsv(path: Path, header: tuple) -> list:
@@ -1353,6 +1394,59 @@ def open_lock(target: Path):
     return open(path, 'r') if path.is_file() and not path.is_symlink() else open(path, 'a')
 
 
+def lock_holder(target: Path) -> str:
+    """Words for what holds the target's lock, from what the holder wrote in the lock file."""
+    try:
+        text = (target / LOCK_NAME).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        text = ''
+    parts = text.split('\t')
+    if len(parts) == 3 and parts[1].isdigit() and pid_alive(int(parts[1])):
+        return f'a {parts[0]} run (process {parts[1]}, since {parts[2]})'
+    return 'another run that records nothing about itself (a prune or clean-partial listing)'
+
+
+def lock_refusal(target: Path, waits: str) -> Refused:
+    """The refusal for a lock held by another run, naming what holds it."""
+    return Refused(f'{lock_holder(target)} holds the lock {target / LOCK_NAME}; {waits} waits until it finishes.')
+
+
+def take_lock(target: Path, command: str):
+    """Take the target's lock for a run that writes, and record in it the command, process and time.
+
+    Raises Refused, naming the holder, when another run holds it. Release with release_lock.
+    """
+    lock = open(target / LOCK_NAME, 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise lock_refusal(target, command)
+    lock.truncate(0)
+    lock.write(f'{command}\t{os.getpid()}\t{now_ast().strftime(TEXT_TIME)}\n')
+    lock.flush()
+    return lock
+
+
+def release_lock(lock) -> None:
+    """Clear what take_lock recorded and release the lock."""
+    try:
+        lock.truncate(0)
+    finally:
+        lock.close()
+
+
+def take_listing_lock(target: Path, command: str):
+    """Take the target's lock for a listing, which writes nothing in the target. Raises Refused naming the holder."""
+    lock = open_lock(target)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise lock_refusal(target, command)
+    return lock
+
+
 def run_clean_partial(args) -> int:
     """The clean-partial command: list, and with --run remove, the unfinished copies this tool made in the target."""
     target = Path(args.target) if args.target else locate_target()[0]
@@ -1360,12 +1454,8 @@ def run_clean_partial(args) -> int:
     if not leftovers:
         print(f'No unfinished copies in {target}.')
         return EXIT_OK
-    lock = open_lock(target)
+    lock = take_lock(target, 'clean-partial') if args.run else take_listing_lock(target, 'clean-partial')
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Refused(f'A backup run holds {target / LOCK_NAME}; its unfinished copy is in use.')
         for row in leftovers:
             folder = target / row['name']
             if not row['marked']:
@@ -1378,7 +1468,7 @@ def run_clean_partial(args) -> int:
             remove_tree(folder)
             print(f'removed: {folder} ({size:,} bytes)' if not os.path.lexists(folder) else f'not removed: {folder}')
     finally:
-        lock.close()
+        release_lock(lock) if args.run else lock.close()
     return EXIT_OK
 
 
@@ -1436,7 +1526,7 @@ def tree_inodes(folder: Path) -> dict:
 
 # ---------------------------------------------------------------- retention
 def own_backups(target: Path) -> tuple[list, list]:
-    """(this tool's finished backups oldest first, other stamp-named folders) in target.
+    """(this tool's finished backups oldest first by sequence, other stamp-named folders) in target.
 
     A backup is this tool's when its BACKUP.json names this tool and it holds SHA256SUMS.
     """
@@ -1457,7 +1547,7 @@ def own_backups(target: Path) -> tuple[list, list]:
             ours.append(p)
         else:
             others.append(p)
-    return ours, others
+    return by_sequence(ours), others
 
 
 @dataclass(frozen=True)
@@ -1468,18 +1558,25 @@ class BackupInfo:
     writing). full: made without --project. files: {path: sha256} of its data
     files, read from its own verified manifest, or None when it does not
     verify or its manifest is not this tool's own output; why says which.
+    sizes: {path: bytes} of the same files (None when unknown).
     """
     name: str
     seq: int
     full: bool
     files: Optional[dict]
     why: str = ''
+    sizes: Optional[dict] = None
 
 
 @dataclass
 class PruneDecision:
-    """The backups to remove, why each kept backup outside the rule is kept, and the findings."""
+    """The backups that may be removed, why each kept backup outside the rule is kept, and the findings.
+
+    lost: {listed name: [(path, bytes, newest copy's backup, its bytes, other listed backups holding the same
+    version)]}, one row per record file whose version this backup holds and no kept backup does.
+    """
     remove: list = field(default_factory=list)
+    lost: dict = field(default_factory=dict)
     kept: dict = field(default_factory=dict)
     findings: list = field(default_factory=list)
     newest_verified: str = ''
@@ -1520,38 +1617,45 @@ def check_meta(meta) -> str:
     return ''
 
 
-def own_manifest(backup: Path, cache: Optional[dict]) -> tuple[Optional[dict], str]:
-    """({path: sha256} of the data files, '') when the backup verifies and its manifest is this tool's own output.
+def own_manifest(backup: Path, cache: Optional[dict]) -> tuple[Optional[dict], str, Optional[dict]]:
+    """({path: sha256}, '', {path: bytes}) of the data files when the backup verifies and its manifest is the tool's own.
 
     Own output means SHA256SUMS and SOURCES.tsv name the same data files, with
     the same hash for every plain file (a database's copy is not its source's
-    bytes). Otherwise (None, why).
+    bytes). Otherwise (None, why, None).
     """
     try:
         problems = verify_backup(backup, cache)
     except (Refused, OSError) as exc:
-        return None, f'it cannot be checked ({exc}), so it is kept and covers nothing'
+        return None, f'it cannot be checked ({exc}), so it is kept and covers nothing', None
     if problems:
-        return None, f'it does not verify ({problems[0]}), so it is kept for a person to look at and covers nothing'
+        return None, f'it does not verify ({problems[0]}), so it is kept for a person to look at and covers nothing', None
     try:
         listed_files = {os.fsdecode(rel): digest for rel, digest in parse_sums((backup / SUMS_NAME).read_bytes())
                         if os.fsdecode(rel) not in MANIFEST_NAMES}
         rows = read_tsv(backup / SOURCES_NAME, SOURCES_HEADER)
     except (BackupError, OSError) as exc:
-        return None, f'its manifest is not this tool\'s own output ({exc}), so it is kept and covers nothing'
+        return None, f'its manifest is not this tool\'s own output ({exc}), so it is kept and covers nothing', None
     sources = {r['backup_path']: r for r in rows}
     if set(sources) != set(listed_files) or any(r['kind'] == 'file' and r['sha256'] != listed_files[p]
                                                  for p, r in sources.items()):
         return None, ('its SOURCES.tsv and SHA256SUMS do not name the same files, so its manifest is not this tool\'s '
-                      'own output; it is kept and covers nothing')
-    return listed_files, ''
+                      'own output; it is kept and covers nothing'), None
+    sizes = {}
+    for rel in listed_files:
+        try:
+            sizes[rel] = os.lstat(backup / rel).st_size
+        except OSError as exc:
+            return None, f'{rel} cannot be read ({exc}), so it is kept and covers nothing', None
+    return listed_files, '', sizes
 
 
 def backup_infos(backups: list, cache: Optional[dict] = None) -> list:
     """BackupInfo for each backup folder: sequence and scope from BACKUP.json, files from its verified manifest.
 
     A backup without a recorded sequence (made before tool version 1.2.0) is
-    ordered by name before every backup that has one.
+    ordered by name before every backup that has one; a backup whose
+    BACKUP.json is malformed is ordered before both and covers nothing.
     """
     metas, bad = {}, {}
     for b in backups:
@@ -1575,8 +1679,8 @@ def backup_infos(backups: list, cache: Optional[dict] = None) -> list:
         meta = metas[b.name]
         seq = meta['sequence'] if meta.get('sequence') is not None else legacy_names.index(b.name) - len(legacy_names)
         full = meta['scope'] == 'all' if meta.get('scope') is not None else legacy_full[b.name]
-        files, why = own_manifest(b, cache)
-        out.append(BackupInfo(b.name, seq, full, files, why))
+        files, why, sizes = own_manifest(b, cache)
+        out.append(BackupInfo(b.name, seq, full, files, why, sizes))
     return out
 
 
@@ -1597,25 +1701,27 @@ def keep_by_rule(entries: list, keep_newest: int, keep_months: int) -> set:
 def decide_prune(entries: list, keep_newest: int, keep_months: int) -> PruneDecision:
     """Decide which backups may be removed. Reads nothing: every fact is in entries.
 
-    When the recorded sequence numbers and the names disagree on the order,
-    or two backups share a number, nothing may be removed (a finding).
-    Kept always: the keep rule's backups; the newest backup (by sequence) whose
-    files are known, and everything newer; every backup whose files are not
-    known (it does not verify, or its manifest is not the tool's own; a
-    finding). A backup outside the rule may go only when every one of its files
-    is held by a newer kept backup whose files are known: an image copy or an
-    _external file with the same SHA-256, any other file (a record that changes
-    as people work) at the same path. So no removal leaves an image without a
-    copy of the same bytes, or a record path without a newer verified copy.
+    Order is the recorded sequence number alone, never the name (a name is
+    only what the clock read). Two backups sharing a number make the order
+    unknown: nothing may be removed (a finding). Kept always: the keep rule's
+    backups; the newest backup (by sequence) whose files are known, and
+    everything newer; every backup whose files are not known (it does not
+    verify, or its manifest is not the tool's own; a finding). A backup
+    outside the rule may go only when newer kept backups whose files are
+    known hold every one of its files: an image copy or an _external file by
+    the same SHA-256 (at any path, since the bytes are what is kept), any
+    other file (a record that changes as people work) at the same path. So no
+    removal leaves an image without a copy of the same bytes, or a record
+    path without a newer verified copy. What a removal does lose, the older
+    versions of record files no kept backup holds, is named in lost.
     """
     ordered = sorted(entries, key=lambda e: (e.seq, e.name), reverse=True)
     decision = PruneDecision()
-    by_seq = [e.name for e in ordered if e.files is not None or e.seq >= 0]
-    if by_seq != sorted(by_seq, reverse=True) or len({e.seq for e in entries if e.seq >= 0}) < \
-            sum(1 for e in entries if e.seq >= 0):
-        decision.findings.append('the recorded sequence numbers and the names of the backups do not give the same '
-                                 'order (a clock was wrong or a folder was renamed), so nothing may be removed '
-                                 'until a person sorts it out')
+    numbered = [e.seq for e in entries if e.seq >= 0]
+    if len(set(numbered)) < len(numbered):
+        shared = sorted({n for n in numbered if numbered.count(n) > 1})
+        decision.findings.append(f'two or more backups record the same sequence number ({", ".join(map(str, shared))}),'
+                                 ' so their order is unknown and nothing may be removed until a person sorts it out')
         decision.kept = {e.name: 'the order of the backups is in doubt' for e in entries}
         decision.newest_verified = next((e.name for e in ordered if e.files is not None), '')
         return decision
@@ -1638,9 +1744,10 @@ def decide_prune(entries: list, keep_newest: int, keep_months: int) -> PruneDeci
             decision.findings.append(f'{e.name}: {e.why or "it does not verify"}')
             continue
         newer = [k for k in covering if k.seq > e.seq]
+        paths = set().union(*(k.files for k in newer)) if newer else set()
+        digests = set().union(*(k.files.values() for k in newer)) if newer else set()
         alone = sorted(path for path, digest in e.files.items()
-                       if not any(path in k.files and (k.files[path] == digest or not fixed_content(path))
-                                  for k in newer))
+                       if not (digest in digests if fixed_content(path) else path in paths))
         if alone:
             keep.add(e.name)
             covering.append(e)
@@ -1651,8 +1758,46 @@ def decide_prune(entries: list, keep_newest: int, keep_months: int) -> PruneDeci
     for e in entries:
         if e.files is None and e.why and f'{e.name}: {e.why}' not in decision.findings:
             decision.findings.append(f'{e.name}: {e.why}')
-    decision.remove.sort()
+    decision.remove.sort(key=lambda n: next(e.seq for e in entries if e.name == n))
+    decision.lost = lost_versions(entries, decision.remove)
     return decision
+
+
+def lost_versions(entries: list, remove: list) -> dict:
+    """For each backup in remove, the record versions it holds that no kept backup holds (see PruneDecision.lost)."""
+    by_name = {e.name: e for e in entries}
+    kept = sorted((e for e in entries if e.name not in remove and e.files is not None), key=lambda e: e.seq)
+    held = {(p, d) for k in kept for p, d in k.files.items()}
+    lost = {}
+    for name in remove:
+        e = by_name[name]
+        rows = []
+        for path in sorted(p for p in e.files if not fixed_content(p)):
+            if (path, e.files[path]) in held:
+                continue
+            newest = next((k for k in reversed(kept) if path in k.files), None)
+            others = [n for n in remove if n != name and by_name[n].files.get(path) == e.files[path]]
+            rows.append((path, (e.sizes or {}).get(path), newest.name if newest else '',
+                         (newest.sizes or {}).get(path) if newest else None, others))
+        if rows:
+            lost[name] = rows
+    return lost
+
+
+def lost_lines(rows: list) -> list:
+    """Plain sentences for PruneDecision.lost rows of one listed backup."""
+    lines = []
+    for path, size, newest, newest_size, others in rows:
+        size_text = f'{size:,} bytes' if size is not None else 'size unknown'
+        line = f'older version of {path} ({size_text}) is lost if this backup is removed'
+        if others:
+            line += f'; the same version is also in {", ".join(others)}, so it is lost once all of them are removed'
+        lines.append(line)
+        if newest and newest_size is not None and size is not None and newest_size < size:
+            empty = ', which is empty' if newest_size <= EMPTY_RECORD_MAX_BYTES else ''
+            lines.append(f'warning: the newest copy of {path}, in {newest}, is smaller ({newest_size:,} bytes against '
+                         f'{size:,}){empty}; this older version may be the good one')
+    return lines
 
 
 def sums_digest(backup: Path) -> str:
@@ -1686,7 +1831,11 @@ def freed_bytes(ours: list, removing: list) -> dict:
 
 
 def save_removal_list(target: Path, rows: list, keep_newest: int, keep_months: int) -> Optional[Path]:
-    """Write a removal list in the status folder; return its path, or None (said on stderr) when it cannot be written."""
+    """Write a removal list, and its SHA-256 beside it, in the status folder.
+
+    rows: (path, bytes in files, bytes freed, SHA256SUMS digest, [sentences]); each sentence is written as a
+    '# ' line under its row. Returns the list's path, or None (said on stderr) when it cannot be written.
+    """
     folder = state_dir() / REMOVAL_LISTS_DIR
     stamp = now_ast().strftime(STAMP_FORMAT)
     try:
@@ -1695,14 +1844,40 @@ def save_removal_list(target: Path, rows: list, keep_newest: int, keep_months: i
         lines = [REMOVAL_LIST_MARKER, f'# target\t{escape_text(str(target))}',
                  f'# keep rule\t{keep_newest}\t{keep_months}', f'# made\t{now_ast().strftime(TEXT_TIME)}',
                  '\t'.join(REMOVAL_HEADER)]
-        lines += ['\t'.join([escape_text(r[0]), str(r[1]), str(r[2]), r[3]]) for r in rows]
-        with open(path, 'x', encoding='utf-8') as fh:
-            fh.write('\n'.join(lines) + '\n')
+        for r in rows:
+            lines.append('\t'.join([escape_text(r[0]), str(r[1]), str(r[2]), r[3]]))
+            lines += [f'# {escape_text(sentence)}' for sentence in r[4]]
+        body = ('\n'.join(lines) + '\n').encode('utf-8')
+        with open(path, 'xb') as fh:
+            fh.write(body)
+        with open(str(path) + REMOVAL_HASH_SUFFIX, 'x', encoding='utf-8') as fh:
+            fh.write(hashlib.sha256(body).hexdigest() + '\n')
         return path
     except OSError as exc:
         print(f'The removal list cannot be saved in {folder}: {exc}; nothing can be removed from this listing.',
               file=sys.stderr)
         return None
+
+
+def list_digest(path: Path) -> str:
+    """The SHA-256 of a removal list, once it matches the one prune saved beside it. Raises Refused otherwise.
+
+    Lists sit in the status folder, outside the backups; a list whose bytes
+    changed, or a copy under another name, does not match and is refused.
+    """
+    sidecar = Path(str(path) + REMOVAL_HASH_SUFFIX)
+    try:
+        digest = hash_file(path)
+    except OSError as exc:
+        raise Refused(f'The removal list {path} cannot be read: {exc}.') from exc
+    try:
+        recorded = sidecar.read_text(encoding='utf-8').strip()
+    except OSError:
+        recorded = ''
+    if digest != recorded:
+        raise Refused(f'The removal list {path} was changed since prune saved it, or prune did not save it under this '
+                      f'name: its SHA-256 does not match {sidecar}. Nothing is removed; run prune for a new list.')
+    return digest
 
 
 def read_removal_list(path: Path) -> tuple[Path, tuple, dict]:
@@ -1719,7 +1894,7 @@ def read_removal_list(path: Path) -> tuple[Path, tuple, dict]:
     target = Path(unescape_text(lines[1].split('\t', 1)[1]))
     rows = {}
     for number, line in enumerate(lines[5:], 6):
-        if not line:
+        if not line or line.startswith('# '):
             continue
         cells = line.split('\t')
         if len(cells) != len(REMOVAL_HEADER) or not cells[1].isdigit() or not cells[2].isdigit():
@@ -1743,27 +1918,32 @@ def run_prune(args) -> int:
     if not own_backups(target)[0]:
         print(f'No backups of this tool in {target}.')
         return EXIT_OK
-    lock = open_lock(target)
+    lock = take_listing_lock(target, 'prune')
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Refused(f'A backup run holds {target / LOCK_NAME}; prune waits until it finishes.')
         ours, decision, folders = plan_removal(target, args)
         for name, why in sorted(decision.kept.items()):
             print(f'kept: {target / name}: {why}')
         removing = [folders[n] for n in decision.remove]
         freed = freed_bytes(ours, removing)
-        print(f'keep rule: the newest {args.keep_newest} and the first full backup of each of the {args.keep_months} '
-              f'most recent months, and no removal that leaves a file without a copy in a newer verified backup; '
-              f'{len(ours)} backup(s), {len(removing)} may be removed')
+        print(f'keep rule: the newest {args.keep_newest} by sequence and the first full backup of each of the '
+              f'{args.keep_months} most recent months, and no removal that leaves a file without a copy in a newer '
+              f'verified backup; {len(ours)} backup(s), {len(removing)} may be removed')
+        if removing:
+            print('Removing a listed backup loses the older versions of record files (annotations) it holds that no '
+                  'kept backup holds; each is named under it.')
         rows = []
         for backup in removing:
             size = tree_bytes(backup)
-            rows.append((str(backup), size, freed[backup.name], sums_digest(backup)))
+            sentences = lost_lines(decision.lost.get(backup.name, []))
+            rows.append((str(backup), size, freed[backup.name], sums_digest(backup), sentences))
             print(f'would remove: {backup} ({size:,} bytes in its files, {freed[backup.name]:,} bytes freed)')
+            for sentence in sentences:
+                print(f'  {sentence}')
+            if not sentences:
+                print('  every record file it holds is also in a kept backup, byte for byte')
         print(f'would free: {sum(freed.values()):,} bytes')
-        for finding in decision.findings:
+        findings = list(decision.findings) + future_stamps(ours)
+        for finding in findings:
             name, _, why = finding.partition(': ')
             print(f'finding: {target / name}: {why}' if why and STAMP_PATTERN.fullmatch(name) else f'finding: {finding}')
     finally:
@@ -1773,9 +1953,24 @@ def run_prune(args) -> int:
         if saved:
             print(f'removal list: {saved}')
             print(f'To remove some or all of them: independent_backup.py remove --list {saved} <path> [<path> ...]')
+        else:
+            return EXIT_FINDINGS
     else:
         print('Nothing may be removed; no removal list is saved.')
-    return EXIT_FINDINGS if decision.findings else EXIT_OK
+    return EXIT_FINDINGS if findings else EXIT_OK
+
+
+def future_stamps(backups: list) -> list:
+    """A clock fault finding for each backup stamped more than CLOCK_TOLERANCE after the clock now."""
+    now = now_ast()
+    out = []
+    for backup in backups:
+        stamped = datetime.strptime(backup.name, STAMP_FORMAT).replace(tzinfo=AST)
+        if stamped - now > CLOCK_TOLERANCE:
+            out.append(f'{backup.name}: clock fault: its stamp is {(stamped - now).days} day(s) after the clock reads '
+                       f'now ({now.strftime(TEXT_TIME)}), so the clock was wrong when it was written. It is ordered by '
+                       f'its sequence number {recorded_sequence(backup)}, never by its name, and blocks no later backup.')
+    return out
 
 
 def run_remove(args) -> int:
@@ -1789,21 +1984,18 @@ def run_remove(args) -> int:
     names only (remove_tree).
     """
     list_path = Path(args.list)
+    digest = list_digest(list_path)
     target, (args.keep_newest, args.keep_months), rows = read_removal_list(list_path)
     args.resolved_target = str(target)
-    used = Path(str(list_path) + '.used')
+    used = state_dir() / REMOVAL_LISTS_DIR / f'{REMOVAL_USED_PREFIX}{digest}'
     if os.path.lexists(used):
         raise Refused(f'The removal list {list_path} was used already ({used}); run prune for a new list.')
     named = list(dict.fromkeys(args.backups))
     missing = [p for p in named if p not in rows]
     if missing:
         raise Refused(f'{", ".join(missing)} is not on the removal list {list_path}; only paths on it are removed.')
-    lock = open_lock(target)
+    lock = take_lock(target, 'remove')
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Refused(f'A backup run holds {target / LOCK_NAME}; remove waits until it finishes.')
         ours, decision, folders = plan_removal(target, args)
         args.newest_verified = str(target / decision.newest_verified) if decision.newest_verified else ''
         problems = []
@@ -1820,7 +2012,8 @@ def run_remove(args) -> int:
             raise Refused('Nothing is removed: ' + '; '.join(problems) + '. Run prune for a new list.')
         try:
             with open(used, 'x', encoding='utf-8') as fh:
-                fh.write(f'used {now_ast().strftime(TEXT_TIME)} by process {os.getpid()}\n' + '\n'.join(named) + '\n')
+                fh.write(f'{list_path} used {now_ast().strftime(TEXT_TIME)} by process {os.getpid()}\n'
+                         + '\n'.join(named) + '\n')
         except FileExistsError:
             raise Refused(f'The removal list {list_path} was used already; run prune for a new list.')
         removing = [Path(p) for p in named]
@@ -1836,7 +2029,7 @@ def run_remove(args) -> int:
                 removed.append(str(folder))
         args.removed, args.findings = removed, list(decision.findings)
     finally:
-        lock.close()
+        release_lock(lock)
     return EXIT_OK if len(removed) == len(named) else EXIT_FINDINGS
 
 
@@ -2049,44 +2242,36 @@ def target_in_argv(argv: list) -> str:
     return str(locate_target()[0])
 
 
-def newest_stamp(target: Path) -> str:
-    """The latest stamp among the backups and unfinished copies in target, or ''."""
-    if not target.is_dir():
-        return ''
-    stamps = [p.name[:-len(PARTIAL_SUFFIX)] if p.name.endswith(PARTIAL_SUFFIX) else p.name for p in target.iterdir()]
-    return max((st for st in stamps if STAMP_PATTERN.fullmatch(st)), default='')
-
-
-def clock_after_newest(target: Path) -> datetime:
-    """The time now, once its stamp sorts after every backup in target. Raises Refused when the clock is behind.
-
-    A stamp equal to the newest (two runs in one second) waits up to
-    STAMP_TRIES seconds; an earlier one is refused at once.
-    """
+def free_stamp(target: Path) -> datetime:
+    """The time now, once no folder in target has its stamp (two runs in one second wait for the next)."""
     for _ in range(STAMP_TRIES + 1):
         now = now_ast()
-        newest = newest_stamp(target)
         stamp = now.strftime(STAMP_FORMAT)
-        if stamp > newest:
+        if not (os.path.lexists(target / stamp) or os.path.lexists(target / (stamp + PARTIAL_SUFFIX))):
             return now
-        if stamp < newest:
-            break
-        time.sleep(1)
-    raise Refused(f'The clock reads {now.strftime(TEXT_TIME)}, which is not later than the newest backup {newest} '
-                  f'in {target}; the clock may be behind. Correct the clock, then run again. Nothing was written.')
+        time.sleep(1)  # the stamp is to the second: the next second gives a new name
+    raise Refused(f'{target / stamp} already exists; run again in a second.')
+
+
+def clock_fault(target: Path, stamp: str, sequence: int) -> str:
+    """A sentence when stamp does not sort after the previous backup's (by sequence), else ''.
+
+    The run is written anyway and ordered by its sequence number; the
+    sentence names both stamps so a person can see which clock reading was
+    wrong.
+    """
+    ours = own_backups(target)[0]
+    if not ours or stamp > ours[-1].name:
+        return ''
+    previous = ours[-1]
+    return (f'clock fault: the clock read {stamp}, not later than the stamp {previous.name} of the backup written '
+            f'before this one; the backup is written as sequence {sequence} and ordered by that number, never by '
+            'its name. One of the two clock readings was wrong; check the clock.')
 
 
 def next_sequence(target: Path) -> int:
     """One more than the highest sequence recorded in the backups of this tool in target (0 for the first)."""
-    highest = -1
-    for backup in own_backups(target)[0]:
-        try:
-            seq = json.loads((backup / META_NAME).read_text(encoding='utf-8')).get('sequence')
-        except (OSError, ValueError, AttributeError):
-            continue
-        if isinstance(seq, int) and not isinstance(seq, bool):
-            highest = max(highest, seq)
-    return highest + 1
+    return max((s for s in map(recorded_sequence, own_backups(target)[0]) if s is not None), default=-1) + 1
 
 
 def run_backup(args) -> int:
@@ -2102,7 +2287,6 @@ def run_backup(args) -> int:
     else:
         target, where = locate_target()
     existing = check_target(target, roots, places)
-    clock_after_newest(target)
     log.line(f'independent backup {TOOL_VERSION}: {"writing" if args.run else "dry run, nothing is written"}; '
              f'target {target}')
     if where:
@@ -2124,30 +2308,33 @@ def run_backup(args) -> int:
         log.line('dry run: add --run to write the backup.')
         return EXIT_FINDINGS if plan.findings else EXIT_OK
     target.mkdir(parents=True, exist_ok=True)
-    lock = open(target / LOCK_NAME, 'a')
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Refused(f'Another backup run holds the lock {target / LOCK_NAME}; wait for it to finish.')
+        lock = take_lock(target, 'backup')
+    except Refused:
+        log.close()
+        raise
+    try:
+        previous, prev_rows = previous_sources(target)
         return write_backup(plan, places, target, previous, prev_rows, args, log)
     finally:
-        lock.close()
+        release_lock(lock)
         log.close()
 
 
 def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, args, log: Log) -> int:
     """Write the planned backup into <stamp>.partial, settle it, record it, seal it and rename it."""
-    started = clock_after_newest(target)
+    started = free_stamp(target)
     stamp = started.strftime(STAMP_FORMAT)
     final, partial = target / stamp, target / (stamp + PARTIAL_SUFFIX)
-    if os.path.lexists(final) or os.path.lexists(partial):
-        raise Refused(f'{final} already exists; run again in a second.')
     sequence = next_sequence(target)
+    fault = clock_fault(target, stamp, sequence)
     partial.mkdir()
     (partial / PARTIAL_MARKER).write_text(PARTIAL_MARKER_TEXT, encoding='utf-8')
     log.open(partial / LOG_NAME)
     log.line(f'writing {partial}')
+    if fault:
+        plan.extra.append(fault)
+        log.line(f'finding: {fault}')
     target_dev = device_of(partial)
     for root in plan.roots:
         if device_of(root.path) == target_dev:
@@ -2196,7 +2383,7 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
                    'standalone_dir': str(places.standalone_dir or ''), 'former_dirs': [str(p) for p in places.former_dirs]},
         'images': args.images,
         'scope': 'selected' if args.project else 'all', 'selected_projects': list(args.project or []),
-        'sequence': sequence,
+        'sequence': sequence, 'clock_fault': fault,
         'roots': [{**asdict(r), 'path': str(r.path), 'real_path': str(real_of(r.path))} for r in plan.roots],
         'source_devices': sorted({device_of(r.path) for r in plan.roots}),
         'target_device': device_of(partial),
