@@ -290,14 +290,14 @@ def asked_record(images, classes):
     statement in words."""
     not_asked = {c: sum(1 for i in images if c not in i['asked']) for c in classes}
     negatives = {c: sum(1 for i in images if c in i['asked'] and not i['counts'].get(c)) for c in classes}
-    parts = [f"{n} {'image was' if n == 1 else 'images were'} never asked about {Q.named(c)}"
+    parts = [f"{n:,} {'image was' if n == 1 else 'images were'} never asked about {Q.named(c)}"
              for c, n in not_asked.items() if n]
     if parts:
         statement = (f"{'; '.join(parts)}: each is recorded as not asked for that class and is never one of its "
                      f"negatives. ")
     else:
         statement = "Every image was asked every thesis class. "
-    statement += "Negatives per class: " + ', '.join(f"{Q.named(c)} {n}" for c, n in negatives.items()) + "."
+    statement += "Negatives per class: " + ', '.join(f"{Q.named(c)} {n:,}" for c, n in negatives.items()) + "."
     return {'rule': ASKED_RULE, 'not_asked': {c: n for c, n in not_asked.items() if n},
             'negatives': negatives, 'statement': statement}
 
