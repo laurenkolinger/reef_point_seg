@@ -5567,8 +5567,10 @@ async function refreshStep6DataSummary() {
         const data = await api(`/api/step/6/source_summary?${query}`);
         if (token !== _s6DataSummaryReq) return;
         if (data && data.error) {
+            // One sentence, on the image count row: a source Train cannot
+            // read has no split to show.
             if (picEl) picEl.textContent = data.error;
-            if (splitEl) splitEl.textContent = data.error;
+            if (splitEl) splitEl.textContent = '';
             showNotes([]);
             return;
         }

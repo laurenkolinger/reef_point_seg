@@ -598,7 +598,7 @@ def test_tool_tile_tooltips_match_emitted_states():
 # ── cache-bust ──────────────────────────────────────────────────────
 def test_asset_version_on_both_tags():
     import app as appmod
-    check(getattr(appmod, "ASSET_VERSION", None) == "20261231-a05-one-term",
+    check(getattr(appmod, "ASSET_VERSION", None) == "20261231-a05-source-refusal",
           "app.ASSET_VERSION must be '20261231-yolo26-box-group'")
     html = _html()
     v = appmod.ASSET_VERSION

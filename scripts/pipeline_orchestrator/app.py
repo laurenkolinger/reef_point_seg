@@ -98,7 +98,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a05-one-term"
+ASSET_VERSION = "20261231-a05-source-refusal"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -4453,57 +4453,81 @@ def _step6_outline_counts(src_dir, include_ids, outlines_only=True, dropped_ids=
     return counted, n_labels, len(kept_names), n_no_outline, all_basenames
 
 
-def _step6_source_files(src_dir):
-    """The images Train would read from a training source, and the folders
-    they are in, by the splitter's own reader (pinned_split.build_image_index):
-    only what the source's release, or its older export manifest, names.
-
-    Returns:
-        (sorted image names, all_images folder, all_labels folder);
-        ([], <src>/all_images, <src>/all_labels) when the source cannot be
-        read, which Start Training then refuses with the reason.
-    """
-    ps = _load_pinned_split()
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            return ps.build_image_index(src_dir)
-    except (OSError, ValueError):
-        return [], os.path.join(src_dir, "all_images"), os.path.join(src_dir, "all_labels")
-
-
 # What the training log puts before a line that the Train panel shows bare.
 _LOG_PREFIXES = ("[pinned_split] ", "WARNING: ")
 
 
-def _step6_source_notes(src_dir):
-    """The lines Train writes to its log about a source's files, in the same
-    words, for the Train panel to show before Start Training: how many
-    images or label files the source's release (or older manifest) does
-    not name, which Train leaves out, and a source that names nothing, which
-    Train reads whole. The splitter's own reader prints them
-    (pinned_split.build_image_index); the log's tag and WARNING prefix are
-    dropped, so each shows as a plain sentence.
+def _step6_read_source(src_dir):
+    """Read a training source as Train reads it, by the splitter's own reader
+    (pinned_split.build_image_index): only what the source's release, or its
+    older export manifest or composite.json, names.
 
+    Parameters:
+        src_dir: a validated outline source directory.
     Returns:
-        [str]: one entry per line, none when every file is named or the
-        source cannot be read (Start Training then refuses with the reason).
+        (sorted image names, all_images folder, all_labels folder, notes):
+        notes are the lines Train writes to its log about the source's files
+        (files the record does not name, which Train leaves out; files an old
+        record names that are not there, which Train skips; a source that
+        names nothing, which Train reads whole), with the log's tag and
+        WARNING prefix dropped so each shows as a plain sentence.
+    Raises:
+        ReleaseError (the splitter's): the source's record cannot be read or a
+            release lists a file that is not there; the message is the sentence.
+        FileNotFoundError: all_images or all_labels is missing.
+        OSError: any other failure to read the source's folders.
     """
     ps = _load_pinned_split()
     buf = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf):
-            ps.build_image_index(src_dir)
-    except (OSError, ValueError):
-        return []
-    out = []
+    with contextlib.redirect_stdout(buf):
+        images, image_dir, label_dir = ps.build_image_index(src_dir)
+    notes = []
     for line in buf.getvalue().splitlines():
         line = line.strip()
         for prefix in _LOG_PREFIXES:
             if line.startswith(prefix):
                 line = line[len(prefix):]
         if line:
-            out.append(line)
-    return out
+            notes.append(line)
+    return images, image_dir, label_dir, notes
+
+
+def _step6_source_files(src_dir):
+    """(sorted image names, all_images folder, all_labels folder) Train
+    would read from src_dir; raises as _step6_read_source does. Callers ask
+    _step6_source_problem first."""
+    return _step6_read_source(src_dir)[:3]
+
+
+def _step6_source_notes(src_dir):
+    """The lines Train writes to its log about src_dir's files, as plain
+    sentences for the Train panel; raises as _step6_read_source does."""
+    return _step6_read_source(src_dir)[3]
+
+
+def _step6_source_problem(src_dir):
+    """Why Train cannot read a training source, in the one sentence the Train
+    panel shows and Start Training refuses with, or ('', None) when it can.
+
+    Parameters:
+        src_dir: a validated outline source directory.
+    Returns:
+        (sentence, http_status): 409 when the source's record cannot be read,
+        a release lists a missing file, or a folder is missing; 500 when the
+        source's folders cannot be read for any other reason.
+    """
+    ps = _load_pinned_split()
+    try:
+        _step6_read_source(src_dir)
+    except ps.ReleaseError as e:
+        return str(e), HTTP_CONFLICT
+    except FileNotFoundError as e:
+        return f"{e}, so Train cannot read this source.", HTTP_CONFLICT
+    except OSError as e:
+        where = f": {e.filename}" if e.filename else ""
+        return (f"VICARIUS could not read the training source {src_dir} "
+                f"({e.strerror or type(e).__name__}{where})."), HTTP_SERVER_ERROR
+    return "", None
 
 
 def _step6_min_samples_dropped(src_dir, include_ids, pin_split, min_samples):
@@ -7880,6 +7904,12 @@ def create_app():
                     f"{step_ref('step4test')} wrote no all_images/ into {src_dir}. "
                     "Export at least one batch from the Place + Segment UI to generate training data."
                 )}
+            # Train reads only what the source's record names: a record the
+            # Train panel could not read refuses here, in the panel's words,
+            # before anything is split or written.
+            problem, problem_status = _step6_source_problem(src_dir)
+            if problem:
+                return {"error": problem, "http_status": problem_status}
 
         # Resolve a training run name.
         run_name = (cfg.get("run_name") or "").strip()
@@ -9698,6 +9728,9 @@ def create_app():
             rule, n_train, n_valid, n_test, approximate, warn = _step6_bbox_split(
                 path, basenames, valid_ratio, test_ratio)
         else:
+            problem, problem_status = _step6_source_problem(path)
+            if problem:
+                return jsonify({"error": problem}), problem_status
             dropped_ids, drop_warning = _step6_min_samples_dropped(
                 path, include_ids, pin_split, min_samples)
             if drop_warning:

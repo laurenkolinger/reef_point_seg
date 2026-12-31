@@ -187,6 +187,24 @@ paths:
                 $ref: '#/components/schemas/SourceSummary'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          description: >-
+            Train cannot read the source: its release, export manifest, composite.json or
+            composite_manifest.csv cannot be read, its release lists a file that is not
+            there, or a folder is missing. The error is the one sentence the Train panel
+            shows and Start Training refuses with.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            The source's folders cannot be read for another reason; the error sentence
+            names the folder and the reason, and Start Training refuses with it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/step/6/all_runs:
     get:
       operationId: list_all_runs

@@ -1001,7 +1001,7 @@ def test_cache_bust_is_single_bump_point():
     check("orchestrator.js?v={{ asset_version }}" in tpl, "JS tag must read asset_version")
     check("style.css?v={{ asset_version }}" in tpl, "CSS tag must read asset_version")
     import app as appmod
-    check(appmod.ASSET_VERSION == "20261231-a05-one-term",
+    check(appmod.ASSET_VERSION == "20261231-a05-source-refusal",
           f"ASSET_VERSION is {appmod.ASSET_VERSION}")
 
 

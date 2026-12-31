@@ -642,8 +642,10 @@ def _press_start_training(client, source):
 
 
 def _plain_sentence(text):
-    """True for one plain sentence: a capital first, a full stop last, no log wording, image as the term."""
-    return (bool(text) and text[0].isupper() and text.endswith(".") and "WARNING" not in text
+    """True for one plain sentence: a capital or a count first, a full stop last, no log wording,
+    image as the term."""
+    return (bool(text) and (text[0].isupper() or text[0].isdigit()) and text.endswith(".")
+            and "WARNING" not in text
             and "(s)" not in text and not _OTHER_TERMS.search(text) and "\n" not in text)
 
 
@@ -656,12 +658,14 @@ def _check_said_and_refused(src, what, *words, status=409):
         check(code == status and _plain_sentence(sentence) and all(w in sentence for w in words),
               f"{what}: the panel says it in one plain sentence ({code} {data})")
         before_project, before_source = _tree(project_dir), _tree(src)
+        stamp = os.stat(os.path.join(project_dir, "project.json")).st_mtime_ns
         code, body, launched = _press_start_training(client, src)
         check(code == status and body.get("error") == sentence,
               f"{what}: Start Training refuses with the same sentence ({code} {body})")
         check(body.get("settings_saved") is False and not launched,
               f"{what}: nothing is saved and no run starts ({body}, {launched})")
-        check(_tree(project_dir) == before_project and _tree(src) == before_source,
+        check(_tree(project_dir) == before_project and _tree(src) == before_source
+              and os.stat(os.path.join(project_dir, "project.json")).st_mtime_ns == stamp,
               f"{what}: the refused Start writes nothing in the project or the source")
     return sentence
 
@@ -806,6 +810,8 @@ def test_an_old_record_naming_a_missing_file_says_which_and_trains_on_the_rest()
             check(code == 200 and img in notes and lbl in notes,
                   f"a composite.json naming a missing image and a missing label file says which: {notes}")
             check(all(_plain_sentence(n) for n in notes), f"each a plain sentence: {notes}")
+            check(not any("is not named by" in n for n in notes),
+                  f"an image the record names is never also called unnamed: {notes}")
 
 
 def test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence():

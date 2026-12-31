@@ -243,20 +243,53 @@ def _count_entries(path):
     return n
 
 
+def _record_advice(folder):
+    """The step that writes a new record for folder: a set is rebuilt on the
+    coverage matrix, an export is written again from its annotator."""
+    if os.path.isfile(os.path.join(folder, COMPOSITE_JSON)):
+        return "rebuild the set on the coverage matrix"
+    return "export again from the annotator"
+
+
+def _unreadable(what, path, folder, error):
+    """ReleaseError with one sentence: what cannot be read, why, and the step
+    that writes a new one.
+
+    Parameters:
+        what: the record's name in the sentence ("The release", "The export manifest").
+        path: the file.
+        folder: the folder the record describes, for the advice.
+        error: the OSError, UnicodeDecodeError, ValueError or csv.Error raised.
+    """
+    if isinstance(error, UnicodeDecodeError):
+        why = "it is not UTF-8 text"
+    elif isinstance(error, OSError):
+        why = error.strerror or type(error).__name__
+    elif isinstance(error, csv.Error):
+        why = f"it is not readable CSV: {error}"
+    elif isinstance(error, ValueError):
+        why = "it is not valid JSON"
+    else:
+        why = str(error)
+    return ReleaseError(f"{what} {path} cannot be read ({why}); {_record_advice(folder)}.")
+
+
 def read_release(folder):
     """release.json of a generation or set folder as a dict.
 
     Raises:
-        ReleaseError: missing, unreadable, or without its images table.
+        ReleaseError: missing, unreadable, or without its images table; the
+            message is one sentence that names the file and the step that
+            writes a new one.
     """
     path = os.path.join(folder, RELEASE_FILE)
     try:
         with open(path, encoding='utf-8') as fh:
             data = json.load(fh)
     except (OSError, ValueError) as e:
-        raise ReleaseError(f"{path} cannot be read ({e}); export again to write a complete release") from e
+        raise _unreadable("The release", path, folder, e) from e
     if not isinstance(data, dict) or not isinstance(data.get('images'), dict):
-        raise ReleaseError(f"{path} names no images; export again to write a complete release")
+        raise ReleaseError(f"The release {path} names no images; {_record_advice(folder)}.")
     return data
 
 
@@ -305,10 +338,13 @@ def names_from_export_manifest(folder):
     if not os.path.isfile(path):
         return None
     out = {}
-    with open(path, newline='', encoding='utf-8') as fh:
-        for row in csv.DictReader(fh):
-            if row.get('outcome') in EXPORTED_OUTCOMES and row.get('image_file') and row.get('label_file'):
-                out[os.path.basename(row['image_file'])] = os.path.basename(row['label_file'])
+    try:
+        with open(path, newline='', encoding='utf-8') as fh:
+            for row in csv.DictReader(fh):
+                if row.get('outcome') in EXPORTED_OUTCOMES and row.get('image_file') and row.get('label_file'):
+                    out[os.path.basename(row['image_file'])] = os.path.basename(row['label_file'])
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise _unreadable("The export manifest", path, folder, e) from e
     return out
 
 
@@ -316,6 +352,19 @@ def names_from_composite(folder):
     """{image name: label file name} for a set built before release.json:
     its composite.json negatives and every image composite_manifest.csv
     gives a mask. None when the folder has no composite.json."""
+    read = _read_composite(folder)
+    return None if read is None else read[0]
+
+
+def _composite_stems(folder):
+    """The image stems a set built before release.json names (its
+    composite.json negatives and every composite_manifest.csv row), or None
+    when the folder has no composite.json.
+
+    Raises:
+        ReleaseError: composite.json or composite_manifest.csv cannot be read,
+            or composite.json is not a JSON object.
+    """
     path = os.path.join(folder, COMPOSITE_JSON)
     if not os.path.isfile(path):
         return None
@@ -323,7 +372,10 @@ def names_from_composite(folder):
         with open(path, encoding='utf-8') as fh:
             meta = json.load(fh)
     except (OSError, ValueError) as e:
-        raise ReleaseError(f"{path} cannot be read ({e}); rebuild the set from the matrix") from e
+        raise _unreadable("The set's", path, folder, e) from e
+    if not isinstance(meta, dict):
+        raise ReleaseError(f"The set's {path} cannot be read (it is not a JSON object); "
+                           f"{_record_advice(folder)}.")
     stems = set()
     for entry in (meta.get('negatives') or []):
         name = entry.get('basename') if isinstance(entry, dict) else entry
@@ -331,13 +383,28 @@ def names_from_composite(folder):
             stems.add(os.path.splitext(os.path.basename(str(name)))[0])
     mpath = os.path.join(folder, COMPOSITE_MANIFEST)
     if os.path.isfile(mpath):
-        with open(mpath, newline='', encoding='utf-8') as fh:
-            for row in csv.DictReader(fh):
-                if row.get('basename'):
-                    stems.add(os.path.splitext(os.path.basename(row['basename']))[0])
+        try:
+            with open(mpath, newline='', encoding='utf-8') as fh:
+                for row in csv.DictReader(fh):
+                    if row.get('basename'):
+                        stems.add(os.path.splitext(os.path.basename(row['basename']))[0])
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            raise _unreadable("The set's", mpath, folder, e) from e
+    return stems
+
+
+def _read_composite(folder):
+    """({image name: label file name}, sorted stems named but with no image in
+    all_images) for a set built before release.json, or None when the folder
+    has no composite.json. Raises ReleaseError as _composite_stems does."""
+    stems = _composite_stems(folder)
+    if stems is None:
+        return None
     images = os.path.join(folder, 'all_images')
     present = sorted(os.listdir(images)) if os.path.isdir(images) else []
-    return {n: os.path.splitext(n)[0] + '.txt' for n in present if os.path.splitext(n)[0] in stems}
+    names = {n: os.path.splitext(n)[0] + '.txt' for n in present if os.path.splitext(n)[0] in stems}
+    found = {os.path.splitext(n)[0] for n in names}
+    return names, sorted(stems - found)
 
 
 class TrainingView:
@@ -350,7 +417,10 @@ class TrainingView:
             source names nothing (every image is read, as before).
         source: 'release', 'export_manifest', 'composite' or 'none'.
         unnamed_images, unnamed_labels: files on disk no release names.
-        missing: named images of an old export that are not on disk.
+        missing: named images of an old export or set that Train skips,
+            because the image or its label file is not on disk.
+        missing_images, missing_labels: what an old record names that is not
+            on disk, for the lines (a set's missing images are named by stem).
     """
 
     def __init__(self, root, names, source):
@@ -362,6 +432,8 @@ class TrainingView:
         self.unnamed_images = []
         self.unnamed_labels = []
         self.missing = []
+        self.missing_images = []
+        self.missing_labels = []
 
     def warning_lines(self):
         """One plain sentence per kind of file Train leaves out, or none; the
@@ -372,11 +444,12 @@ class TrainingView:
             lines.append(_left_out_sentence(len(self.unnamed_images), "image", self.image_dir, where))
         if self.unnamed_labels:
             lines.append(_left_out_sentence(len(self.unnamed_labels), "label file", self.label_dir, where))
-        if self.missing:
-            n = len(self.missing)
-            lines.append(f"{where[0].upper()}{where[1:]} names {n} {'image' if n == 1 else 'images'} that "
-                         f"{'is' if n == 1 else 'are'} not in {self.image_dir}, so Train skips "
-                         f"{'it' if n == 1 else 'them'}.")
+        if self.missing_images:
+            lines.append(_skipped_sentence(where, self.missing_images, "image", self.image_dir,
+                                           ("it", "them")))
+        if self.missing_labels:
+            lines.append(_skipped_sentence(where, self.missing_labels, "label file", self.label_dir,
+                                           ("its image", "their images")))
         return lines
 
 
@@ -391,6 +464,31 @@ _SOURCE_WORDS = {
     'export_manifest': "the source's export manifest",
     'composite': "the set's composite.json",
 }
+
+
+def _skipped_sentence(where, names, noun, folder, skipped):
+    """'The source's export manifest names the image a.jpg, which is not in
+    <folder>, so Train skips it.', or for more than one: 'names 2 images that
+    are not in <folder>, the first a.jpg, so Train skips them.'"""
+    lead = where[0].upper() + where[1:]
+    if len(names) == 1:
+        return f"{lead} names the {noun} {names[0]}, which is not in {folder}, so Train skips {skipped[0]}."
+    return (f"{lead} names {len(names)} {noun}s that are not in {folder}, the first {names[0]}, "
+            f"so Train skips {skipped[1]}.")
+
+
+def _missing_sentence(view, missing_images, missing_labels):
+    """The refusal for a release that lists files that are not there: how
+    many, of which kind, and the first one, in one sentence."""
+    n = len(missing_images) + len(missing_labels)
+    advice = _record_advice(view.root)
+    if n == 1:
+        kind, name = ("image", missing_images[0]) if missing_images else ("label file", missing_labels[0])
+        return f"The release in {view.root} lists 1 file that is missing, the {kind} {name}; {advice}."
+    parts = " and ".join(p for p in (_count(len(missing_images), 'image') if missing_images else '',
+                                      _count(len(missing_labels), 'label file') if missing_labels else '') if p)
+    first = (missing_images or missing_labels)[0]
+    return f"The release in {view.root} lists {n} files that are missing ({parts}), the first {first}; {advice}."
 
 
 def _left_out_sentence(n, noun, folder, where):
@@ -423,12 +521,15 @@ def training_view(src_dir):
         view = TrainingView(src, read_release(src)['images'], 'release')
     else:
         names = names_from_export_manifest(src)
-        source = 'export_manifest'
+        source, composite_gone = 'export_manifest', []
         if names is None:
-            names, source = names_from_composite(src), 'composite'
+            read = _read_composite(src)
+            source = 'composite'
+            names, composite_gone = (None, []) if read is None else read
         if names is None:
             source = 'none'
         view = TrainingView(src, names, source)
+        view.missing_images = list(composite_gone)
     for folder in (view.image_dir, view.label_dir):
         if not os.path.isdir(folder):
             raise FileNotFoundError(f"Source directory {folder} does not exist")
@@ -439,14 +540,17 @@ def training_view(src_dir):
     missing_images = sorted(n for n in view.names if n not in on_disk)
     missing_labels = sorted(lbl for n, lbl in view.names.items() if n in on_disk and lbl not in labels)
     if view.source == 'release' and (missing_images or missing_labels):
-        raise ReleaseError(f"the release in {view.root} names {_count(len(missing_images), 'image')} and "
-                           f"{_count(len(missing_labels), 'label file')} that are missing; export again")
+        raise ReleaseError(_missing_sentence(view, missing_images, missing_labels))
+    # A file the record names is never also called unnamed, even when Train
+    # skips it because its image or label file is gone.
+    view.unnamed_images = sorted(on_disk - set(view.names))
+    view.unnamed_labels = sorted(labels - set(view.names.values()))
     if missing_images or missing_labels:
         gone = set(missing_images) | {n for n, lbl in view.names.items() if lbl in missing_labels}
         view.missing = sorted(gone)
+        view.missing_images = sorted(view.missing_images + missing_images)
+        view.missing_labels = missing_labels
         view.names = {n: lbl for n, lbl in view.names.items() if n not in gone}
-    view.unnamed_images = sorted(on_disk - set(view.names))
-    view.unnamed_labels = sorted(labels - set(view.names.values()))
     return view
 
 
