@@ -121,8 +121,8 @@ class El {
   constructor(id) {
     this.id = id || ''; this.style = {}; this.dataset = {}; this.value = '';
     this.checked = false; this.disabled = false; this.hidden = false;
-    this.innerHTML = ''; this.textContent = ''; this.title = ''; this.options = [];
-    this.children = []; this.attrs = {}; this.className = ''; this.tagName = 'DIV';
+    this.children = [];
+    this.innerHTML = ''; this.textContent = ''; this.title = ''; this.options = []; this.attrs = {}; this.className = ''; this.tagName = 'DIV';
     this.selectedIndex = -1; this.childElementCount = 0; this.open = false;
     const classes = new Set();
     this.classList = {
@@ -132,6 +132,11 @@ class El {
     };
     this._listeners = {};
   }
+  // As in the DOM: setting textContent replaces the children, and reading it
+  // joins the element's own text with its children's (appendPathText draws a
+  // line as text nodes and spans).
+  get textContent() { return (this._text || '') + this.children.map((c) => c.textContent || '').join(''); }
+  set textContent(v) { this._text = String(v); this.children = []; this.childElementCount = 0; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] === undefined ? null : this.attrs[k]; }
   removeAttribute(k) { delete this.attrs[k]; }
@@ -155,6 +160,7 @@ const document = {
     return [];
   },
   createElement(tag) { const e = new El(''); e.tagName = String(tag || 'DIV').toUpperCase(); return e; },
+  createTextNode(text) { const e = new El(''); e.tagName = '#text'; e.textContent = text; return e; },
   addEventListener() {},
 };
 document.body.dataset.projectLoaded = 'false';

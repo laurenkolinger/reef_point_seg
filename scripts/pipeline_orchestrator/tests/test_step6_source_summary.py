@@ -849,8 +849,9 @@ def test_the_source_readers_catch_only_named_errors():
     f0 = js.find("async function refreshStep6DataSummary(")
     err = js[js.find("if (data && data.error) {", f0):]
     err = err[:err.find("return;")]
-    check("picEl.textContent = data.error" in err and "splitEl.textContent = ''" in err,
-          "an error shows once, on the image count row, and the split row is cleared")
+    check("appendPathText(picEl, data.error)" in err and "splitEl.textContent = ''" in err,
+          "an error shows once, on the image count row, its paths breaking only after a slash, "
+          "and the split row is cleared")
 
 
 # ---------------------------------------------------------------------------

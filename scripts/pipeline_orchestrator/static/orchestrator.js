@@ -5569,7 +5569,10 @@ async function refreshStep6DataSummary() {
         if (data && data.error) {
             // One sentence, on the image count row: a source Train cannot
             // read has no split to show.
-            if (picEl) picEl.textContent = data.error;
+            if (picEl) {
+                picEl.textContent = '';
+                appendPathText(picEl, data.error);
+            }
             if (splitEl) splitEl.textContent = '';
             showNotes([]);
             return;
