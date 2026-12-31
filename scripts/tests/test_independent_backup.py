@@ -40,6 +40,7 @@ import contextlib
 import fcntl
 import io
 import json
+import re
 import os
 import sqlite3
 import subprocess
@@ -1063,28 +1064,6 @@ def test_running_status_goes_stale():
         make_writable(only_backup(target))
 
 
-def test_prune_reports_a_failing_newest_backup():
-    with fixture() as (tmp, inprocess, target):
-        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
-        os.chmod(backups[1], 0o755)
-        (backups[1] / 'stray.txt').write_text('x')
-        code, text = run(['prune', '--target', str(target), '--keep-newest', '14', '--keep-months', '12'])
-        check(code == B.EXIT_FINDINGS and str(backups[1]) in text and 'does not verify' in text,
-              f'prune reports that the newest backup does not verify (exit {code})')
-        for b in backups:
-            make_writable(b)
-
-
-def make_backups(tmp, inprocess, target, names):
-    """Run full-scope backups of the fixture drive and rename them to the given stamps, oldest first."""
-    for name in names:
-        code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
-        assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
-        fresh = [p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name) and p.name not in names]
-        os.rename(fresh[0], target / name)
-    return [target / n for n in names]
-
-
 def tree_state(folder):
     """{relative path: (mode, bytes)} of every file under folder."""
     out = {}
@@ -1098,72 +1077,6 @@ def tree_state(folder):
 
 def stat_mode(p):
     return os.stat(p).st_mode & 0o7777
-
-
-def test_prune_keep_rule_and_safe_removal():
-    with fixture() as (tmp, inprocess, target):
-        names = ['20261101-000000', '20261201-000000', '20261215-000000', '20261231-000000']
-        backups = make_backups(tmp, inprocess, target, names)
-        kept_before = {b.name: tree_state(b) for b in backups[1::2]}
-        shared = os.stat(backups[3] / 'inprocess' / 'run_A_AT' / 'project.json')
-        check(shared.st_nlink >= 2, 'the fixture backups share hard-linked files')
-        args = ['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '1']
-        code, text = run(args)
-        check(code == B.EXIT_OK and str(backups[0]) in text and str(backups[2]) in text and 'bytes' in text,
-              f'prune lists what it would remove with paths and sizes (exit {code})')
-        check(all(b.is_dir() for b in backups), 'prune without --run removes nothing')
-        foreign = target / '20261001-000000'
-        foreign.mkdir()
-        (foreign / 'BACKUP.json').write_text('{"tool": "something else"}')
-        (foreign / 'SHA256SUMS').write_text('')
-        code, text = run(args + ['--run'])
-        check(code == B.EXIT_OK and not backups[0].exists() and not backups[2].exists(),
-              f'prune --run removes the two backups outside the keep rule (exit {code}): {text[-300:]}')
-        check(backups[1].is_dir() and backups[3].is_dir() and foreign.is_dir(),
-              'the kept backups and a folder this tool did not make stay')
-        after = {b.name: tree_state(b) for b in backups[1::2]}
-        check(after == kept_before, 'every file of the kept backups keeps its mode and bytes')
-        check(stat_mode(backups[3] / 'inprocess' / 'run_A_AT' / 'project.json') & 0o222 == 0,
-              'a shared file is still read-only after its other name was removed')
-        for b in backups[1::2]:
-            code, _ = run(['verify', str(b)])
-            check(code == B.EXIT_OK, f'{b.name} still verifies whole')
-        for b in backups[1::2]:
-            make_writable(b)
-
-
-def test_prune_never_removes_the_newest_verified_or_a_failed_one():
-    with fixture() as (tmp, inprocess, target):
-        names = ['20261101-000000', '20261102-000000', '20261103-000000']
-        backups = make_backups(tmp, inprocess, target, names)
-        for b in (backups[2], backups[0]):
-            os.chmod(b / 'inprocess' / 'run_A_AT', 0o755)
-            victim = b / 'inprocess' / 'run_A_AT' / 'project.json'
-            os.unlink(victim)
-            victim.write_text('{"damaged": true}')
-        code, text = run(['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '0', '--run'])
-        check(backups[2].is_dir(), 'the newest backup, failing verify, is kept')
-        check(backups[1].is_dir(), 'the newest backup that verifies is kept even outside the keep rule')
-        check(backups[0].is_dir() and code == B.EXIT_FINDINGS and 'verify' in text,
-              f'an old backup whose verify fails is kept and reported (exit {code})')
-        for b in backups:
-            make_writable(b)
-
-
-def test_prune_waits_for_a_running_backup():
-    with fixture() as (tmp, inprocess, target):
-        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
-        holder = open(target / B.LOCK_NAME, 'a')
-        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            code, text = run(['prune', '--target', str(target), '--keep-newest', '1', '--keep-months', '0', '--run'])
-        finally:
-            holder.close()
-        check(code == B.EXIT_REFUSED and backups[0].is_dir(), f'prune refuses while a run holds the lock (exit {code})')
-        code, text = run(['prune', '--target', str(target), '--keep-newest', '0', '--keep-months', '0'])
-        check(code == 2, 'a keep rule that keeps nothing is refused')
-        for b in backups:
-            make_writable(b)
 
 
 def test_clean_partial_sizes_and_restore_keeps_project_json():
@@ -1194,103 +1107,283 @@ def night_name(i):
     return f'{day:%Y%m%d}-034500'
 
 
+def make_backups(tmp, inprocess, target, names, extras=None):
+    """Make one backup per name (full scope unless extras gives options), then rename them to names in order.
+
+    Every backup is written first at today's clock, so the clock check never refuses a run,
+    and the renames keep the order of the recorded sequence numbers.
+    """
+    made = []
+    for i, name in enumerate(names):
+        extra = (extras or {}).get(i, [])
+        code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run', *extra])
+        assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
+        made.append(sorted(p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name) and p not in made)[-1])
+    for old, name in zip(made, names):
+        os.rename(old, target / name)
+    return [target / n for n in names]
+
+
+def prune_list(target, *extra):
+    """Run prune (a listing); return (exit code, text, the list file it saved)."""
+    code, text = run(['prune', '--target', str(target), *extra])
+    found = re.search(r'removal list: (\S+)', text)
+    return code, text, Path(found.group(1)) if found else None
+
+
+def listed(text):
+    """The backup paths a prune listing names for removal."""
+    return re.findall(r'would remove: (\S+) \(', text)
+
+
+def info(name, seq, files, full=True):
+    return B.BackupInfo(name, seq, full, files)
+
+
 def test_keep_rule_picks_the_monthly_copy_among_full_backups():
-    entries = [B.BackupInfo('20261231-060417', frozenset({'inprocess/run_A_AT'}), False),
-               B.BackupInfo('20261231-063657', frozenset({'inprocess/run_A_AT', 'inprocess/run_B_AT'}), True)]
-    entries += [B.BackupInfo(night_name(i), frozenset({'inprocess/run_A_AT', 'inprocess/run_B_AT'}), True)
-                for i in range(1, 16)]
-    decision = B.decide_prune(entries, 14, 12, lambda name: True)
+    a_img = {'inprocess/run_A_AT/raw/a.jpeg': 'img-a'}
+    both = {**a_img, 'inprocess/run_A_AT/seg.json': 's1', 'inprocess/run_B_AT/seg.json': 't1'}
+    entries = [info('20261231-060417', -2, {**a_img, 'inprocess/run_A_AT/seg.json': 's0'}, False),
+               info('20261231-063657', -1, both)]
+    entries += [info(night_name(i), i, both) for i in range(1, 16)]
+    decision = B.decide_prune(entries, 14, 12)
     check('20261231-063657' not in decision.remove, 'the whole December backup is kept as the month\'s copy')
     check('20261231-060417' in decision.remove, 'the partial December backup, covered by newer whole ones, may go')
     legacy = [{'name': 'a', 'roots': ['x', 'y']}, {'name': 'b', 'roots': ['x']}]
-    full = B.infer_legacy_full(legacy)
-    check(full == {'a': True, 'b': False}, f'a backup without a recorded scope is full when it holds every root of '
-                                           f'every other such backup ({full})')
+    check(B.infer_legacy_full(legacy) == {'a': True, 'b': False}, 'the legacy scope rule')
 
 
-def test_no_prune_sequence_leaves_a_project_without_a_verified_copy():
+def test_coverage_is_by_content():
+    old = info('20270101-000000', 0, {'archive/run_OLD/raw/h1.jpeg': 'h1', 'archive/run_OLD/seg.json': 'v1'})
+    no_images = info('20270102-000000', 1, {'archive/run_OLD/seg.json': 'v2'})
+    other_image = info('20270103-000000', 2, {'archive/run_OLD/raw/h1.jpeg': 'DIFFERENT', 'archive/run_OLD/seg.json': 'v3'})
+    d = B.decide_prune([old, no_images, other_image, info('20270104-000000', 3, None)], 1, 0)
+    check('20270101-000000' not in d.remove, 'a backup is not covered by newer ones lacking its image or holding '
+                                             'another file under the image\'s name')
+    good = info('20270105-000000', 4, {'archive/run_OLD/raw/h1.jpeg': 'h1', 'archive/run_OLD/seg.json': 'v5'})
+    d = B.decide_prune([old, no_images, good], 1, 0)
+    check('20270101-000000' in d.remove, 'a newer backup holding the image by hash and a newer record covers it')
+    gone = info('20270106-000000', 5, {'archive/run_OLD/raw/h1.jpeg': 'h1'})
+    d = B.decide_prune([old, gone], 1, 0)
+    check('20270101-000000' not in d.remove, 'a record file that no newer backup holds keeps the backup')
+    d = B.decide_prune([old, info('20270107-000000', 6, None)], 1, 0)
+    check('20270101-000000' not in d.remove and d.findings, 'a newer backup that does not verify covers nothing')
+
+
+def test_no_prune_sequence_leaves_a_file_without_a_verified_copy():
     import random
     rng = random.Random(20261231)
     for trial in range(300):
         pool = [f'inprocess/run_{c}' for c in 'ABCDEFG']
         live = set(rng.sample(pool, 3))
-        present, made, fails = [], {}, set()
-        ever_verified = set()
+        images = {p: f'{p}/raw/i.jpeg' for p in pool}
+        version = {p: 0 for p in pool}
+        present, made = [], {}
+        need_images, need_records = set(), set()
         for night in range(rng.randint(5, 60)):
             if rng.random() < 0.15:
                 live.add(rng.choice(pool))
             if rng.random() < 0.10 and len(live) > 1:
                 live.discard(rng.choice(sorted(live)))
-            full = rng.random() < 0.8
-            roots = frozenset(live | {'inprocess/_mask_registry'}) if full else frozenset(
-                rng.sample(sorted(live), 1) + ['inprocess/_mask_registry'])
+            for p in live:
+                if rng.random() < 0.5:
+                    version[p] += 1
+            mode = rng.choice(['all', 'all', 'all', 'live', 'none', 'selected'])
+            chosen = sorted(live) if mode != 'selected' else rng.sample(sorted(live), 1)
+            files = {}
+            for p in chosen:
+                files[f'{p}/seg.json'] = f'{p}-v{version[p]}'
+                if mode in ('all', 'selected') or (mode == 'live' and p < 'inprocess/run_D'):
+                    files[images[p]] = f'{p}-image'
+            ok = rng.random() > 0.08
             name = night_name(night)
-            made[name] = B.BackupInfo(name, roots, full)
+            made[name] = info(name, night, files if ok else None, mode != 'selected')
             present.append(name)
-            if rng.random() < 0.08:
-                fails.add(name)
-            else:
-                ever_verified |= roots
-            decision = B.decide_prune([made[n] for n in present], rng.randint(1, 3), rng.randint(0, 2),
-                                      lambda n: n not in fails)
-            check_quiet = set(decision.remove).isdisjoint(fails)
+            if ok:
+                need_images |= {k for k in files if '/raw/' in k}
+                need_records |= {k for k in files if '/raw/' not in k}
+            decision = B.decide_prune([made[n] for n in present], rng.randint(1, 3), rng.randint(0, 2))
+            removed_failing = [n for n in decision.remove if made[n].files is None]
             present = [n for n in present if n not in decision.remove]
-            covered = set().union(*(made[n].roots for n in present if n not in fails)) if present else set()
-            lost = ever_verified - covered
-            if lost or not check_quiet:
-                check(False, f'trial {trial} night {night}: {sorted(lost)} lost its last verified copy '
-                             f'or a failing backup was removed')
+            held = {}
+            for n in present:
+                for k, h in (made[n].files or {}).items():
+                    held.setdefault(k, set()).add(h)
+            lost = sorted(k for k in need_images if f'{k.split("/raw/")[0]}-image' not in held.get(k, set()))
+            lost += sorted(k for k in need_records if k not in held)
+            newest_ok = max((n for n in made if made[n].files is not None), default=None)
+            if lost or removed_failing or (newest_ok and newest_ok not in present):
+                check(False, f'trial {trial} night {night}: lost {lost[:3]}, removed failing {removed_failing}, '
+                             f'newest verified {newest_ok} present {newest_ok in present}')
                 return
-            ok = [n for n in present if n not in fails]
-            newest_ok = max((n for n in made if n not in fails), default=None)
-            if newest_ok and newest_ok not in present:
-                check(False, f'trial {trial}: the newest verified backup {newest_ok} was removed')
-                return
-    check(True, 'over 300 random sequences of up to 60 nights, every project and store that ever had a verified '
-                'copy keeps one, no failing backup is removed and the newest verified one stays')
+    check(True, 'over 300 random sequences of up to 60 nights (images all, live, none or a selection, records '
+                'changing), every image keeps a verified copy with its hash, every record file keeps a verified '
+                'copy, no failing backup is listed and the newest verified one stays')
 
 
 def test_checker_fixture_of_sixteen_backups():
     with fixture() as (tmp, inprocess, target):
         names = ['20261231-060417', '20261231-063657'] + [night_name(i) for i in range(1, 15)]
-        for i, name in enumerate(names):
-            extra = ['--project', 'run_A_AT'] if i == 0 else []
-            code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run', *extra])
-            assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
-            fresh = [p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name) and p.name not in names]
-            os.rename(fresh[0], target / name)
-        code, text = run(['prune', '--target', str(target)])
-        check(f'would remove: {target / "20261231-063657"}' not in text,
-              f'prune never lists the only whole December backup: {text[-400:]}')
-        check(f'would remove: {target / "20261231-060417"}' in text,
-              'the partial December backup is listed, its projects held by newer verified backups')
+        make_backups(tmp, inprocess, target, names, {0: ['--project', 'run_A_AT']})
+        code, text, saved = prune_list(target)
+        check(str(target / '20261231-063657') not in listed(text), f'prune never lists the only whole December backup')
+        check(str(target / '20261231-060417') in listed(text), 'the partial December backup is listed')
         meta = json.loads((target / names[0] / 'BACKUP.json').read_text())
-        check(meta['scope'] == 'selected' and meta['selected_projects'] == ['run_A_AT'],
-              'BACKUP.json records a backup made with --project as selected')
-        check(json.loads((target / names[1] / 'BACKUP.json').read_text())['scope'] == 'all',
-              'BACKUP.json records a default backup as all')
+        check(meta['scope'] == 'selected' and meta['selected_projects'] == ['run_A_AT'], 'the scope is recorded')
+        seqs = [json.loads((target / n / 'BACKUP.json').read_text())['sequence'] for n in names]
+        check(seqs == sorted(seqs) and len(set(seqs)) == len(seqs), f'each backup records a rising sequence ({seqs[:4]})')
         for b in names:
             make_writable(target / b)
 
 
-def test_prune_run_writes_its_status():
+def test_h1_images_left_out_never_cover():
+    with fixture() as (tmp, inprocess, target):
+        names = [night_name(i) for i in range(1, 18)]
+        extras = {0: ['--images', 'none']}
+        extras.update({i: ['--images', 'live'] for i in range(2, 17)})
+        make_backups(tmp, inprocess, target, names, extras)
+        code, text, saved = prune_list(target)
+        check(str(target / names[1]) not in listed(text),
+              f'the only backup holding the archived project\'s image copy is never listed: {listed(text)}')
+        for b in names:
+            make_writable(target / b)
+
+
+def test_h2_clock_behind_is_refused():
+    with fixture() as (tmp, inprocess, target):
+        make_backups(tmp, inprocess, target, [night_name(i) for i in range(1, 4)])
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        st = status_of(tmp)
+        check(code == B.EXIT_REFUSED and 'clock' in text and st['state'] == 'refused' and 'clock' in st['message'],
+              f'a run whose name sorts at or before the newest backup is refused, with the clock named (exit {code})')
+        check(len([p for p in target.iterdir() if p.name.endswith(B.PARTIAL_SUFFIX)]) == 0, 'nothing is written')
+        entries = [info('20270105-000000', 1, {'a': '1'}), info('20270101-000000', 2, {'a': '2'})]
+        d = B.decide_prune(entries, 1, 0)
+        check(d.remove == ['20270105-000000'], 'prune orders by the recorded sequence, not by the name')
+        for b in B.finished_backups(target):
+            make_writable(b)
+
+
+def forge(folder, meta):
+    """Write a folder holding the tool's marker: BACKUP.json, a LINKS.tsv header and SHA256SUMS of both."""
+    folder.mkdir()
+    (folder / 'BACKUP.json').write_text(json.dumps(meta))
+    (folder / 'LINKS.tsv').write_text('\t'.join(B.LINKS_HEADER) + '\n')
+    reseal(folder)
+
+
+def reseal(folder):
+    """Rewrite SHA256SUMS over every file in folder but itself and backup.log."""
+    lines = []
+    for root, dirs, files in os.walk(folder):
+        for name in files:
+            p = Path(root) / name
+            rel = str(p.relative_to(folder))
+            if rel in ('SHA256SUMS', 'backup.log') or p.is_symlink():
+                continue
+            lines.append(f'{B.hash_file(p)}  {rel}')
+    (folder / 'SHA256SUMS').write_text('\n'.join(sorted(lines, key=lambda l: l[66:])) + '\n')
+
+
+def test_h3_claims_never_cover():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261201-000000', '20261202-000000'],
+                               {1: ['--project', 'run_A_AT']})
+        meta = json.loads((backups[0] / 'BACKUP.json').read_text())
+        forge(target / '20261203-000000', {**meta, 'sequence': 99})
+        code, text = run(['verify', str(target / '20261203-000000')])
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        check(str(backups[0]) not in listed(text) and 'covers nothing' in text,
+              f'a hand-made folder claiming every root covers nothing (listed {listed(text)})')
+        os.chmod(backups[1], 0o755)
+        claim = json.loads((backups[1] / 'BACKUP.json').read_text())
+        os.chmod(backups[1] / 'BACKUP.json', 0o644)
+        (backups[1] / 'BACKUP.json').write_text(json.dumps({**meta, 'sequence': claim['sequence']}))
+        os.chmod(backups[1] / 'SHA256SUMS', 0o644)
+        reseal(backups[1])
+        B.remove_tree(target / '20261203-000000')
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        check(str(backups[0]) not in listed(text),
+              'a selected backup resealed to claim every root does not cover the projects it does not hold')
+        (backups[1] / 'BACKUP.json').write_text(json.dumps({**meta, 'roots': 'everything', 'sequence': 5}))
+        reseal(backups[1])
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        check('Traceback' not in text and 'malformed' in text and str(backups[0]) not in listed(text),
+              f'a malformed BACKUP.json gives a sentence, never a traceback (exit {code})')
+        for b in backups:
+            make_writable(b)
+
+
+def test_removal_only_from_a_named_list():
+    with fixture() as (tmp, inprocess, target):
+        names = ['20261101-000000', '20261201-000000', '20261215-000000', '20261231-000000']
+        backups = make_backups(tmp, inprocess, target, names)
+        kept_before = {b.name: tree_state(b) for b in backups[1::2]}
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '1')
+        check(code == B.EXIT_OK and saved and saved.is_file() and listed(text) == [str(backups[0]), str(backups[2])]
+              and 'bytes' in text, f'prune lists with paths and sizes and saves the list ({listed(text)})')
+        check(all(b.is_dir() for b in backups), 'prune removes nothing')
+        code, text = run(['remove', '--list', str(saved), str(backups[1])])
+        check(code == B.EXIT_REFUSED and 'not on' in text and all(b.is_dir() for b in backups),
+              f'a path not on the list is refused and nothing is removed (exit {code})')
+        code, text = run(['remove', '--list', str(saved), str(backups[0])])
+        check(code == B.EXIT_OK and not backups[0].exists() and backups[2].is_dir(),
+              f'remove takes exactly the named paths from the list (exit {code}): {text[-200:]}')
+        code, text = run(['remove', '--list', str(saved), str(backups[2])])
+        check(code == B.EXIT_REFUSED and backups[2].is_dir() and 'used' in text, 'a list serves one run only')
+        st = json.loads((tmp / 'state' / B.REMOVAL_STATUS_NAME).read_text())
+        check(st['command'] == 'remove' and st['state'] == 'refused', f'remove writes its status ({st["state"]})')
+        after = {b.name: tree_state(b) for b in backups[1::2]}
+        check(after == kept_before, 'every file of the kept backups keeps its mode and bytes')
+        check(stat_mode(backups[3] / 'inprocess' / 'run_A_AT' / 'project.json') & 0o222 == 0, 'shared files stay read-only')
+        for b in backups[1::2]:
+            check(run(['verify', str(b)])[0] == B.EXIT_OK, f'{b.name} still verifies whole')
+        for b in (backups[1], backups[2], backups[3]):
+            make_writable(b)
+
+
+def test_removal_rechecks_coverage_and_content():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000', '20261103-000000'])
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        check(listed(text) == [str(backups[0]), str(backups[1])], f'two backups listed ({listed(text)})')
+        os.chmod(backups[2], 0o755)
+        (backups[2] / 'stray.txt').write_text('x')
+        code, text = run(['remove', '--list', str(saved), str(backups[0]), str(backups[1])])
+        check(code == B.EXIT_REFUSED and backups[0].is_dir() and backups[1].is_dir(),
+              f'when the covering backup stops verifying, removal is refused (exit {code})')
+        (backups[2] / 'stray.txt').unlink()
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        os.chmod(backups[0], 0o755)
+        (backups[0] / 'extra.txt').write_text('x')
+        code, text = run(['remove', '--list', str(saved), str(backups[0])])
+        check(code == B.EXIT_REFUSED and backups[0].is_dir(),
+              f'a listed backup whose content changed since the listing is not removed (exit {code})')
+        code, text, saved2 = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        check(str(backups[0]) not in listed(text), 'a backup that no longer verifies is not listed')
+        for b in backups:
+            make_writable(b)
+
+
+def test_prune_listing_waits_for_a_running_backup_and_reports_failures():
     with fixture() as (tmp, inprocess, target):
         backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
-        os.chmod(backups[1], 0o755)
-        (backups[1] / 'stray.txt').write_text('x')
-        code, text = run(['prune', '--target', str(target), '--run'])
-        st = json.loads((tmp / 'state' / B.PRUNE_STATUS_NAME).read_text())
-        check(st['command'] == 'prune' and st['state'] == 'findings' and 'does not verify' in st['message']
-              and st['last_good_backup'] == str(backups[0]),
-              f'prune --run writes its own status with the finding and the newest verified backup ({st})')
         holder = open(target / B.LOCK_NAME, 'a')
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            run(['prune', '--target', str(target), '--run'])
+            code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
         finally:
             holder.close()
-        st = json.loads((tmp / 'state' / B.PRUNE_STATUS_NAME).read_text())
-        check(st['state'] == 'refused', 'a prune refused by the lock says so in its status')
+        check(code == B.EXIT_REFUSED and saved is None, f'prune refuses while a run holds the lock (exit {code})')
+        code, text = run(['prune', '--target', str(target), '--keep-newest', '0', '--keep-months', '0'])
+        check(code == 2, 'a keep rule that keeps nothing is refused')
+        code, text = run(['prune', '--target', str(target), '--run'])
+        check(code == 2, 'prune has no --run: removal goes through remove and a list')
+        os.chmod(backups[1], 0o755)
+        (backups[1] / 'stray.txt').write_text('x')
+        code, text, saved = prune_list(target)
+        check(code == B.EXIT_FINDINGS and str(backups[1]) in text and 'does not verify' in text,
+              f'prune reports that the newest backup does not verify (exit {code})')
         for b in backups:
             make_writable(b)
 
