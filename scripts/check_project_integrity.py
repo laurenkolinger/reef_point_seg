@@ -107,6 +107,9 @@ BATCH_STAMP = re.compile(r'_(\d{8}-\d{6})$')
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 PASS, INFO, WARN, FAIL = 'PASS', 'INFO', 'WARN', 'FAIL'
+# The export's current release: <export>/_export/current/release.json.
+RELEASE_POINTER = os.path.join('_export', 'current')
+RELEASE_FILE_NAME = 'release.json'
 LEVELS = (PASS, INFO, WARN, FAIL)
 MAX_EXAMPLES = 5
 STALE_TMP_SECONDS = 3600
@@ -965,11 +968,25 @@ def expected_counts(seg):
     return Counter(m['species'] for m in masks_of(seg) if labelled_accepted(m))
 
 
+def release_left_out(p):
+    """Stems the export's current release records under left_out
+    (release.json, written by scripts/_export_release.py): images an export
+    left out because the file an earlier export linked has gone, back in
+    their annotator's queue until they are exported again."""
+    data, err = load_json(os.path.join(p.exp, RELEASE_POINTER, RELEASE_FILE_NAME))
+    if err or not isinstance(data, dict) or not isinstance(data.get('left_out'), dict):
+        return set()
+    return {stem_of(n) for n in data['left_out']}
+
+
 def rule_r07(p):
     """export_manifest.csv matches the exported frames, mask counts and label files.
 
     A left_out_<reason> row is for a frame the export kept out of the
-    training set, so it stands for a frame that is not marked exported.
+    training set, so it stands for a frame that is not marked exported. An
+    image_missing row whose image the release records as left out (its file
+    gone since an earlier export) is the same: recorded, and back in the
+    queue once its file is back.
     """
     path = os.path.join(p.exp, 'export_manifest.csv')
     header, rows, err = load_csv(path)
@@ -988,7 +1005,8 @@ def rule_r07(p):
     if dups:
         out.append((FAIL, path, f'{len(dups)} manifest basenames repeat: {_examples(dups)}.'))
     exported = p.exported_stems()
-    left_out = {r.get('basename', '') for r in rows if r.get('outcome') in LEFT_OUT_OUTCOMES}
+    file_gone = release_left_out(p)
+    left_out = {r.get('basename', '') for r in rows if r.get('outcome') in LEFT_OUT_OUTCOMES} | file_gone
     if p.segs[1] is None:
         only_m, only_f = sorted(set(stems) - exported - left_out), sorted(exported - set(stems))
         only_m, sent_back = split_excepted(only_m, p.returned)
@@ -997,7 +1015,12 @@ def rule_r07(p):
             out.append((FAIL, path, f'{len(only_m)} manifest rows are for frames not marked exported: {_examples(only_m)}.'))
         if only_f:
             out.append((FAIL, path, f'{len(only_f)} exported frames have no manifest row: {_examples(only_f)}.'))
-    missing = [r['basename'] for r in rows if r.get('outcome') == 'image_missing']
+    missing = [r['basename'] for r in rows if r.get('outcome') == 'image_missing' and r['basename'] not in file_gone]
+    recorded = sorted(s for s in file_gone if s in set(stems))
+    if recorded:
+        out.append((WARN, path, f'{len(recorded)} images are left out of the release because their files are gone, '
+                                f'as release.json records: {_examples(recorded)}; put the files back and they '
+                                f'return to the queue.'))
     if missing:
         out.append((FAIL, path, f'{len(missing)} rows are image_missing, so their frames export no label: {_examples(missing)}.'))
     unknown = sorted({r.get('outcome', '') for r in rows} - set(MANIFEST_OUTCOMES))

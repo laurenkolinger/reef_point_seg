@@ -497,6 +497,17 @@ def names_from_export_manifest(folder):
     return out
 
 
+def manifest_outcomes(folder):
+    """{basename: outcome} of every row of folder/export_manifest.csv; {} when
+    it has none or cannot be read (the publish then carries nothing forward)."""
+    path = os.path.join(folder, EXPORT_MANIFEST)
+    try:
+        with open(path, newline='', encoding='utf-8') as fh:
+            return {row.get('basename', ''): row.get('outcome', '') for row in csv.DictReader(fh)}
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return {}
+
+
 def names_from_composite(folder):
     """{image name: label file name} for a set built before release.json:
     its composite.json negatives and every image composite_manifest.csv
@@ -815,6 +826,9 @@ class ExportAttempt:
         # has gone, and the sentence the annotator page shows for them.
         self.files_gone = []
         self.files_gone_sentence = None
+        # The entries publish() took out of the new generation for those
+        # images: [(path, 'unlinked' | 'set aside')].
+        self.taken_out = []
         self.stamp = stamp_now()
         self._lock = LocalLock(self.export_dir)
         self._current = None
@@ -1013,6 +1027,84 @@ class ExportAttempt:
             raise OSError(e.errno, f"VICARIUS could not write the export log in {self.gen_dir} "
                                    f"({e.strerror})") from e
 
+    def _left_out_plan(self):
+        """(labels, names, gone): every image the generation names with its
+        label file, those it will publish, and those it leaves out because
+        the file an earlier export linked has gone.
+
+        Raises:
+            ImageFolderGone: every image would be left out and the last
+                release held some; nothing is changed.
+        """
+        labels = names_from_export_manifest(self.gen_dir)
+        if labels is None:
+            labels = names_on_disk(self.gen_dir)
+        gone = sorted(set(gone_links(self.gen_dir, labels)) | set(gone_images(self.gen_dir)))
+        names = {n: lbl for n, lbl in labels.items() if n not in gone}
+        if gone and not names and self._last_release_size() > 0:
+            raise ImageFolderGone(_folder_gone_sentence(self.gen_dir, gone, labels))
+        return labels, names, gone
+
+    def files_to_leave_out(self):
+        """The images publish() will leave out because the file an earlier
+        export linked has gone, sorted. Each annotator clears and saves its
+        exported mark for these before it calls publish(), so a cut after
+        the switch still leaves them in its queue.
+
+        Raises:
+            ImageFolderGone: as publish() would, before anything changes.
+        """
+        return self._left_out_plan()[2]
+
+    def _take_out(self, gone, labels):
+        """Take each left-out image's entries out of this new, unpublished
+        generation, so a file put back later never brings back a link the
+        manifest no longer counts.
+
+        Only gen_dir/all_images/<image> and gen_dir/all_labels/<label> are
+        touched. A symbolic link is unlinked (no file content goes with it);
+        a label file another generation also names (a hard link) is
+        unlinked, its content staying there; a file whose only name is here
+        is moved to <export>/_superseded/<stamp>/, never deleted. The
+        published and superseded generations are not touched.
+
+        Returns:
+            [(path, 'unlinked' | 'set aside')].
+        """
+        if self.published or not self.gen_dir or os.path.realpath(self.gen_dir) == (
+                os.path.realpath(self._current) if self._current else None):
+            raise ReleaseError(f"VICARIUS takes entries out of a new, unpublished generation only, "
+                               f"not {self.gen_dir}")
+        done = []
+        for name in gone:
+            label = labels.get(name) or os.path.splitext(name)[0] + '.txt'
+            for path in (os.path.join(self.gen_dir, 'all_images', os.path.basename(name)),
+                         os.path.join(self.gen_dir, 'all_labels', os.path.basename(label))):
+                if not os.path.lexists(path):
+                    continue
+                if os.path.islink(path) or os.stat(path).st_nlink > 1:
+                    os.unlink(path)
+                    done.append((path, 'unlinked'))
+                else:
+                    self._set_aside(path, rel_name=os.path.join(os.path.basename(self.gen_dir),
+                                                                os.path.relpath(path, self.gen_dir)))
+                    done.append((path, 'set aside'))
+        return done
+
+    def _carried_left_out(self, names, gone):
+        """The last release's left-out images still left out: not published
+        now, not newly gone, and their manifest row still image_missing, so
+        the record stays until the image is exported again."""
+        if not self._current:
+            return {}
+        try:
+            earlier = read_release(self._current).get('left_out') or {}
+        except (OSError, ValueError):
+            return {}
+        outcomes = manifest_outcomes(self.gen_dir)
+        return {n: why for n, why in earlier.items()
+                if n not in names and n not in gone and outcomes.get(os.path.splitext(n)[0]) == IMAGE_MISSING}
+
     def publish(self):
         """Name the finished generation's images in release.json and switch
         the pointer to it; then link the top names and move old generations aside.
@@ -1024,9 +1116,13 @@ class ExportAttempt:
         out of the release, recorded in it as left out with reason
         left_out_file_gone, its manifest row set to image_missing and named in
         the generation's export log and in files_gone_sentence for the page,
-        so one moved file never stops every later export. When every image
-        would be left out so and the last release held some, the publish is
-        refused (ImageFolderGone) and nothing changes.
+        so one moved file never stops every later export. Its link and label
+        entry are taken out of this new generation only (_take_out), so a
+        file put back later never brings back a link the manifest does not
+        count; the record stays in each later release while its manifest row
+        reads image_missing. When every image would be left out so and the
+        last release held some, the publish is refused (ImageFolderGone) and
+        nothing changes.
 
         Raises:
             ReleaseError: the generation names a file it does not hold at
@@ -1034,14 +1130,8 @@ class ExportAttempt:
             ImageFolderGone: every image is a link to a file that has gone,
                 where the last release held images; left unpublished likewise.
         """
-        names = names_from_export_manifest(self.gen_dir)
-        if names is None:
-            names = names_on_disk(self.gen_dir)
-        gone = sorted(set(gone_links(self.gen_dir, names)) | set(gone_images(self.gen_dir)))
-        labels = names
-        names = {n: lbl for n, lbl in names.items() if n not in gone}
-        if gone and not names and self._last_release_size() > 0:
-            raise ImageFolderGone(_folder_gone_sentence(self.gen_dir, gone, labels))
+        _step('publish_started')
+        labels, names, gone = self._left_out_plan()
         extra = {'generation': os.path.basename(self.gen_dir),
                  'previous': os.path.basename(self._current) if self._current else None}
         if gone:
@@ -1049,7 +1139,13 @@ class ExportAttempt:
             self.files_gone = gone
             self.files_gone_sentence = files_gone_sentence(self.gen_dir, gone, labels)
             self._log_left_out(self.files_gone_sentence)
-            extra['left_out'] = {n: LEFT_OUT_FILE_GONE for n in gone}
+            self.taken_out = self._take_out(gone, labels)
+            self._log_left_out("Taken out of the new generation " + os.path.basename(self.gen_dir) + ": "
+                               + "; ".join(f"{os.path.relpath(path, self.gen_dir)} ({how})"
+                                           for path, how in self.taken_out) + ".")
+        left_out = {**self._carried_left_out(names, gone), **{n: LEFT_OUT_FILE_GONE for n in gone}}
+        if left_out:
+            extra['left_out'] = dict(sorted(left_out.items()))
         previous = extra['previous']
         release = write_release(self.gen_dir, names, extra)
         _step('release_written')

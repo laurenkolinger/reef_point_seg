@@ -665,7 +665,8 @@ def test_a_release_is_never_written_naming_a_dangling_link():
     v = R.training_view(exp)
     check(frame_name(1) not in v.names and frame_name(6) in v.names,
           f"without the gone image and with the new one: {sorted(v.names)}")
-    check(frame_name(1) in v.unnamed_images, f"the gone image's link is said as not named: {v.unnamed_images}")
+    check(frame_name(1) not in v.unnamed_images and a.files_gone == [frame_name(1)],
+          f"the gone image's link is taken out of the release's generation and recorded left out: {v.unnamed_images} {a.files_gone}")
     with open(os.path.join(a.gen_dir, 'export_log.txt'), encoding='utf-8') as fh:
         log = fh.read()
     check(frame_name(1) in log and 'gone' in log, f"the export's log names what it left out: {log[-400:]}")
@@ -699,6 +700,86 @@ def test_an_earlier_label_file_gone_is_said_as_its_label_file():
     check('its label file is gone' in s and frame_name(2) in s and where in s,
           f"the sentence names the label file and where it was: {s}")
     check(pics[2] not in s, f"and not the image's own path, which is still there: {s}")
+
+
+
+def _entries(folder):
+    """Every name under folder, links included, relative to it."""
+    out = set()
+    for root, dirs, files in os.walk(folder):
+        for n in dirs + files:
+            out.add(os.path.relpath(os.path.join(root, n), folder))
+    return out
+
+
+def _contents(folder):
+    """sha256 of every image and label file with content under folder (links
+    not followed); records the publish rewrites by design (the manifest, the
+    log) are not images or labels and are not counted."""
+    out = set()
+    for root, _dirs, files in os.walk(folder):
+        for n in files:
+            q = os.path.join(root, n)
+            if not (os.path.basename(root) == 'all_labels' or n.lower().endswith(('.jpg', '.jpeg', '.png'))):
+                continue
+            if not os.path.islink(q) and os.path.isfile(q) and os.path.getsize(q):
+                with open(q, 'rb') as fh:
+                    out.add(hashlib.sha256(fh.read()).hexdigest())
+    return out
+
+
+def test_a_left_out_image_is_taken_out_of_the_new_generation_only():
+    """Images never deleted: the publish that leaves out an image whose file
+    has gone unlinks exactly its link and its label entry in the NEW,
+    unpublished generation; the published generation keeps every entry and
+    every file with content stays on disk. A label file whose only name is
+    in the new generation is moved to _superseded, never deleted."""
+    R = _rel()
+    d, exp, pics = first_release('a05_takeout_', n=6)
+    old = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    old_entries = _entries(old)
+    os.unlink(pics[1])
+    before = _contents(d)
+    a = export(exp, pics[6:7], ['0 0.1 0.1 0.2 0.1 0.2 0.2\n'])
+    gone, label = frame_name(1), os.path.splitext(frame_name(1))[0] + '.txt'
+    check(a.taken_out == [(os.path.join(a.gen_dir, 'all_images', gone), 'unlinked'),
+                          (os.path.join(a.gen_dir, 'all_labels', label), 'unlinked')],
+          f"exactly its link and label entry in the new generation are unlinked: {a.taken_out}")
+    check(not os.path.lexists(os.path.join(a.gen_dir, 'all_images', gone))
+          and not os.path.lexists(os.path.join(a.gen_dir, 'all_labels', label)), "and they are gone from it")
+    check(_entries(old) == old_entries, f"the generation published before keeps every entry: {sorted(old_entries - _entries(old))}")
+    check(before <= _contents(d), "no file with content is removed")
+    with open(pics[1], 'wb') as fh:
+        fh.write(b'\xff\xd8')
+    gen = a.gen_dir
+    solo = os.path.join(gen, 'all_labels', os.path.splitext(frame_name(3))[0] + '.txt')
+    with open(solo, 'rb') as fh:
+        text = fh.read()
+    os.unlink(solo)
+    with open(solo, 'wb') as fh:
+        fh.write(text + b'0 0.5 0.5 0.6 0.5 0.6 0.6\n')
+    os.unlink(pics[3])
+    b = export(exp, pics[7:8], [''])
+    how = dict((os.path.basename(q), h) for q, h in b.taken_out)
+    check(how.get(os.path.splitext(frame_name(3))[0] + '.txt') == 'unlinked',
+          f"a label file another generation also names is unlinked, its content staying there: {b.taken_out}")
+    check(os.path.isfile(solo), "the generation that held it keeps it")
+    with R.ExportAttempt(exp) as att:
+        write_batch(att.gen_dir, pics[8:9], [''])
+        lone = os.path.join(att.gen_dir, 'all_labels', os.path.splitext(frame_name(5))[0] + '.txt')
+        with open(lone, 'rb') as fh:
+            data = fh.read()
+        os.unlink(lone)
+        with open(lone, 'wb') as fh:
+            fh.write(data + b'0 0.2 0.2 0.3 0.2 0.3 0.3\n')
+        os.unlink(pics[5])
+        c_before = _contents(d)
+        att.publish()
+    how = dict((os.path.basename(q), h) for q, h in att.taken_out)
+    check(how.get(os.path.basename(lone)) == 'set aside', f"a label file whose only name is there is set aside: {att.taken_out}")
+    hold = os.path.join(exp, '_superseded')
+    check(any(os.path.basename(lone) in files for _r, _d, files in os.walk(hold)), "into _superseded, never deleted")
+    check(c_before <= _contents(d), "and still no file with content is removed")
 
 
 if __name__ == "__main__":

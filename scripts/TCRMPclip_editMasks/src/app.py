@@ -39,7 +39,7 @@ from mask_ops import (
     REVIEW_TAGGING_ENABLED, REVIEW_LOCKED_MSG, review_tag_requested,
 )
 from export_yolo import load_class_map, save_class_map, export_batch, update_data_yaml, NEG
-from _export_release import ExportAttempt, failure_sentence, gone_images  # noqa: E402
+from _export_release import ExportAttempt, failure_sentence, gone_images, link_target  # noqa: E402
 from render_overlay import render_segmentation_overlays
 from provenance import (compute_label_outcomes, ast_now, frames_with_ledger_drift,
                         read_prior_screening, write_provenance_frames)
@@ -1125,6 +1125,15 @@ def write_export_manifest(export_dir, entries):
             w.writerow(out)
 
 
+def _missing_label_sentence(image, path):
+    """The stop for an exported row whose label file is not there: which
+    file, where a link pointed, and what to do."""
+    if os.path.islink(path):
+        return (f"the label file {path} of image {image} is a link to {link_target(path)}, which is gone; "
+                f"put the file back there and export again")
+    return f"the label file {path} of image {image} is missing; put the file back there and export again"
+
+
 def reconcile_export(export_dir, manifest_entries):
     """Reconcile the on-disk export against the CUMULATIVE manifest.
 
@@ -1150,7 +1159,7 @@ def reconcile_export(export_dir, manifest_entries):
                 and e.get('image_file') not in gone]
     for e in exported:
         lp = os.path.join(export_dir, 'all_labels', e['label_file'])
-        assert os.path.exists(lp), f"routed frame {e['basename']} missing label file {lp}"
+        assert os.path.exists(lp), _missing_label_sentence(e.get('image_file') or e['basename'], lp)
     assert len(imgs) == len(exported), (
         f"all_images={len(imgs)} != exported={len(exported)} "
         f"(every routed non-review/non-scrap image must be on disk)")
@@ -4519,6 +4528,22 @@ def do_export():
                     f"(Step-3 eligibility should prevent this): {', '.join(missing_images)}")
             write_export_manifest(attempt.gen_dir, manifest_entries)
             reconcile_export(attempt.gen_dir, manifest_entries)
+            # An earlier export's image whose file has gone is left out of
+            # this release. Its exported mark is cleared, dated and saved to
+            # disk BEFORE the publish, so a cut after the switch still leaves
+            # it in the queue for when its file is back. A publish that would
+            # leave no image is refused here, before any mark changes.
+            files_gone = attempt.files_to_leave_out()
+            if files_gone:
+                with _store_write_lock:
+                    for fn in files_gone:
+                        seg = _find_segmentation(fn)
+                        if not seg:
+                            continue
+                        seg['exported'] = False
+                        seg['image_missing_at'] = seg.get('image_missing_at') or ast_now()
+                        _mark_dirty(filename=fn)
+                    flush_all()
             attempt.publish()
     except Exception as e:  # noqa: BLE001 - every cut leaves the release as it was
         log(f"[export] stopped before it was published: {e}")
@@ -4552,16 +4577,6 @@ def do_export():
             seg['exported'] = True
             seg.pop('image_missing_at', None)
             _stamp_provenance(seg, fn)
-            _mark_dirty(filename=fn)
-        # An earlier export's image whose file has gone is out of the release:
-        # its exported mark is cleared and the dated mark says since when, so
-        # it returns to the queue once its file is back.
-        for fn in attempt.files_gone:
-            seg = _find_segmentation(fn)
-            if not seg:
-                continue
-            seg['exported'] = False
-            seg['image_missing_at'] = seg.get('image_missing_at') or ast_now()
             _mark_dirty(filename=fn)
 
     # Marked here, before this route's own flush_all(), not left to
