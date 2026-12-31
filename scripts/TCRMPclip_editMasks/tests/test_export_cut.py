@@ -44,6 +44,7 @@ def main():
         import app as A
         import _export_cut_route as CASES
         CASES.run_cases(A, check, 'a05_em_')
+        CASES.run_gone_cases(A, check, 'a05_em_gone_')
     except Exception as e:  # noqa: BLE001
         check(False, f"the cases ran to the end: {e}\n{traceback.format_exc()}")
     print(f"\n{_pass} passed, {_fail} failed")

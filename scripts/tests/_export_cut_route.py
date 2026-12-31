@@ -192,3 +192,96 @@ def run_cases(A, check, prefix):
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "fixture removed")
+
+
+
+def _release(d):
+    """The current release.json of the export at d, as written."""
+    import _export_release as R
+    gen = os.path.realpath(os.path.join(d, R.RELEASE_DIR, R.CURRENT))
+    with open(os.path.join(gen, R.RELEASE_FILE), encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def _rows(d):
+    with open(os.path.join(d, 'export_manifest.csv'), newline='') as fh:
+        return {row['basename']: row for row in csv.DictReader(fh)}
+
+
+def _one_sentence(text):
+    return bool(text) and text[0].isupper() and text.endswith('.') and '\n' not in text \
+        and 'picture' not in text.lower() and 'frame' not in text.lower()
+
+
+def run_gone_cases(A, check, prefix):
+    """An image an earlier export linked whose file has gone, through the app's
+    own export route: the export says it on the page (count, first name, what
+    to do), release.json records it left out with reason file_gone, its
+    manifest row reads image_missing, its exported mark is cleared so it
+    returns to the queue once its file is back; a publish that would leave no
+    image where the last release had some is refused and changes nothing."""
+    import _export_release as R
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        names = ['POS1.jpg', 'POS2.jpg', 'POS3.jpg', 'POS4.jpg']
+        _seed(A, d, {n: _positive(d, n) for n in names})
+        client = A.app.test_client()
+        r = client.post('/api/export_batch')
+        check(r.status_code == 200 and len(_release(d)['images']) == 4,
+              f"gone: the first export publishes four images: {r.status_code} {(r.get_json() or {}).get('error')}")
+        moved = os.path.join(d, 'moved_away')
+        os.makedirs(moved)
+        os.rename(os.path.join(d, 'pictures', 'POS2.jpg'), os.path.join(moved, 'POS2.jpg'))
+        _add(A, d, ['POS5.jpg'])
+        r = client.post('/api/export_batch')
+        data = r.get_json() or {}
+        said = data.get('files_gone_sentence') or ''
+        check(r.status_code == 200 and data.get('ok'), f"gone: the next export answers 200: {r.status_code} {data.get('error')}")
+        check(_one_sentence(said) and said.startswith('1 image') and 'POS2.jpg' in said
+              and os.path.join(d, 'pictures', 'POS2.jpg') in said and 'back' in said,
+              f"gone: the page is told the count, the first name, where it was and what to do: {said!r}")
+        rel = _release(d)
+        check(rel.get('left_out') == {'POS2.jpg': R.LEFT_OUT_FILE_GONE} and 'POS2.jpg' not in rel['images']
+              and 'POS5.jpg' in rel['images'],
+              f"gone: release.json records it left out with reason file_gone: {rel.get('left_out')} {sorted(rel['images'])}")
+        row = _rows(d).get('POS2', {})
+        check(row.get('outcome') == 'image_missing' and not row.get('image_file') and not row.get('label_file'),
+              f"gone: its manifest row reads image_missing: {row}")
+        seg = A.session['segmentations']['POS2.jpg']
+        check(not seg.get('exported') and seg.get('image_missing_at'), f"gone: its exported mark is cleared: {seg.get('exported')}")
+        check('POS2.jpg' not in _disk_exported(d), "gone: and the saved record no longer marks it exported")
+        with open(os.path.join(d, 'export_log.txt'), encoding='utf-8') as fh:
+            check('POS2.jpg' in fh.read(), "gone: the export log names it")
+        os.rename(os.path.join(moved, 'POS2.jpg'), os.path.join(d, 'pictures', 'POS2.jpg'))
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        check('POS2.jpg' in A.session['review_files'], f"gone: with its file back it returns to the queue: {A.session['review_files']}")
+        r = client.post('/api/export_batch')
+        data = r.get_json() or {}
+        rel = _release(d)
+        check(r.status_code == 200 and 'POS2.jpg' in rel['images'] and not rel.get('left_out')
+              and not data.get('files_gone_sentence'),
+              f"gone: the next export publishes it again and says nothing more: {r.status_code} {data.get('error')} {rel.get('left_out')}")
+        check(A.session['segmentations']['POS2.jpg'].get('exported'), "gone: and marks it exported again")
+
+        # The whole image folder moved: no image would be left.
+        before = _view(d)
+        _add(A, d, ['POS6.jpg'])
+        os.rename(os.path.join(d, 'pictures'), os.path.join(d, 'pictures_moved'))
+        marked = {fn for fn, s in A.session['segmentations'].items() if s.get('exported')}
+        r = client.post('/api/export_batch')
+        data = r.get_json() or {}
+        err = data.get('error') or ''
+        check(r.status_code == 500 and 'image folder cannot be found' in err
+              and os.path.join(d, 'pictures') in err and 'back' in err and 'unchanged' in err,
+              f"folder gone: a publish that would leave no image is refused, naming the cause and the fix: {r.status_code} {err!r}")
+        check(_view(d) == before, "folder gone: the last release is exactly as it was")
+        check({fn for fn, s in A.session['segmentations'].items() if s.get('exported')} == marked,
+              "folder gone: and no exported mark changes")
+        os.rename(os.path.join(d, 'pictures_moved'), os.path.join(d, 'pictures'))
+        r = client.post('/api/export_batch')
+        check(r.status_code == 200 and len(_release(d)['images']) == 6,
+              f"folder gone: with the folder back the next export publishes all six: {r.status_code} {(r.get_json() or {}).get('error')}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "gone: fixture removed")

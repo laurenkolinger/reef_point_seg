@@ -309,6 +309,43 @@ def the_whole_account_matches_the_build():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def an_image_whose_file_is_gone_is_counted_as_the_set_lists_it():
+    """A set's image whose file has gone since the build is still one of the
+    set's images now: the preview counts it before, drops it for its missing
+    file with the warning, and equals the built set on every count."""
+    from _matrix.composite import build_composite, composite_root, preview_rebuild, rebuild_from_recipe
+    root = fresh_root()
+    try:
+        build_composite(root, "set_g", ["PA"], by="LO")
+        d = os.path.join(composite_root(root), "set_g")
+        check(meta(d)["n_images"] == 4, f"the set starts with 4 images: {meta(d)['n_images']}")
+        raw = os.path.join(root, RUN, "step4test_combinedAnnotate", "routed_input", "raw")
+        src = os.path.join(raw, N[104])
+        if not os.path.exists(src):
+            src = next(os.path.join(r, f) for r, _d, fs in os.walk(root) for f in fs
+                       if f == N[104] and "_composite" not in r)
+        moved = os.path.join(root, "moved_away")
+        os.makedirs(moved)
+        os.rename(src, os.path.join(moved, N[104]))
+        pv = preview_rebuild(root, "set_g")
+        a = pv.get("account") or {}
+        check(a.get("images_before") == 4 and a.get("images_after") == 3,
+              f"the preview counts the gone image among the set's 4 now, 3 after: {a}")
+        check(a.get("outlined_dropped") == {"missing_image": 1},
+              f"and drops it because its file is no longer found: {a.get('outlined_dropped')}")
+        warns = pv.get("preview_warnings") or []
+        check(any(w.startswith("This rebuild drops 1 outlined image: ") and "no longer found" in w for w in warns),
+              f"with the warning: {warns}")
+        res = rebuild_from_recipe(root, "set_g", "AL")
+        keys = ("images_before", "images_after", "outlined_before", "outlined_kept", "outlined_added",
+                "outlined_dropped", "negatives_before", "negatives_kept", "negatives_added", "negatives_dropped")
+        built = res.get("account") or {}
+        check(all(built.get(k) == a.get(k) for k in keys) and len(keys) == 10,
+              f"the built set's account equals the preview on all ten counts: {built} {a}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def the_warning_names_the_biggest_reasons():
     from _matrix.composite import _keeps_none_warning
     counts = {"unanswered": 1438, "pending": 46, "unlabelled": 3, "unsigned": 17, "conflicting": 260}
@@ -478,6 +515,7 @@ def main():
                the_preview_says_what_a_rebuild_would_do_and_writes_nothing,
                the_warning_names_the_biggest_reasons,
                the_whole_account_matches_the_build,
+               an_image_whose_file_is_gone_is_counted_as_the_set_lists_it,
                a_set_built_from_every_project_keeps_its_projects, refusals_change_nothing,
                the_route_and_the_page):
         print(f"\n== {fn.__name__}")
