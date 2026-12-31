@@ -932,22 +932,40 @@ def decide_image(src, name, lines, image_rows, label_rows_, class_map):
         for r in rs:
             if r['kind'] == 'conflict' and r['decision'] == EXCLUDE:
                 return None, _why(r)
-    negative = any(r['decision'] == NEGATIVE for r in image_rows)
-    out, dropped = [], []
+    image_negative = any(r['decision'] == NEGATIVE for r in image_rows)
+    out, dropped, absent = [], [], set()
     for cid, coords in lines:
         acting = [r for r in label_rows_.get((name, src.code_of(cid)), []) if r['decision'] != KEEP]
         drop = [r for r in acting if r['decision'] in (EXCLUDE, NEGATIVE)]
         relabel = [r for r in acting if r['decision'] == RELABEL]
         if drop:
-            negative = negative or any(r['decision'] == NEGATIVE for r in drop)
+            absent |= {r['label'] for r in drop if r['decision'] == NEGATIVE}
             dropped += drop
         elif relabel:
             out.append((class_map[relabel[0]['relabel_to']], coords))
         else:
             out.append((cid, coords))
-    if lines and not out and not negative:
+    if not lines or out or image_negative:
+        return out, ''
+    if not absent:
         return None, 'its only outlines were excluded: ' + '; '.join(sorted({_why(r) for r in dropped}))
-    return out, ''
+    return _emptied_by_absent_labels(src, name, sorted(absent), dropped)
+
+
+def _emptied_by_absent_labels(src, name, absent, dropped):
+    """([], '') when a frame the decisions leave with no outline may train as a
+    negative: every other label its source asks is signed absent on its saved
+    record. Otherwise (None, why): an empty file would teach those labels
+    absent where nobody recorded it, so the frame is excluded."""
+    others = [c for c in src.labels if c not in absent]
+    seg = (src.segs.get(os.path.splitext(name)[0]) or (None, None))[1]
+    if not others or NEG.labels_confirmed_absent(seg, others):
+        return [], ''
+    unsigned = [c for c in others if not NEG.labels_confirmed_absent(seg, [c])]
+    return None, (f"recording {', '.join(absent)} absent leaves it with no outline, and "
+                  f"{', '.join(unsigned)} {'is' if len(unsigned) == 1 else 'are'} not recorded absent on it, so an "
+                  f"empty label file would teach {', '.join(unsigned)} absent: "
+                  + '; '.join(sorted({_why(r) for r in dropped})))
 
 
 def _write_label(path, lines):
