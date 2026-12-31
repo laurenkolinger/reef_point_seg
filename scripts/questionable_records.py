@@ -709,8 +709,7 @@ def _read_decisions(path):
     """(rows, the file's bytes) of a decisions file.
 
     Raises:
-        DecisionError: missing, too large, not UTF-8 CSV, missing a column,
-            naming no record, or naming a record twice.
+        DecisionError: missing, too large, or not a decisions file (parse_decisions).
     """
     try:
         size = os.path.getsize(path)
@@ -719,15 +718,28 @@ def _read_decisions(path):
                                 f"{MAX_DECISIONS_BYTES}, so it was not read.")
         with open(path, 'rb') as fh:
             data = fh.read()
+    except DecisionError:
+        raise
+    except OSError as e:
+        raise DecisionError(f"The decisions file {path} cannot be read ({e}).") from e
+    return parse_decisions(data, path), data
+
+
+def parse_decisions(data, path):
+    """The rows of a decisions file's bytes (path names it in a refusal).
+
+    Raises:
+        DecisionError: not UTF-8 CSV, missing a column, naming no record, or
+            naming a record twice.
+    """
+    try:
         text = data.decode('utf-8-sig')
         if '\0' in text:
             raise ValueError('it holds a NUL byte')
         reader = csv.DictReader(io.StringIO(text, newline=''))
         rows = [dict(r) for r in reader]
         header = reader.fieldnames or []
-    except DecisionError:
-        raise
-    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as e:
+    except (UnicodeDecodeError, csv.Error, ValueError) as e:
         raise DecisionError(f"The decisions file {path} cannot be read as UTF-8 CSV ({e}).") from e
     missing = [f for f in DECISION_FIELDS if f not in header]
     if missing:
@@ -743,7 +755,7 @@ def _read_decisions(path):
     for r in rows:
         for f in DECISION_FIELDS:
             r[f] = (r.get(f) or '').strip()
-    return rows, data
+    return rows
 
 
 def read_decisions(path):

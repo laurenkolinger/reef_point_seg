@@ -30,7 +30,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,7 +45,6 @@ _R = []
 SCRIPT = os.path.join(SCRIPTS, 'thesis_freeze.py')
 PY = sys.executable
 LINE = '0 0.100000 0.100000 0.400000 0.100000 0.400000 0.400000'
-NEG_OK = {'masks': [], 'reviewed': True, 'label_outcomes': None}
 
 
 def _tf():
@@ -223,7 +221,6 @@ def test_a_split_manifest_pins_win():
 
 # ---------------------------------------------------------------- refusals
 def test_make_refuses_and_writes_nothing():
-    F = _tf()
     root, (pa, mc) = two_releases('a07_ref_')
     d = QT.tmpdir('a07_ref_out_')
     out = os.path.join(d, 'freeze.json')
@@ -250,7 +247,6 @@ def test_make_refuses_and_writes_nothing():
         fh.write('\n')
     refused(lambda: make([pa2, mc], out), ['decisions', 'changed'])
     check(not os.path.exists(out), "nothing was written")
-    F  # noqa: B018
 
 
 def test_two_decisions_files_and_two_pictures_under_one_name_are_refused():
@@ -349,6 +345,23 @@ def test_command_line_end_to_end():
     r = subprocess.run([PY, '-B', SCRIPT, 'make', '--release', pa, '--classes', 'PA,MC', '--version', 'x',
                         '--by', 'AT', '--out', out], capture_output=True, text=True)
     check(r.returncode == 2 and 'already' in r.stderr, f"make refuses an existing file with exit 2: {r.stderr[-300:]}")
+
+
+def test_three_makes_at_once_write_one_freeze():
+    root, (pa, mc) = two_releases('a07_race_')
+    d = QT.tmpdir('a07_race_out_')
+    out = os.path.join(d, 'freeze.json')
+    cmd = [PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC',
+           '--version', 'thesis-v1', '--by', 'AT', '--out', out]
+    procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+    results = [(p.wait(timeout=300), p.stderr.read()) for p in procs]
+    for p in procs:
+        p.stdout.close()
+        p.stderr.close()
+    codes = sorted(c for c, _e in results)
+    check(codes == [0, 2, 2] and all('already' in e for c, e in results if c), f"one make wins: {codes} {results}")
+    check(_tf().verify_freeze(out)['problems'] == [], "the one written verifies")
+    check(os.listdir(d) == ['freeze.json'], f"no temporary file is left beside it: {os.listdir(d)}")
 
 
 if __name__ == "__main__":
