@@ -134,6 +134,41 @@ def main():
           "no label file is written for either")
     A.session['target_labels'] = []
 
+    # A04-6 and A04-7: a project asking about PA alone, one accepted MC mask in
+    # the batch, and an OA outline beside a mask waiting for an expert ID.
+    d3 = tempfile.mkdtemp(prefix='a04_edit3_')
+    mc = {'id': 1, 'status': 'accepted', 'species': 'MC', 'reviewer': 'AT', 'polygon_norm': POLY}
+    flag = {'id': 2, 'status': 'accepted', 'review': True, 'species': 'REVIEW', 'polygon_norm': POLY}
+    third = {}
+    for name, kw in (('N1.jpg', {}), ('N2.jpg', {}), ('MCX.jpg', {'masks': [mc]}),
+                     ('EXP.jpg', {'masks': [dict(oa), flag]})):
+        p = os.path.join(d3, name)
+        Image.new('RGB', (64, 48), (1, 2, 3)).save(p)
+        seg = {'image_path': name, 'image_path_abs': p, 'image_width': 64, 'image_height': 48,
+               'masks': [], 'reviewed': True, 'label_outcomes': {'PA': absent()}}
+        seg.update(kw)
+        third[name] = seg
+    A.session['segmentations'] = third
+    A.session['export_dir'] = d3
+    A.session['input_dir'] = d3
+    A.session['class_map'] = {'PA': 0}
+    A.session['target_labels'] = [{'code': 'PA'}]
+    A._build_review_list()
+    r3 = A.app.test_client().post('/api/export_batch')
+    data3 = r3.get_json() or {}
+    labels3 = sorted(os.listdir(os.path.join(d3, 'all_labels')))
+    check(labels3 == ['MCX.txt', 'N1.txt', 'N2.txt'],
+          f"N1 and N2 stay negatives beside the unasked MC outline, EXP is not written: {labels3}")
+    check(data3.get('left_out') == {'expert_beside_outline': 1},
+          f"EXP is left out, waiting for the expert: {data3.get('left_out')}")
+    check(not A.session['segmentations']['EXP.jpg'].get('exported') and 'EXP.jpg' in A.session['review_files'],
+          "EXP is not marked exported and stays in the queue")
+    with open(os.path.join(d3, 'export_manifest.csv'), newline='') as fh:
+        rows3 = {row['basename']: row for row in csv.DictReader(fh)}
+    check(rows3['EXP']['outcome'] == 'left_out_expert_beside_outline' and rows3['EXP']['label_file'] == '',
+          f"EXP's row says why and names no label file: {rows3['EXP']['outcome']}")
+    A.session['target_labels'] = []
+
 
 try:
     main()

@@ -168,13 +168,52 @@ def accepted_polygon_blocks_and_open_frames_stay_out():
         shutil.rmtree(root, ignore_errors=True)
 
 
+E = {n: f"TCRMP20161003_clip_BPT_T{n}.jpg" for n in range(401, 405)}
+
+
+def outline_beside_expert_flag_stays_out():
+    """A04-7: an image with an accepted outline beside a mask waiting for an
+    expert ID is no negative for the other labels, because the flagged mask
+    may be one of them: it is left out, counted and named, in a build of
+    either label set."""
+    root = tempfile.mkdtemp(prefix="a04_composite3_")
+    try:
+        project(root, "run_a_20261004_aaaaaa", "a", {
+            E[401]: ([mask(0, "OA"), mask(1, "REVIEW", review=True)], {"label_outcomes": {"PA": absent()}}),
+            E[402]: ([mask(0, "OA"), mask(1, "REVIEW", review=True, status="rejected")],
+                     {"label_outcomes": {"PA": absent()}}),
+            E[403]: ([], {"label_outcomes": {"PA": absent(), "OA": absent()}}),
+            E[404]: ([mask(0, "PA")], {}),
+        })
+        res = build_composite(root, "a04_pa_oa_exp", ["PA", "OA"], by="lo")
+        out = os.path.join(root, "_composite", "a04_pa_oa_exp")
+        written = sorted(os.path.splitext(n)[0][-4:] for n in os.listdir(os.path.join(out, "all_labels")))
+        check(written == ["T402", "T403", "T404"], f"T401 waits for the expert; T402's flag was rejected: {written}")
+        left = res.get("left_out") or {}
+        check(left == {"expert_beside_outline": 1}, f"T401 is counted by its own reason: {left}")
+        lines = res.get("left_out_lines") or []
+        check(len(lines) == 1 and "expert" in lines[0], f"and named on the page: {lines}")
+        res2 = build_composite(root, "a04_pa_exp", ["PA"], by="lo")
+        negs2 = sorted(os.path.splitext(s)[0][-4:] for s in res2["negatives"])
+        check("T401" not in negs2, f"in a PA build T401 is no PA negative while its flag waits: {negs2}")
+        check((res2.get("left_out") or {}).get("expert_beside_outline") == 1,
+              f"it is left out by the same reason: {res2.get('left_out')}")
+        where = res2.get("left_out_where", "")
+        check(where == "They wait in their annotator's queue.",
+              f"the build answer says where the left-out images wait: {where!r}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def page_says_left_out():
     """A04-5: the label matrix's build result states the rule and shows the left-out count."""
     js = open(os.path.join(_HERE, "..", "static", "matrix_stats.js"), encoding="utf-8").read()
     check("Negatives are images in the set with no mask for these labels" not in js,
           "the old definition of a negative is gone from the page")
-    check("Negatives are images a person reviewed and recorded every label of the set absent, signed and dated." in js,
-          "the negatives tooltip says what counts as a confirmed negative")
+    check("Negatives are images on which a person recorded every label of the set absent, signed and dated." in js
+          and "a person reviewed and recorded" not in js,
+          "the negatives tooltip says what counts as a confirmed negative, in the shorter words")
+    check("j.left_out_where" in js, "the left-out block says where those images wait")
     check("j.left_out_heading" in js and "j.left_out_lines" in js and "skipped (pending review only)" not in js,
           "the result line shows the left-out heading and lines in place of the skipped line")
     check("'class': 'mx-cell-dim left-out'" in js, "the left-out block has its own class, so it takes a row of its own")
@@ -187,6 +226,7 @@ def page_says_left_out():
 try:
     main()
     accepted_polygon_blocks_and_open_frames_stay_out()
+    outline_beside_expert_flag_stays_out()
     page_says_left_out()
 except Exception:
     traceback.print_exc()

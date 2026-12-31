@@ -40,6 +40,8 @@ os.environ.setdefault('TCRMP_REVIEW_BATCH_SIZE', '20')
 
 import export_yolo as EY  # noqa: E402
 import provenance as PV  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
+from _reefreview import negatives as NEG  # noqa: E402
 
 _fail = 0
 _pass = 0
@@ -314,6 +316,52 @@ def test_export_labels_and_open_frames():
           f"an export that names no label confirms no negative: {st3.get('left_out')}")
 
 
+def test_unasked_label_and_expert_flag_beside_outline():
+    """A04-6: one accepted mask of a label the project does not ask about
+    never turns the project's signed negatives into unanswered frames; the
+    rule runs over the export's labels only, in this batch and the next.
+    A04-7: an outline beside a mask waiting for an expert ID is left out,
+    counted and named, and stays in the queue."""
+    section("9. a project asking PA and OA, one accepted MC mask, and an outline beside an expert flag")
+    d = tempfile.mkdtemp(prefix='a04_unasked_')
+    out = os.path.join(d, 'out')
+
+    def f(name, **kw):
+        seg = {'image_path': name, 'image_path_abs': img(d, name), 'image_width': 64,
+               'image_height': 48, 'masks': [], 'reviewed': True,
+               'label_outcomes': {'PA': absent(), 'OA': absent()}}
+        seg.update(kw)
+        return seg
+
+    mc = {'id': 1, 'status': 'accepted', 'species': 'MC', 'reviewer': 'AT', 'polygon_norm': POLY}
+    oa = {'id': 1, 'status': 'accepted', 'species': 'OA', 'reviewer': 'AT', 'polygon_norm': POLY}
+    flag = {'id': 2, 'status': 'accepted', 'review': True, 'species': 'REVIEW', 'polygon_norm': POLY}
+    segs = {
+        'N1.jpg': f('N1.jpg'),
+        'N2.jpg': f('N2.jpg'),
+        'MC.jpg': f('MC.jpg', masks=[mc],
+                    label_outcomes={'PA': absent(), 'OA': absent(), 'MC': dict(absent(), outcome='found_manual')}),
+        'EXP.jpg': f('EXP.jpg', masks=[oa, flag]),
+    }
+    st = EY.export_batch(segs, out, {'PA': 0, 'OA': 1}, symlink=False, reviewer='AT', labels=['PA', 'OA'])
+    written = sorted(os.listdir(os.path.join(out, 'all_labels')))
+    check(written == ['MC.txt', 'N1.txt', 'N2.txt'],
+          f"N1 and N2 are negatives beside the MC outline; EXP is not written: {written}")
+    check(st.get('exported_empty') == 2, f"two negatives, N1 and N2: {st.get('exported_empty')}")
+    ebo = getattr(NEG, 'EXPERT_BESIDE_OUTLINE', 'expert_beside_outline')
+    check(st.get('left_out') == {ebo: 1} and (st.get('left_out_frames') or {}) == {'EXP.jpg': ebo},
+          f"EXP is left out, waiting for the expert: {st.get('left_out')} {st.get('left_out_frames')}")
+    lines = st.get('left_out_lines') or []
+    check(len(lines) == 1 and 'expert' in lines[0] and ': ' in lines[0],
+          f"its line names the reason and how it is settled: {lines}")
+
+    out2 = os.path.join(d, 'out2')
+    st2 = EY.export_batch({'N3.jpg': f('N3.jpg')}, out2, {'PA': 0, 'OA': 1, 'MC': 2}, symlink=False,
+                          reviewer='AT', labels=['PA', 'OA'])
+    check(st2.get('exported_empty') == 1 and not st2.get('left_out'),
+          f"a later batch whose class map holds MC still writes the signed negative: {st2.get('left_out')}")
+
+
 def test_summary_line_in_both_pages():
     """Both annotators' export summary shows the left-out sentence (markup
     only: the line is rendered by doExport from the route's answer)."""
@@ -331,7 +379,7 @@ def test_summary_line_in_both_pages():
 
 
 for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_export_labels_and_open_frames,
-           test_summary_line_in_both_pages):
+           test_unasked_label_and_expert_flag_beside_outline, test_summary_line_in_both_pages):
     try:
         fn()
     except Exception:

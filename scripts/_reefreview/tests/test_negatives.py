@@ -251,14 +251,14 @@ def main():
     check(list(N.count_left_out([N.PENDING, N.UNANSWERED])) == [N.UNANSWERED, N.PENDING],
           "keys follow the fixed reason order")
     text = N.left_out_sentence({N.UNANSWERED: 132, N.PENDING: 1})
-    check('133' in text and '132' in text and 'never reviewed' in text.lower(),
+    check('133' in text and '132' in text and 'no absent answer saved' in text.lower(),
           f"left_out_sentence names the total and each reason: {text}")
     check(N.left_out_sentence({}) == '', "nothing left out: no sentence")
     counts = {N.UNANSWERED: 132, N.PENDING: 1}
     check(N.left_out_heading(counts) == "133 frames left out, not exported as negatives:",
           f"the heading names the total: {N.left_out_heading(counts)}")
-    check(N.left_out_lines(counts) == ["132 never reviewed or with no absent answer",
-                                       "1 with a mask not yet accepted or rejected"],
+    check(N.left_out_lines(counts) == ["132 with no absent answer saved: open each and save it",
+                                       "1 with a mask not yet accepted or rejected: accept or reject it"],
           f"one line per reason, the count first, for the summary on screen: {N.left_out_lines(counts)}")
     check(text == N.left_out_heading(counts) + " " + "; ".join(N.left_out_lines(counts)) + ".",
           "the one-line sentence is the heading and the lines, separated by semicolons")
@@ -321,12 +321,57 @@ def main():
               "an OA outline beside an undecided mask with no label: pending")
         check(es(frame(masks=[oa, mask('pending', species='ZZ')]), ['PA', 'OA']) == N.POSITIVE,
               "an undecided mask of a code outside the export does not hold the frame")
-        check(es(frame(masks=[oa, mask('pending', species='PA', review=True)]), ['PA', 'OA']) == N.POSITIVE,
-              "an expert flag beside an outline goes to the expert, as before")
+        check(es(frame(masks=[oa, mask('pending', species='PA', review=True)]), ['PA', 'OA'])
+              == getattr(N, 'EXPERT_BESIDE_OUTLINE', 'missing'),
+              "an OA outline beside a mask waiting for an expert ID is left out: that mask may be PA (A04-7)")
         check(es(frame(masks=[oa]), ['PA', 'OA']) == N.POSITIVE, "an OA outline alone: positive")
         check(es(frame(masks=[mask('pending')]), ['PA']) == N.PENDING, "an undecided mask alone: pending, as before")
         check(es(frame(masks='x'), ['PA']) == N.UNREADABLE, "unreadable stays unreadable")
         check(es(frame(scrapped=True), ['PA']) == N.SCRAPPED, "scrapped stays scrapped")
+
+    section("A04-6: only the export's own labels take part; every reason says how to settle it")
+    if callable(es):
+        mc = frame(masks=[mask(species='MC')],
+                   label_outcomes={'PA': absent(), 'OA': absent(), 'MC': dict(absent(), outcome='found_manual')})
+        check(es(mc, ['PA', 'OA']) == N.POSITIVE, "a frame holding only an unasked MC outline exports with it")
+        signed = frame(label_outcomes={'PA': absent(), 'OA': absent()})
+        check(es(signed, ['PA', 'OA']) == N.CONFIRMED_NEGATIVE,
+              "PA and OA asked and both signed absent: a negative whatever other labels the batch holds")
+    for reason in N.LEFT_OUT_REASONS:
+        action = getattr(N, 'REASON_ACTION', {}).get(reason, '')
+        check(bool(action) and ',' not in action and not action.endswith('.'),
+              f"{reason} says in a few words how to settle it: {action!r}")
+        line = N.left_out_lines({reason: 2})
+        check(line == [f"2 {N.REASON_SHORT.get(reason)}: {action}"],
+              f"{reason}: the summary line names the reason, then how to settle it: {line}")
+    check('never reviewed or' not in N.REASON_SHORT.get(N.UNANSWERED, ''),
+          "the unanswered reason names one state, not two joined with or")
+
+    section("A04-7: an outline beside a mask waiting for an expert ID is left out, waiting for the expert")
+    ebo = getattr(N, 'EXPERT_BESIDE_OUTLINE', None)
+    check(ebo in N.LEFT_OUT_REASONS, f"the reason is counted and named: {ebo}")
+    if callable(es) and ebo:
+        oa = mask(species='OA')
+        flag = mask(species='REVIEW', review=True)
+        check(es(frame(masks=[oa, dict(flag, id=2)]), ['PA']) == ebo,
+              "an OA outline beside an expert flag, export of PA: left out (the flag may be PA)")
+        check(es(frame(masks=[oa, dict(flag, id=2)]), ['PA', 'OA']) == ebo,
+              "the same frame in an export of PA and OA: left out")
+        check(es(frame(masks=[oa, dict(flag, id=2, status='rejected')]), ['PA', 'OA']) == N.POSITIVE,
+              "a rejected expert flag holds nothing back")
+        check(es(frame(masks=[dict(flag, id=2)]), ['PA']) == N.AWAITING_EXPERT,
+              "an expert flag alone still goes to the expert")
+        check(bool(N.REASON_TEXT.get(ebo, '')) and bool(N.REASON_SHORT.get(ebo, '')),
+              "the reason has its sentence and its short words")
+    where = getattr(N, 'left_out_where', None)
+    check(callable(where), "the rule module says where left-out images wait")
+    if callable(where):
+        check(where({N.UNANSWERED: 1}, noun='image') == "They wait in their annotator's queue.",
+              f"left out for a person: they wait in the queue: {where({N.UNANSWERED: 1}, noun='image')}")
+        check(where({N.UNANSWERED: 1, N.AWAITING_EXPERT: 1}, noun='image')
+              == "Images waiting for an expert ID go to the expert; the others wait in their annotator's queue.",
+              f"with expert flags: {where({N.UNANSWERED: 1, N.AWAITING_EXPERT: 1}, noun='image')}")
+        check(where({}, noun='image') == '', "nothing left out: no line")
 
 
 try:
