@@ -231,9 +231,14 @@
   function row(rec) {
     const tr = document.createElement('tr');
     tr.classList.toggle('is-undecided', !current(rec).decision);
-    tr.append(textCell(rec.scope, 'rel-scope', rec.scope));
+    const where = textCell(rec.scope, 'rel-scope', rec.scope);
+    const image = document.createElement('div');
+    image.className = 'rel-image';
+    image.textContent = rec.image || 'whole source';
+    if (rec.image) image.title = rec.image;
+    where.append(image);
+    tr.append(where);
     tr.append(textCell(S.data.kinds[rec.kind].words, 'rel-kind'));
-    tr.append(textCell(rec.image || 'whole source', 'rel-image', rec.image));
     const label = document.createElement('td');
     if (rec.label) label.append(named(rec.label, rec.label_name));
     tr.append(label);

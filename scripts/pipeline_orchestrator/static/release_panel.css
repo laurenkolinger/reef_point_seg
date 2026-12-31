@@ -17,11 +17,10 @@
 /* The table scrolls sideways inside its own wrapper, never the page. */
 .vega-release .rel-table-wrap { overflow-x: auto; contain: inline-size; margin-top: 8px;
   border: 1px solid var(--border); border-radius: var(--radius-lg); }
-.vega-release .rel-table { table-layout: fixed; width: 100%; min-width: 1090px; border-collapse: separate; border-spacing: 0;
+.vega-release .rel-table { table-layout: fixed; width: 100%; min-width: 950px; border-collapse: separate; border-spacing: 0;
   font: 400 13px/1.45 var(--font-body); font-variant-numeric: tabular-nums; color: var(--text); }
-.vega-release .rel-col-scope { width: 116px; }
+.vega-release .rel-col-record { width: 150px; }
 .vega-release .rel-col-kind { width: 128px; }
-.vega-release .rel-col-image { width: 150px; }
 .vega-release .rel-col-label { width: 132px; }
 .vega-release .rel-col-proposed { width: 170px; }
 .vega-release .rel-col-decision { width: 224px; }
@@ -37,6 +36,7 @@
 .vega-release .rel-table tbody tr:hover { background: var(--surface-light); }
 .vega-release .rel-table tr.is-undecided td:first-child { box-shadow: inset 3px 0 0 var(--warning); }
 .vega-release .rel-scope, .vega-release .rel-image { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vega-release .rel-image { margin-top: 2px; font-size: 12px; color: var(--text-dim); }
 .vega-release .rel-clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere; }
 .vega-release .rel-why { color: var(--text-dim); font-size: 12px; -webkit-line-clamp: 2; }
@@ -60,7 +60,3 @@
 .vega-release .rel-opts .opt .count { grid-column: 2; margin-left: 0; }
 .vega-release .rel-opts .opt > span { overflow-wrap: anywhere; }
 .vega-release .btn:disabled { cursor: default; }
-
-@media (max-width: 1000px) {
-  .vega-release .rel-col-image { width: 132px; }
-}
