@@ -56,6 +56,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -63,7 +64,9 @@ if SCRIPTS_DIR not in sys.path:
 
 import _export_release as R  # noqa: E402
 import check_project_integrity as CPI  # noqa: E402
+import run_snapshots_home as RSH  # noqa: E402
 from _reefreview import negatives as NEG  # noqa: E402
+from _superseded import SUPERSEDED_DIR_NAME  # noqa: E402
 
 KEEP, EXCLUDE, RELABEL, NEGATIVE = 'keep', 'exclude', 'relabel', 'record_as_negative'
 ACTIONS = (KEEP, EXCLUDE, RELABEL, NEGATIVE)
@@ -72,32 +75,54 @@ ACTIONS = (KEEP, EXCLUDE, RELABEL, NEGATIVE)
 KINDS = {
     'source': ((KEEP, EXCLUDE), 'source'),
     'integrity': ((KEEP, EXCLUDE), 'source'),
-    'unrecorded_negative': ((KEEP, EXCLUDE, NEGATIVE), 'image'),
+    # keep would train the same empty file as record_as_negative, so it is not offered.
+    'unrecorded_negative': ((EXCLUDE, NEGATIVE), 'image'),
     'unasked_label': ((KEEP, EXCLUDE, RELABEL), 'label'),
     'popup_class': ((KEEP, EXCLUDE, RELABEL), 'label'),
     'conflict': ((KEEP, EXCLUDE, NEGATIVE), 'label'),
     'pending_mask': ((KEEP, EXCLUDE), 'image'),
     'edited_after_export': ((KEEP, EXCLUDE), 'image'),
+    'left_release': ((KEEP, EXCLUDE), 'image'),
     'test_project_in_set': ((KEEP, EXCLUDE), 'image'),
 }
 KIND_ORDER = list(KINDS)
-DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'evidence', 'model_hint', 'choices',
-                   'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note']
+DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'label_name', 'evidence', 'model_hint', 'choices',
+                   'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note',
+                   'content_key']
+# What a decision is about: the content key is a hash over these, written in
+# the last column, so a row edited by hand or a sheet sorted on some columns
+# only no longer matches its own key and is refused, naming the row.
+KEY_FIELDS = ('record_id', 'scope', 'kind', 'image', 'label', 'evidence')
+# The columns the list writes and a person never edits: each must equal the
+# fresh list's for the same record when a release is built.
+LISTED_FIELDS = ('scope', 'kind', 'image', 'label', 'evidence', 'choices', 'proposed', 'reason')
+KEY_PREFIX = 'K-'
+KEY_HEX = 16
 PERSON_FIELDS = ('decision', 'relabel_to', 'decided_by', 'decided_at', 'note')
 PROPOSED_PREFIX = 'proposed: '
 # The label codes Step 5's category popup offers beside a project's own
 # labels (scripts/TCRMPclip_segmentImages/src/app.py, POPUP_CATEGORY_CODES;
 # a test holds the two equal).
 POPUP_CATEGORY_CODES = ('SPO', 'MACA', 'GORG', 'TURF')
-INITIALS_RE = re.compile(r'^[A-Za-z]{2,4}$')
-DECIDED_AT_RE = re.compile(r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}')
+INITIALS_RE = re.compile(r'^[A-Z]{2,4}$')
+# A signed time: a date and a time to the minute or second, then AST or an
+# offset such as -04:00 or +0000 (2027-01-01 10:00 AST, 2027-01-01T10:00:00-04:00).
+DECIDED_AT_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*(AST|[+-]\d{2}:?\d{2})$')
+MAX_OFFSET_HOURS = 14
 TEST_NAME_RE = re.compile(r'test', re.IGNORECASE)
 MAX_DECISIONS_BYTES = 50 * 1024 * 1024
 COORD_PLACES = 5  # label coordinates are compared to five decimals (exports write six)
 DECISIONS_COPY = 'decisions.csv'
+# With no folder named, a release goes to <VEGA's data folder>/releases/<scope>_release_<stamp>.
+RELEASES_SUBFOLDER = 'releases'
+RELEASE_NAME = '{scope}_release_{stamp}'
 COMPOSITE_DIRNAME = '_composite'
 EXPORT_YOLO = os.path.join(SCRIPTS_DIR, 'TCRMPclip_editMasks', 'src', 'export_yolo.py')
 EXIT_UNDECIDED, EXIT_REFUSED = 1, 2
+# The platform species table: every code a person reads is written with its
+# full name from it, such as PA (Porites astreoides).
+SPECIES_TABLE = CPI.DEFAULT_VOCAB
+_SPECIES_NAMES = {}
 # Where the evaluation step keeps a model's predictions on a held-out split,
 # beside the metrics.json that names its classes.
 PREDICTION_GLOBS = (os.path.join('run_*', 'step7_evaluateModel', '*', 'val_run', 'predictions.json'),
@@ -119,6 +144,28 @@ def _load_export_yolo():
 
 
 EY = _load_export_yolo()
+
+
+# ---------------------------------------------------------------- names
+def species_names():
+    """{code: full name} from the platform species table, read once; {} when it cannot be read."""
+    if not _SPECIES_NAMES:
+        _header, rows, err = CPI.load_csv(SPECIES_TABLE)
+        if not err:
+            _SPECIES_NAMES.update({r['code'].strip(): r['name'].strip() for r in rows
+                                   if (r.get('code') or '').strip() and (r.get('name') or '').strip()})
+    return _SPECIES_NAMES
+
+
+def named(code):
+    """'PA (Porites astreoides)' for a code the species table names, else the code as it is."""
+    name = species_names().get(code)
+    return f"{code} ({name})" if name else code
+
+
+def named_list(codes, empty='none'):
+    """Codes with their names, comma separated, or empty when there are none."""
+    return ', '.join(named(c) for c in codes) or empty
 
 
 # ---------------------------------------------------------------- sources
@@ -159,6 +206,13 @@ class Source:
             return dict(self.view.names)
         return R.names_on_disk(self.view.root)
 
+    @property
+    def withdrawn(self):
+        """{image name: (label file, picture, stamp)} of the frames an export took out of this project's release."""
+        if not hasattr(self, '_withdrawn'):
+            self._withdrawn = withdrawn_frames(self)
+        return self._withdrawn
+
     def label_path(self, lbl):
         return os.path.join(self.view.label_dir, lbl)
 
@@ -171,6 +225,37 @@ class Source:
             if i == cid:
                 return code
         return f'#{cid}'
+
+
+def withdrawn_frames(src):
+    """{image name: (label file, picture, stamp)} of a project's frames an
+    export took out of the release: not in the release now, their saved
+    record kept and not scrapped, their picture on disk, and their last
+    released label file set aside by the export under
+    <export folder>/_superseded/<stamp>/all_labels/ (the newest stamp wins)."""
+    holding = os.path.join(src.folder, SUPERSEDED_DIR_NAME)
+    if src.kind != 'project' or src.view is None or not os.path.isdir(holding):
+        return {}
+    released = set(src.names)
+    waiting = {stem: key for stem, (key, seg) in src.segs.items()
+               if os.path.basename(key) not in released and not seg.get('scrapped')}
+    out = {}
+    for stamp in sorted(os.listdir(holding), reverse=True):
+        labels_dir = os.path.join(holding, stamp, 'all_labels')
+        if not waiting or not os.path.isdir(labels_dir) or os.path.islink(labels_dir):
+            continue
+        for stem, key in sorted(waiting.items()):
+            label = os.path.join(labels_dir, stem + '.txt')
+            if not os.path.isfile(label):
+                continue
+            name = os.path.basename(key)
+            kept_link = os.path.join(holding, stamp, 'all_images', name)
+            picture = os.path.realpath(kept_link) if os.path.lexists(kept_link) else \
+                src.segs[stem][1].get('image_path_abs') or ''
+            if picture and os.path.isfile(picture):
+                out[name] = (label, picture, stamp)
+            del waiting[stem]
+    return out
 
 
 def _read_class_map(*folders):
@@ -312,7 +397,7 @@ class Hints:
         found = sorted(((per[c][0], c, per[c][1]) for c in codes if c in per), reverse=True)
         if not found:
             return -1.0, ''
-        return found[0][0], '; '.join(f"{c} {sc:.2f} ({run})" for sc, c, run in found)
+        return found[0][0], '; '.join(f"{named(c)} {sc:.2f} ({run})" for sc, c, run in found)
 
 
 def _read_predictions(path):
@@ -394,9 +479,16 @@ def make_row(src, kind, image, label, evidence, action, reason, key=''):
     seed = '\0'.join((src.scope, kind, image, label, key))
     row = {f: '' for f in DECISION_FIELDS}
     row.update({'record_id': 'Q-' + hashlib.sha1(seed.encode()).hexdigest()[:12], 'scope': src.scope,
-                'kind': kind, 'image': image, 'label': label, 'evidence': evidence,
+                'kind': kind, 'image': image, 'label': label, 'label_name': species_names().get(label, ''),
+                'evidence': evidence,
                 'choices': ', '.join(KINDS[kind][0]), 'proposed': PROPOSED_PREFIX + action, 'reason': reason})
     return row
+
+
+def content_key(row):
+    """The key binding a row's decision to its record id, kind, image, label and evidence."""
+    seed = '\0'.join(str(row.get(f) or '') for f in KEY_FIELDS)
+    return KEY_PREFIX + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:KEY_HEX]
 
 
 def _plural(n, noun):
@@ -410,9 +502,9 @@ def _answers(seg, labels):
     for code in labels:
         rec = outcomes.get(code) if isinstance(outcomes.get(code), dict) else {}
         if not rec:
-            parts.append(f"{code} not answered")
+            parts.append(f"{named(code)} not answered")
         else:
-            parts.append(f"{code} {rec.get('outcome') or 'no outcome'} by {rec.get('reviewer') or 'nobody'} "
+            parts.append(f"{named(code)} {rec.get('outcome') or 'no outcome'} by {rec.get('reviewer') or 'nobody'} "
                          f"at {rec.get('at') or 'no time'}")
     return '; '.join(parts) or 'no labels asked'
 
@@ -427,8 +519,8 @@ def source_row(src, sha):
     empty = sum(1 for lbl in names.values() if os.path.isfile(src.label_path(lbl))
                 and os.path.getsize(src.label_path(lbl)) == 0)
     evidence = (f"{src.kind} {src.folder}: {_plural(len(names), 'image')} ({empty} with an empty label file) "
-                f"read from its {src.view.source}; labels {', '.join(src.labels) or 'none'}; class map "
-                f"{', '.join(f'{c}={i}' for c, i in sorted(src.class_map.items(), key=lambda kv: kv[1]))}; "
+                f"read from its {src.view.source}; labels {named_list(src.labels)}; class map "
+                f"{', '.join(f'{named(c)} as class {i}' for c, i in sorted(src.class_map.items(), key=lambda kv: kv[1]))}; "
                 f"sha256 {sha}.")
     if src.is_test:
         return make_row(src, 'source', '', '', evidence, EXCLUDE,
@@ -466,13 +558,13 @@ def negative_row(src, name, lbl, frames):
     if not frames:
         return make_row(src, 'unrecorded_negative', name, '',
                         f"The label file {lbl} is empty, so {name} trains as a negative for "
-                        f"{', '.join(labels) or 'every class'}; no project holds a saved record of it.",
+                        f"{named_list(labels, 'every class')}; no project holds a saved record of it.",
                         EXCLUDE, 'Nobody recorded what is on this frame, so it cannot teach that the '
                                  'asked labels are absent.')
     said = '; '.join(f"{pid}: {NEG.export_status(seg, labels)}, reviewed {'yes' if seg.get('reviewed') else 'no'}, "
                      f"{_answers(seg, labels)}" for pid, seg in frames)
     evidence = (f"The label file {lbl} is empty, so {name} trains as a negative for "
-                f"{', '.join(labels) or 'every class'}, but no saved record confirms it ({said}).")
+                f"{named_list(labels, 'every class')}, but no saved record confirms it ({said}).")
     unflagged = [seg for _pid, seg in frames
                  if NEG.labels_confirmed_absent({**seg, 'reviewed': True}, labels)]
     if unflagged:
@@ -505,21 +597,22 @@ def label_rows(src, name, lines, seg):
             continue
         n, saved = counts[code], saved_codes[code]
         cid = src.class_map.get(code, 'none yet')
-        where = f"{name}'s label file trains {_plural(n, 'outline')} of {code} (class {cid})"
+        where = f"{name}'s label file trains {_plural(n, 'outline')} of {named(code)} (class {cid})"
         if code in POPUP_CATEGORY_CODES:
             rows.append(make_row(src, 'popup_class', name, code,
                                  f"{where}, a category of Step 5's popup, as a class of its own; the saved record "
-                                 f"holds {saved} accepted {code} outline(s).", EXCLUDE,
+                                 f"holds {saved} accepted {named(code)} outline(s).", EXCLUDE,
                                  "A popup category marks a region as none of the asked labels; trained as a class it "
-                                 "was never looked for on every frame. Excluding drops these lines and keeps the image."))
+                                 "was never looked for on every frame. Excluding drops these lines; an image left "
+                                 "with no other outline is excluded whole."))
         else:
             rows.append(make_row(src, 'unasked_label', name, code,
                                  f"{where}, a label this {src.kind} does not ask for (it asks for "
-                                 f"{', '.join(src.labels) or 'none'}); the saved record holds {saved} accepted "
-                                 f"{code} outline(s).", EXCLUDE,
-                                 f"Only {', '.join(src.labels) or 'the asked labels'} were looked for on every frame, "
-                                 f"so {code} on the frames where nobody outlined it would be background. Excluding "
-                                 "drops these lines and keeps the image."))
+                                 f"{named_list(src.labels)}); the saved record holds {saved} accepted "
+                                 f"{named(code)} outline(s).", EXCLUDE,
+                                 f"Only {named_list(src.labels, 'the asked labels')} were looked for on every frame, "
+                                 f"so {named(code)} on the frames where nobody outlined it would be background. "
+                                 "Excluding drops these lines; an image left with no other outline is excluded whole."))
     return rows
 
 
@@ -534,10 +627,11 @@ def frame_rows(src, name, lines, seg):
         if rec.get('outcome') == NEG.ABSENT_OUTCOME:
             n = sum(1 for cid, _c in lines if src.code_of(cid) == code)
             rows.append(make_row(src, 'conflict', name, code,
-                                 f"{name} trains {_plural(n, 'outline')} of {code} and its saved record also answers "
-                                 f"{code} absent (by {rec.get('reviewer') or 'nobody'} at {rec.get('at') or 'no time'}).",
-                                 EXCLUDE, f"The record says both that {code} is here and that it is absent; until a "
-                                          "person looks again the image teaches neither."))
+                                 f"{name} trains {_plural(n, 'outline')} of {named(code)} and its saved record also "
+                                 f"answers {named(code)} absent (by {rec.get('reviewer') or 'nobody'} at "
+                                 f"{rec.get('at') or 'no time'}).",
+                                 EXCLUDE, f"The record says both that {named(code)} is here and that it is absent; "
+                                          "until a person looks again the image teaches neither."))
     masks = [m for m in seg.get('masks') or [] if isinstance(m, dict)]
     open_ = [m for m in masks if m.get('status') not in (NEG.ACCEPTED, NEG.REJECTED) and not m.get('review')]
     expert = [m for m in masks if m.get('review') or m.get('species') == NEG.REVIEW_SPECIES]
@@ -557,6 +651,21 @@ def frame_rows(src, name, lines, seg):
                              'The release no longer matches the saved work: export the frame again from Edit Masks '
                              'and list again, or keep the exported version knowingly.'))
     return rows
+
+
+def left_release_row(src, name, label, seg):
+    """The row for a frame an export took out of the release with its question open."""
+    lines = read_lines(label)
+    status = NEG.export_status(seg, src.labels)
+    held = _plural(len(lines), 'outline') if lines else 'no outline, an empty label file'
+    now = NEG.REASON_SHORT.get(status, f"reading {status.replace('_', ' ')}")
+    evidence = (f"{name} left the release: an export took it out and set its last released label file aside as "
+                f"{os.path.relpath(label, src.folder)} ({held}, sha256 {_sha_file(label)[:16]}); its saved record "
+                f"is a frame {now}; {_answers(seg, src.labels)}.")
+    return make_row(src, 'left_release', name, '', evidence, EXCLUDE,
+                    f"{NEG.REASON_TEXT.get(status, 'Its saved record no longer exports as it was released.')} Settle "
+                    "it in Edit Masks and export again, or keep it to carry its last released label file into "
+                    "this release knowingly.")
 
 
 def set_member_rows(src, name, manifest):
@@ -608,6 +717,10 @@ def source_records(src, index, findings):
         if seg is not None:
             rows += frame_rows(src, name, lines, seg)
         rows += set_member_rows(src, name, manifest)
+    for name, (label, _picture, _stamp) in sorted(src.withdrawn.items()):
+        seg = src.segs[os.path.splitext(name)[0]][1]
+        rows.append(left_release_row(src, name, label, seg))
+        rows += label_rows(src, name, read_lines(label), seg)
     return rows
 
 
@@ -640,7 +753,7 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
     if not os.path.isdir(root):
         raise DecisionError(f"The projects folder {root} is not a folder, so nothing was listed.")
     if only is None and not (isinstance(owner, str) and INITIALS_RE.match(owner)):
-        raise DecisionError(f"The owner {owner!r} is not two to four letters, so nothing was listed.")
+        raise DecisionError(f"The owner {owner!r} is not two to four capital letters, so nothing was listed.")
     sources, index = gather_sources(root, owner, only)
     findings = run_integrity(root) if findings is None else findings
     hints = read_hints(find_predictions(root)) if hints is None else hints
@@ -653,6 +766,7 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
             codes = [row['label']] if row['label'] else src.labels
             score, row['model_hint'] = hints.for_row(row['image'], codes) if row['image'] else (-1.0, '')
             order[row['record_id']] = -score
+            row['content_key'] = content_key(row)
             rows.append(row)
     return sorted(rows, key=lambda r: (r['scope'], KIND_ORDER.index(r['kind']), order[r['record_id']],
                                        r['image'], r['label'], r['record_id']))
@@ -660,13 +774,14 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
 
 def carry_decisions(new_rows, old_rows):
     """new_rows with a person's decision copied from old_rows wherever the
-    record id and its evidence are unchanged; a changed record starts undecided."""
-    old = {r.get('record_id'): r for r in old_rows}
+    content key (record id, kind, image, label and evidence) is unchanged and
+    the old row still matches its own key; a changed record starts undecided."""
+    old = {r.get('content_key'): r for r in old_rows if r.get('content_key') == content_key(r)}
     out = []
     for row in new_rows:
         row = dict(row)
-        prev = old.get(row['record_id'])
-        if prev is not None and prev.get('evidence') == row['evidence']:
+        prev = old.get(row['content_key'])
+        if prev is not None:
             row.update({f: prev.get(f, '') or '' for f in PERSON_FIELDS})
         out.append(row)
     return out
@@ -742,11 +857,14 @@ def parse_decisions(data, path):
     except (UnicodeDecodeError, csv.Error, ValueError) as e:
         raise DecisionError(f"The decisions file {path} cannot be read as UTF-8 CSV ({e}).") from e
     missing = [f for f in DECISION_FIELDS if f not in header]
+    if missing and any(';' in h for h in header):
+        raise DecisionError(f"The decisions file {path} was saved with semicolons between its columns, so it "
+                            "cannot be read: save it again as comma-separated CSV (CSV UTF-8) and build again.")
     if missing:
         raise DecisionError(f"The decisions file {path} lacks the column(s) {', '.join(missing)}: "
-                            "make it with the list step.")
+                            "list the records again to make a complete one.")
     if not rows:
-        raise DecisionError(f"The decisions file {path} names no record: make it with the list step.")
+        raise DecisionError(f"The decisions file {path} names no record: list the records again to make one.")
     ids = Counter(r.get('record_id') or '' for r in rows)
     twice = sorted(i for i, n in ids.items() if n > 1 or not i)
     if twice:
@@ -763,13 +881,33 @@ def read_decisions(path):
     return _read_decisions(path)[0]
 
 
+def signed_time(text):
+    """The datetime a decided_at cell names, or None when it is not a real
+    calendar date and time with AST or an offset."""
+    m = DECIDED_AT_RE.match(text or '')
+    if not m:
+        return None
+    day, clock, zone = m.groups()
+    try:
+        when = datetime.strptime(f"{day} {clock}", '%Y-%m-%d %H:%M:%S' if clock.count(':') == 2 else '%Y-%m-%d %H:%M')
+    except ValueError:
+        return None
+    if zone == 'AST':
+        return when.replace(tzinfo=R.AST)
+    sign = -1 if zone[0] == '-' else 1
+    hours, minutes = int(zone[1:3]), int(zone[-2:])
+    if hours > MAX_OFFSET_HOURS or minutes >= 60:
+        return None
+    return when.replace(tzinfo=timezone(sign * timedelta(hours=hours, minutes=minutes)))
+
+
 def row_problem(row, known_codes=None):
     """Why one row's decision cannot be applied, '' when it is decided and valid,
     or None when it is undecided."""
     kind, decision = row['kind'], row['decision']
     if not decision:
         return None
-    where = f"{row['record_id']} ({row['kind']} {row['image'] or row['scope']} {row['label']})".replace('  ', ' ')
+    where = f"{row['record_id']} ({row['kind']} {row['image'] or row['scope']} {named(row['label'])})".replace(' )', ')')
     if kind not in KINDS:
         return f"{where} is of an unknown kind"
     allowed = KINDS[kind][0]
@@ -780,17 +918,21 @@ def row_problem(row, known_codes=None):
         if not target:
             return f"{where} reads relabel with no relabel_to"
         if known_codes is not None and target not in known_codes:
-            return f"{where} reads relabel to {target}, which is not one of its source's labels ({', '.join(sorted(known_codes))})"
-    if not INITIALS_RE.match(row['decided_by']) or not DECIDED_AT_RE.match(row['decided_at']):
-        return (f"{where} is not signed: decided_by takes two to four letters and decided_at a time such as "
-                "2027-01-01 10:00 AST")
+            return (f"{where} reads relabel to {named(target)}, which is not one of its source's labels "
+                    f"({named_list(sorted(known_codes))})")
+    if not INITIALS_RE.match(row['decided_by']) or signed_time(row['decided_at']) is None:
+        return (f"{where} is not signed: decided_by takes two to four capital letters and decided_at a real date "
+                "and time with its zone, such as 2027-01-01 10:00 AST")
     return ''
 
 
 def decision_counts(rows):
     """(decided, undecided rows, [problems]) over every row."""
     undecided, problems, decided = [], [], 0
-    for r in rows:
+    for i, r in enumerate(rows):
+        if r.get('content_key') != content_key(r):
+            problems.append(f"{_row_name(r, i + 2)} no longer matches the record it was listed as")
+            continue
         p = row_problem(r)
         if p is None:
             undecided.append(r)
@@ -825,8 +967,32 @@ def resolve_source(path):
                         f"under {COMPOSITE_DIRNAME}, so no release was built.")
 
 
-def _check_out(out, src):
-    """Refuse an output folder that exists, has no parent, or sits inside the source's own folder."""
+def default_release_folder(scope):
+    """<VEGA's folder of the data home>/releases/<scope>_release_<YYYYMMDD-HHMMSS>, its parent made.
+
+    Raises:
+        DecisionError: the data home cannot be read or the folder cannot be made.
+    """
+    try:
+        parent = RSH.module_data_folder(needed_for='a release') / RELEASES_SUBFOLDER
+        RSH.ensure_folder(parent)
+    except RSH.HomeError as e:
+        raise DecisionError(f"No release folder was named and the default one cannot be used ({e}), "
+                            "so nothing was written.") from e
+    stamp = datetime.now(R.AST).strftime('%Y%m%d-%H%M%S')
+    return str(parent / RELEASE_NAME.format(scope=scope, stamp=stamp))
+
+
+def _check_out(out, src, root):
+    """Refuse an output folder that exists, has no parent, or sits inside the
+    projects folder (any person's project, the training sets folder, or the
+    folder itself, where VEGA would read it as a source) or inside the source."""
+    real_root = os.path.realpath(root)
+    real_out = os.path.realpath(out)
+    if real_out == real_root or real_out.startswith(real_root + os.sep):
+        raise DecisionError(f"The release folder {out} is inside the projects folder {root}, where VEGA reads "
+                            "every project and training set, so nothing was written: name a folder outside it, "
+                            "or leave the folder blank to use VEGA's releases folder.")
     if os.path.lexists(out):
         raise DecisionError(f"The release folder {out} already exists, so nothing was written: name a new one.")
     if not os.path.isdir(os.path.dirname(out)):
@@ -854,17 +1020,38 @@ def _check_decided(rows, src, path):
         raise DecisionError(f"{path} does not list {src.scope}, so no release was built: list it first.")
 
 
+def _row_name(row, number):
+    """'row N (record Q-..., kind image label)' as a spreadsheet numbers it."""
+    what = ' '.join(p for p in (row.get('kind'), row.get('image') or row.get('scope'), named(row.get('label') or ''))
+                    if p)
+    return f"row {number} (record {row.get('record_id') or 'with no id'}, {what})"
+
+
+def _check_bound(rows, path):
+    """Refuse when a row no longer matches its own content key: its record id,
+    kind, image, label or evidence was edited, or the sheet was sorted on
+    some columns only, so its decision may belong to another record."""
+    for i, r in enumerate(rows):
+        if r['content_key'] != content_key(r):
+            raise DecisionError(f"In {path}, {_row_name(r, i + 2)} no longer matches the record "
+                                "it was listed as: its record id, kind, image, label or evidence was edited, or the sheet "
+                                "was sorted on some of its columns only, so no release was built. List the records "
+                                "again carrying the earlier file's decisions, or sort every column together.")
+
+
 def _check_unchanged(rows, src, root):
     """Refuse when the source's records today differ from those the file decided."""
-    now = {r['record_id']: r['evidence'] for r in list_records(root, only=src.scope, hints=Hints())}
-    then = {r['record_id']: r['evidence'] for r in rows if r['scope'] == src.scope}
+    now = {r['record_id']: r for r in list_records(root, only=src.scope, hints=Hints())}
+    numbers = {r['record_id']: i + 2 for i, r in enumerate(rows)}
+    then = {r['record_id']: r for r in rows if r['scope'] == src.scope}
     new = sorted(set(now) - set(then))
     gone = sorted(set(then) - set(now))
-    changed = sorted(i for i in set(now) & set(then) if now[i] != then[i])
+    changed = sorted(i for i in set(now) & set(then) if any(now[i][f] != then[i][f] for f in LISTED_FIELDS))
     if new or gone or changed:
+        named = [_row_name(then[i], numbers[i]) for i in changed + gone] + [f"record {i} (new)" for i in new]
         raise DecisionError(f"The {src.kind} {src.scope} changed since the list was made ({len(new)} records new, "
-                            f"{len(changed)} changed, {len(gone)} gone: {', '.join((new + changed + gone)[:5])}), "
-                            "so no release was built: list it again with --carry, decide the rest and apply again.")
+                            f"{len(changed)} changed, {len(gone)} gone: {'; '.join(named[:5])}), so no release was "
+                            "built: list it again carrying this file's decisions, decide the rest and build again.")
 
 
 def _check_not_excluded(rows, src):
@@ -890,7 +1077,7 @@ def _decisions_by_image(rows, scope):
 
 
 def _why(r):
-    return (f"{r['kind']}{' ' + r['label'] if r['label'] else ''}: {r['decision']} by {r['decided_by']} at "
+    return (f"{r['kind']}{' ' + named(r['label']) if r['label'] else ''}: {r['decision']} by {r['decided_by']} at "
             f"{r['decided_at']}{' (' + r['note'] + ')' if r['note'] else ''}")
 
 
@@ -903,22 +1090,40 @@ def decide_image(src, name, lines, image_rows, label_rows_, class_map):
         for r in rs:
             if r['kind'] == 'conflict' and r['decision'] == EXCLUDE:
                 return None, _why(r)
-    negative = any(r['decision'] == NEGATIVE for r in image_rows)
-    out, dropped = [], []
+    image_negative = any(r['decision'] == NEGATIVE for r in image_rows)
+    out, dropped, absent = [], [], set()
     for cid, coords in lines:
         acting = [r for r in label_rows_.get((name, src.code_of(cid)), []) if r['decision'] != KEEP]
         drop = [r for r in acting if r['decision'] in (EXCLUDE, NEGATIVE)]
         relabel = [r for r in acting if r['decision'] == RELABEL]
         if drop:
-            negative = negative or any(r['decision'] == NEGATIVE for r in drop)
+            absent |= {r['label'] for r in drop if r['decision'] == NEGATIVE}
             dropped += drop
         elif relabel:
             out.append((class_map[relabel[0]['relabel_to']], coords))
         else:
             out.append((cid, coords))
-    if lines and not out and not negative:
+    if not lines or out or image_negative:
+        return out, ''
+    if not absent:
         return None, 'its only outlines were excluded: ' + '; '.join(sorted({_why(r) for r in dropped}))
-    return out, ''
+    return _emptied_by_absent_labels(src, name, sorted(absent), dropped)
+
+
+def _emptied_by_absent_labels(src, name, absent, dropped):
+    """([], '') when a frame the decisions leave with no outline may train as a
+    negative: every other label its source asks is signed absent on its saved
+    record. Otherwise (None, why): an empty file would teach those labels
+    absent where nobody recorded it, so the frame is excluded."""
+    others = [c for c in src.labels if c not in absent]
+    seg = (src.segs.get(os.path.splitext(name)[0]) or (None, None))[1]
+    if not others or NEG.labels_confirmed_absent(seg, others):
+        return [], ''
+    unsigned = [c for c in others if not NEG.labels_confirmed_absent(seg, [c])]
+    return None, (f"recording {named_list(absent)} absent leaves it with no outline, and "
+                  f"{named_list(unsigned)} {'is' if len(unsigned) == 1 else 'are'} not recorded absent on it, so an "
+                  f"empty label file would teach {named_list(unsigned)} absent: "
+                  + '; '.join(sorted({_why(r) for r in dropped})))
 
 
 def _write_label(path, lines):
@@ -933,6 +1138,21 @@ def _write_data_yaml(folder, class_map, final):
     lines += [f"  {cid}: {code}" for code, cid in names]
     with open(os.path.join(folder, 'data.yaml'), 'w', encoding='utf-8') as fh:
         fh.write('\n'.join(lines) + '\n')
+
+
+def _frames_to_build(src, image_rows, excluded):
+    """[(image, label file name, label path, picture)] a release reads: every
+    released image, then each frame an export took out that a decision keeps
+    (its last released label file); one excluded is recorded in excluded."""
+    frames = [(name, lbl, src.label_path(lbl), os.path.realpath(src.image_path(name)))
+              for name, lbl in sorted(src.names.items())]
+    for name, (label, picture, _stamp) in sorted(src.withdrawn.items()):
+        decided = [r for r in image_rows.get(name, []) if r['kind'] == 'left_release']
+        if decided and decided[0]['decision'] == KEEP:
+            frames.append((name, os.path.splitext(name)[0] + '.txt', label, picture))
+        elif decided:
+            excluded[name] = _why(decided[0])
+    return frames
 
 
 def build_release(src, rows, data, out):
@@ -951,8 +1171,7 @@ def build_release(src, rows, data, out):
         os.mkdir(os.path.join(tmp, 'all_images'))
         os.mkdir(os.path.join(tmp, 'all_labels'))
         names, excluded, counts = {}, {}, Counter()
-        for name, lbl in sorted(src.names.items()):
-            path = src.label_path(lbl)
+        for name, lbl, path, picture in _frames_to_build(src, image_rows, excluded):
             lines = read_lines(path) if os.path.isfile(path) else []
             new, why = decide_image(src, name, lines, image_rows.get(name, []), label_rows_, class_map)
             if why:
@@ -960,7 +1179,7 @@ def build_release(src, rows, data, out):
                 continue
             counts['lines_dropped'] += len(lines) - len(new)
             counts['lines_relabelled'] += sum(1 for a, b in zip(lines, new) if a[0] != b[0])
-            os.symlink(os.path.realpath(src.image_path(name)), os.path.join(tmp, 'all_images', name))
+            os.symlink(picture, os.path.join(tmp, 'all_images', name))
             _write_label(os.path.join(tmp, 'all_labels', lbl), new)
             names[name] = lbl
         sha = hashlib.sha256(data).hexdigest()
@@ -987,13 +1206,15 @@ def build_release(src, rows, data, out):
             'decisions_sha256': sha}
 
 
-def apply_decisions(decisions_path, source, out):
+def apply_decisions(decisions_path, source, out=None):
     """Apply an edited decisions file to a NEW release built from one source.
 
     Args:
         decisions_path: the decisions file (every record decided and signed).
         source: a project folder, its export folder, or a training set folder.
-        out: the new release folder; it must not exist and must not be inside the source.
+        out: the new release folder; it must not exist and must not be inside
+            the projects folder. None names a new folder under VEGA's
+            releases folder of the data home (default_release_folder).
 
     Returns:
         The summary dict of build_release.
@@ -1003,10 +1224,11 @@ def apply_decisions(decisions_path, source, out):
     """
     rows, data = _read_decisions(decisions_path)
     root, src = resolve_source(source)
-    out = os.path.abspath(out)
-    _check_out(out, src)
+    out = os.path.abspath(out) if out else default_release_folder(src.scope)
+    _check_out(out, src, root)
     if src.error:
         raise DecisionError(f"The {src.kind} {src.folder} cannot be read ({src.error}), so no release was built.")
+    _check_bound(rows, decisions_path)
     _check_decided(rows, src, decisions_path)
     _check_unchanged(rows, src, root)
     _check_not_excluded(rows, src)
@@ -1022,7 +1244,7 @@ def cmd_list(args):
     hints = read_hints(args.predictions if args.predictions else find_predictions(args.root))
     _step(1, f"{_plural(len(hints.read), 'prediction file')} read to order the review"
              + ''.join(f"; left out {path}: {why}" for path, why in hints.skipped))
-    rows = list_records(args.root, owner=args.owner, hints=hints)
+    rows = list_records(args.root, owner=(args.owner or '').upper(), only=args.only, hints=hints)
     _step(2, f"{_plural(len({r['scope'] for r in rows}), 'source')} read under {args.root}")
     if args.carry:
         rows = carry_decisions(rows, read_decisions(args.carry))
@@ -1061,7 +1283,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('list', help='List every questionable record into a new decisions file.')
     p.add_argument('--root', default=CPI.DEFAULT_ROOT)
-    p.add_argument('--owner', required=True)
+    p.add_argument('--owner', help='The annotator whose projects are listed, beside every training set.')
+    p.add_argument('--only', help='List this one project id or training set name and nothing else.')
     p.add_argument('--out', required=True)
     p.add_argument('--carry')
     p.add_argument('--predictions', action='append',
@@ -1071,7 +1294,7 @@ def main(argv=None):
     p = sub.add_parser('apply', help='Apply a decisions file to a new release folder.')
     p.add_argument('--decisions', required=True)
     p.add_argument('--source', required=True)
-    p.add_argument('--out', required=True)
+    p.add_argument('--out', help="The new release folder (default: a new folder under VEGA's releases folder).")
     args = ap.parse_args(argv)
     try:
         return {'list': cmd_list, 'status': cmd_status, 'apply': cmd_apply}[args.cmd](args)

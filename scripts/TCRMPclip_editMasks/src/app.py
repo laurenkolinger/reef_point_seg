@@ -1335,18 +1335,19 @@ def _build_review_list():
         unexported = ([fn for fn in unexported if fn in sent_back]
                       + [fn for fn in unexported if fn not in sent_back])
     # Edit mode keeps exported frames in the list and every export takes its
-    # first batch, so a frame not marked exported (one whose file came back
-    # after an export left it out, or one never exported) goes ahead of the
-    # exported ones, behind the frames sent back, and an exported frame
-    # edited since its export comes next; otherwise either might never be in
-    # a batch again.
+    # first batch, so every frame whose export would change the release goes
+    # first (sent back, then never exported, then exported and edited since),
+    # and every frame the export would leave out with nothing published goes
+    # behind them, however many there are; otherwise a few batches of
+    # unanswered frames would hold the front and an edit would never reach
+    # the release. Exported frames that would not change come last.
     if edit_mode:
         rest = [fn for fn in unexported if fn not in sent_back]
-        edited = {fn for fn in rest if segs[fn].get('exported', False) and _edited_since_export(fn, segs[fn])}
-        unexported = ([fn for fn in unexported if fn in sent_back]
-                      + [fn for fn in rest if not segs[fn].get('exported', False)]
-                      + [fn for fn in rest if fn in edited]
-                      + [fn for fn in rest if segs[fn].get('exported', False) and fn not in edited])
+        head = [fn for fn in unexported if fn in sent_back] + [fn for fn in rest if not segs[fn].get('exported', False)]
+        tail = [fn for fn in rest if segs[fn].get('exported', False)]
+        changes = {fn for fn in head + tail if _export_would_change(fn, segs[fn])}
+        unexported = ([fn for fn in head if fn in changes] + [fn for fn in tail if fn in changes]
+                      + [fn for fn in head if fn not in changes] + [fn for fn in tail if fn not in changes])
     session['review_files'] = unexported
     session['review_offset'] = 0
 
@@ -1408,6 +1409,35 @@ def _edited_since_export(filename, seg):
             return fh.read() != now
     except (OSError, UnicodeDecodeError):
         return True
+
+
+def _export_would_change(filename, seg):
+    """True when the next export would change the published release for this
+    frame: an exported frame edited since its export (_edited_since_export),
+    or a frame not marked exported that the export would now include."""
+    if seg.get('exported', False):
+        return _edited_since_export(filename, seg)
+    return _export_text_now(seg, _target_species(), session.get('class_map')) is not None
+
+
+# The most frames a sentence names before it counts the rest.
+NAMED_IN_A_SENTENCE = 5
+
+
+def _waiting_sentence():
+    """One line naming the frames still in the list whose export would change
+    the release, or '' when none waits (edit mode only)."""
+    if getattr(cfg, 'SESSION_MODE', '') != 'edit':
+        return ''
+    segs = session['segmentations']
+    waiting = [fn for fn in session.get('review_files', []) if fn in segs and _export_would_change(fn, segs[fn])]
+    if not waiting:
+        return ''
+    named = ', '.join(waiting[:NAMED_IN_A_SENTENCE])
+    more = len(waiting) - NAMED_IN_A_SENTENCE
+    return (f"{len(waiting)} {'frame' if len(waiting) == 1 else 'frames'} changed since the release "
+            f"{'waits' if len(waiting) == 1 else 'wait'} for the next export: {named}"
+            + (f" and {more} more." if more > 0 else "."))
 
 
 def _find_segmentation(filename):
@@ -4701,6 +4731,7 @@ def do_export():
             f"missing_image={missing} routed={routed})")
 
     out = {'ok': True, **stats,
+           'waiting_text': _waiting_sentence(),
            'recovered': attempt.notice,
            'files_gone': attempt.files_gone,
            'files_gone_sentence': attempt.files_gone_sentence,

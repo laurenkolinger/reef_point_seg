@@ -685,3 +685,65 @@ def run_edit_mode_left_out_case(A, check, prefix):
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "left out: fixture removed")
+
+
+def _label(d, name):
+    with open(os.path.join(_gen(d), 'all_labels', os.path.splitext(name)[0] + '.txt'), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def run_edit_mode_never_exported_case(A, check, prefix):
+    """Edit Masks' edit mode: 45 never-exported frames the export leaves out
+    (more than two batches) never hold the front, so an edit made after an
+    export reaches the release with the next export; frames that leave the
+    release with an open question are counted in one plain line; changed
+    frames past the batch are named as waiting."""
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _seed(A, d, {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)})
+        for _ in range(2):
+            client.post('/api/export_batch')
+        check(len(_release(d)['images']) == 25, f"never exported: all 25 released first: {len(_release(d)['images'])}")
+        for i in range(1, 46):
+            A.session['segmentations'][f'U{i:02d}.jpg'] = _frame(d, f'U{i:02d}.jpg', label_outcomes={}, reviewed=False)
+        for i in range(1, 4):
+            A.session['segmentations'][f'P{i:02d}.jpg']['masks'].append(
+                {'id': 2, 'status': 'pending', 'species': 'PA', 'polygon_norm': [[0.6, 0.6, 0.9, 0.6, 0.9, 0.9]]})
+        A.session['segmentations']['P23.jpg']['masks'][0]['polygon_norm'] = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+        for fn in list(A.session['segmentations']):
+            A._mark_dirty(filename=fn)
+        r = client.post('/api/export_batch')
+        body = r.get_json() or {}
+        check(_label(d, 'P23.jpg').startswith('0 0.500000 0.500000 0.800000'),
+              f"never exported: one export carries P23's edit past 45 left-out frames: {_label(d, 'P23.jpg')[:40]!r}")
+        check(not any(f'P{i:02d}.jpg' in _release(d)['images'] for i in range(1, 4)),
+              "never exported: the three frames given an undecided mask leave the release")
+        line = body.get('withdrawn_text') or ''
+        check(line.startswith('3 frames') and 'open question' in line and '\n' not in line,
+              f"never exported: the answer says in one line that 3 frames with an open question left: {line!r}")
+        check(not any(f'U{i:02d}.jpg' in _release(d)['images'] for i in range(1, 46))
+              and all(f'U{i:02d}.jpg' in A.session['review_files'] for i in range(1, 46)),
+              "never exported: the 45 unanswered frames stay out of the release and in the list")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "never exported: fixture removed")
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _seed(A, d, {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)})
+        for _ in range(2):
+            client.post('/api/export_batch')
+        for i in range(1, 23):
+            A.session['segmentations'][f'P{i:02d}.jpg']['masks'][0]['polygon_norm'] = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+            A._mark_dirty(filename=f'P{i:02d}.jpg')
+        body = client.post('/api/export_batch').get_json() or {}
+        waiting = body.get('waiting_text') or ''
+        check(waiting.startswith('2 frames') and 'P21.jpg' in waiting and 'P22.jpg' in waiting,
+              f"waiting: the answer names the 2 changed frames past this batch: {waiting!r}")
+        body = client.post('/api/export_batch').get_json() or {}
+        check(_label(d, 'P22.jpg').startswith('0 0.500000') and not body.get('waiting_text'),
+              f"waiting: the next export carries them and says nothing waits: {body.get('waiting_text')!r}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "waiting: fixture removed")

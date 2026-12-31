@@ -6909,6 +6909,18 @@ async function doExport() {
     summary.appendChild(document.createElement('br'));
     summary.appendChild(gone);
   }
+  // Frames the last release held that leave it with an open question, and
+  // changed frames past this batch still waiting: one line each, set as text.
+  ['withdrawn_text'].forEach(key => {
+    if (!data[key]) return;
+    const line = document.createElement('span');
+    line.id = 'export-' + key.replace('_text', '');
+    if (key === 'withdrawn_text') line.style.color = 'var(--error)';
+    line.textContent = data[key];
+    const summary = document.getElementById('export-summary');
+    summary.appendChild(document.createElement('br'));
+    summary.appendChild(line);
+  });
 
   // Last-batch detection: ask the backend whether any review batches remain
   // (export_batch already rebuilt the review list). batches_remaining > 0 means

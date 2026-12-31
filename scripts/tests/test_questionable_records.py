@@ -236,6 +236,15 @@ def decide_all(rows, overrides=None):
     return out
 
 
+def decide_to_build(rows, overrides=None):
+    """decide_all with the source, its integrity findings and its set members kept."""
+    out = decide_all(rows, overrides)
+    for r in out:
+        if r['kind'] in ('integrity', 'source', 'test_project_in_set'):
+            r['decision'] = 'keep'
+    return out
+
+
 # ---------------------------------------------------------------- list
 def test_list_finds_each_kind_with_evidence_and_a_proposal_only():
     root, _ = stand_in('a06_list_')
@@ -261,6 +270,50 @@ def test_list_finds_each_kind_with_evidence_and_a_proposal_only():
               f"every row has evidence, a proposal marked proposed, and its reason: {r}")
         check(not r['decision'] and not r['decided_by'] and not r['decided_at'], f"no decision is filled in: {r}")
     check(len({r['record_id'] for r in rows}) == len(rows), "record ids are unique")
+
+
+SPECIES_TABLE = '/mnt/rip/vicarius_drive/vicarius/_METADATA/library/definitions/tcrmp_species_codes.csv'
+
+
+def _platform_names():
+    with open(SPECIES_TABLE, newline='', encoding='utf-8') as fh:
+        return {r['code']: r['name'] for r in csv.DictReader(fh)}
+
+
+def _bare_codes(text, names):
+    """Codes of the platform table that stand in text without their name beside them."""
+    import re
+    return sorted({c for c in names for m in re.finditer(rf'(?<![\w.#-]){re.escape(c)}(?![\w.-])', text)
+                   if not text[m.end():].startswith(f' ({names[c]})')})
+
+
+def test_every_code_a_person_reads_carries_its_name():
+    """D6: evidence, reasons, hints and refusals write PA (Porites astreoides),
+    from the platform's species table, and a label name column names the label."""
+    Q = _qr()
+    # AT is a species code and also the stand-in annotator's initials, which
+    # every signature carries; initials are never given a species name.
+    names = {c: n for c, n in _platform_names().items() if c != 'AT'}
+    root, proj = stand_in('a06_names_')
+    _eval(root, 'run_a', [{'image_id': 'U1', 'category_id': 1, 'score': 0.9}])
+    rows = listed(root)
+    bare = {(r['kind'], r['image'], f): _bare_codes(r[f], names) for r in rows
+            for f in ('evidence', 'reason', 'model_hint') if _bare_codes(r[f], names)}
+    check(not bare, f"no code stands alone where a person reads it: {bare}")
+    u1 = [r for r in rows if r['kind'] == 'unasked_label' and r['image'] == 'U1.jpg'][0]
+    check(u1['label_name'] == names['OFRA'] and 'OFRA (Orbicella franksii)' in u1['evidence'],
+          f"the label name column and the evidence name OFRA: {u1['label_name']!r} {u1['evidence'][:120]!r}")
+    rows = decide_to_build(rows, {('unasked_label', 'U1.jpg', 'OFRA'): 'relabel'})
+    for r in rows:
+        if r['kind'] == 'unasked_label':
+            r['relabel_to'] = 'SS'
+    d = tmpdir('a06_names_out_')
+    try:
+        Q.apply_decisions(_write(rows, d), os.path.join(proj, 'step4test_combinedAnnotate'), os.path.join(d, 'r'))
+        raise AssertionError("a relabel to a label the source lacks must refuse")
+    except Q.DecisionError as e:
+        check('SS (Siderastrea siderea)' in str(e) and not _bare_codes(str(e).split(' of /')[0], names),
+              f"the refusal names every code: {e}")
 
 
 def test_list_reads_only_and_never_overwrites():
@@ -417,7 +470,7 @@ def test_model_predictions_order_the_review_and_never_decide_it():
     negs = [r['image'] for r in rows if r['kind'] == 'unrecorded_negative']
     check(negs == ['B.jpg', 'C.jpg', 'A.jpg'], f"the strongest prediction comes first, unpredicted last: {negs}")
     b = [r for r in rows if r['image'] == 'B.jpg'][0]
-    check('PA 0.95' in b['model_hint'] and 'eval_one' in b['model_hint'], f"the hint names the score and the model: {b}")
+    check('PA (Porites astreoides) 0.95' in b['model_hint'] and 'eval_one' in b['model_hint'], f"the hint names the score and the model: {b}")
     strip = lambda rs: sorted((r['record_id'], r['evidence'], r['proposed'], r['reason']) for r in rs)  # noqa: E731
     check(strip(rows) == strip(plain), "predictions change neither the evidence nor any proposal")
     hints = Q.read_hints(Q.find_predictions(root))
@@ -483,6 +536,27 @@ def test_apply_refuses_bad_decisions():
     _refused(_write(rows, d), src, os.path.join(d, 'release'), ['signed'])
 
 
+def test_a_signature_is_a_real_time_and_capital_initials():
+    """D5: decided_at is a real calendar date and time in AST or with an offset,
+    decided_by two to four capital letters; anything else is refused."""
+    Q = _qr()
+    root, proj = stand_in('a06_sign_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    for by_, at in [('AT', '9999-99-99 99:99'), ('AT', '2027-02-30 10:00 AST'), ('AT', '2027-01-01 10:00'),
+                    ('AT', '2027-01-01 25:00 AST'), ('AT', 'yesterday'), ('lo', '2027-01-01 10:00 AST'),
+                    ('A', '2027-01-01 10:00 AST'), ('ABCDE', '2027-01-01 10:00 AST'), ('A1', '2027-01-01 10:00 AST')]:
+        d = tmpdir('a06_sign_out_')
+        rows = decide_to_build(listed(root))
+        rows[3]['decided_by'], rows[3]['decided_at'] = by_, at
+        _refused(_write(rows, d), src, os.path.join(d, 'release'), ['signed', rows[3]['record_id']])
+    for at in ('2027-01-01 10:00 AST', '2027-01-01 10:00:59 AST', '2027-01-01T10:00:00-04:00', '2027-01-01 10:00 +0000'):
+        d = tmpdir('a06_sign_ok_')
+        rows = decide_to_build(listed(root))
+        rows[3]['decided_at'] = at
+        Q.apply_decisions(_write(rows, d), src, os.path.join(d, 'release'))
+        check(os.path.isdir(os.path.join(d, 'release')), f"{at} is a real signed time")
+
+
 def test_apply_refuses_a_source_changed_since_it_was_listed():
     root, proj = stand_in('a06_changed_')
     d = tmpdir('a06_changed_out_')
@@ -491,6 +565,242 @@ def test_apply_refuses_a_source_changed_since_it_was_listed():
     with open(os.path.join(gen, 'all_labels', 'K1.txt'), 'a') as fh:
         fh.write(PA + '\n')
     _refused(path, os.path.join(proj, 'step4test_combinedAnnotate'), os.path.join(d, 'release'), ['changed', 'list'])
+
+
+def _rewrite(path, rows):
+    """Write rows back over a decisions file as a spreadsheet would save them."""
+    with open(path, encoding='utf-8', newline='') as fh:
+        header = next(csv.reader(fh))
+    with open(path, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=header, lineterminator='\n', extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_a_decision_is_bound_to_its_image_label_and_kind():
+    """D1: a row whose image, label or kind was edited, or a sheet sorted on
+    some columns only, is refused naming the row; a whole-row sort builds."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_bound_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    for column, match, value in [('image', ('pending_mask', 'D1.jpg', ''), 'K1.jpg'),
+                                 ('label', ('unasked_label', 'U1.jpg', 'OFRA'), 'PA'),
+                                 ('kind', ('pending_mask', 'D1.jpg', ''), 'edited_after_export')]:
+        d = tmpdir('a06_bound_out_')
+        path = _write(decide_to_build(listed(root)), d)
+        rows = Q.read_decisions(path)
+        i = [n for n, r in enumerate(rows) if (r['kind'], r['image'], r['label']) == match][0]
+        rows[i][column] = value
+        _rewrite(path, rows)
+        _refused(path, src, os.path.join(d, 'release'), ['row', str(i + 2), rows[i]['record_id']])
+    d = tmpdir('a06_bound_out_')
+    path = _write(decide_to_build(listed(root)), d)
+    rows = Q.read_decisions(path)
+    check('content_key' in rows[0] and all(r['content_key'] for r in rows),
+          f"every listed row carries its content key: {sorted(rows[0])}")
+    ids = [r['record_id'] for r in rows]
+    moved = sorted(rows, key=lambda r: (r['image'], r['kind']), reverse=True)
+    _rewrite(path, [{**r, 'record_id': rid} for r, rid in zip(moved, ids)])
+    _refused(path, src, os.path.join(d, 'release'), ['row', 'record'])
+    whole = os.path.join(d, 'whole.csv')
+    shutil.copy(os.path.join(d, 'decisions.csv'), whole)
+    _rewrite(whole, sorted(Q.read_decisions(_write(decide_to_build(listed(root)), d, 'again.csv')),
+                           key=lambda r: r['image'], reverse=True))
+    Q.apply_decisions(whole, src, os.path.join(d, 'sorted_release'))
+    Q.apply_decisions(os.path.join(d, 'again.csv'), src, os.path.join(d, 'plain_release'))
+    check(R.read_release(os.path.join(d, 'sorted_release'))['images']
+          == R.read_release(os.path.join(d, 'plain_release'))['images'],
+          "a sheet sorted with every column together builds the same release")
+
+
+SS_POLY = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+SS = '1 0.500000 0.500000 0.800000 0.500000 0.800000 0.800000'
+
+
+def _two_label_project(prefix):
+    """A project asking PA and SS: three frames with a PA conflict and one clean."""
+    def masks(*codes):
+        return [{**_mask(c, poly=SS_POLY if c == 'SS' else None), 'id': n + 1} for n, c in enumerate(codes)]
+    frames = {
+        'C2.jpg': ({'masks': masks('PA'), 'reviewed': True, 'label_outcomes': _absent('PA')}, PA + '\n'),
+        'C3.jpg': ({'masks': masks('PA'), 'reviewed': True,
+                    'label_outcomes': {**_absent('PA'), **_absent('SS')}}, PA + '\n'),
+        'C4.jpg': ({'masks': masks('PA', 'SS'), 'reviewed': True, 'label_outcomes': _absent('PA')},
+                   PA + '\n' + SS + '\n'),
+        'K2.jpg': ({'masks': masks('PA', 'SS'), 'reviewed': True}, PA + '\n' + SS + '\n'),
+    }
+    root = tmpdir(prefix)
+    proj = make_project(root, 'run_26-12-01_AT', frames, labels=('PA', 'SS'), class_map={'PA': 0, 'SS': 1})
+    return root, os.path.join(proj, 'step4test_combinedAnnotate')
+
+
+def test_a_label_recorded_absent_changes_only_that_label():
+    """D2: record_as_negative on one label of a conflict drops only that
+    label's outlines; a frame it would leave empty stays a negative only when
+    every other asked label is signed absent, and is excluded otherwise."""
+    Q = _qr()
+    import _export_release as R
+    root, src = _two_label_project('a06_two_')
+    rows = decide_to_build(Q.list_records(root, owner='AT'),
+                           {('conflict', f, 'PA'): 'record_as_negative' for f in ('C2.jpg', 'C3.jpg', 'C4.jpg')})
+    check(len(by(rows, 'conflict')) == 3, f"three conflicts are listed: {[r['image'] for r in by(rows, 'conflict')]}")
+    d = tmpdir('a06_two_out_')
+    out = os.path.join(d, 'release')
+    Q.apply_decisions(_write(rows, d), src, out)
+    rel = R.read_release(out)
+    why = rel.get('excluded', {}).get('C2.jpg', '')
+    check('C2.jpg' not in rel['images'] and 'SS' in why and 'absent' in why,
+          f"C2 (SS never answered) is excluded, saying SS was not recorded absent: {rel.get('excluded')}")
+    with open(os.path.join(out, 'all_labels', 'C3.txt')) as fh:
+        check(fh.read() == '', "C3 (SS signed absent) stays as a negative")
+    with open(os.path.join(out, 'all_labels', 'C4.txt')) as fh:
+        check(fh.read() == SS + '\n', "C4 loses only its PA outline and keeps its SS outline as recorded")
+    with open(os.path.join(out, 'all_labels', 'K2.txt')) as fh:
+        check(fh.read() == PA + '\n' + SS + '\n', "K2, with no record, is unchanged")
+
+
+def test_a_release_is_never_written_where_vega_reads_projects_or_sets():
+    """D3: a release folder inside any person's project, the training sets
+    folder or the projects folder itself is refused; the next list reads no
+    release as a source; with no folder named, the release goes under the
+    module's folder of the data home."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_where_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    d = tmpdir('a06_where_out_')
+    path = _write(decide_to_build(listed(root)), d)
+    for out in (os.path.join(root, 'run_26-09-16_LO', 'thesis_release'),
+                os.path.join(root, '_composite', 'thesis_release'),
+                os.path.join(root, 'thesis_release')):
+        _refused(path, src, out, ['projects folder', root])
+    scopes = sorted({r['scope'] for r in listed(root)})
+    Q.apply_decisions(path, src, os.path.join(d, 'release'))
+    check(sorted({r['scope'] for r in listed(root)}) == scopes, "the next list reads the same sources, no release")
+    home = tmpdir('a06_where_home_')
+    settings = os.path.join(home, 'pipeline.yaml')
+    with open(settings, 'w') as fh:
+        fh.write("version: 1\npaths:\n  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n"
+                 "  run_snapshots_dir: ''\nvicarius:\n  module_name: reef_point_seg\n")
+    saved = {k: os.environ.get(k) for k in ('VICARIUS_DATA_HOME', 'VICARIUS_MACHINE_FILE', 'TCRMP_CONFIG_PATH')}
+    os.environ.update({'VICARIUS_DATA_HOME': os.path.join(home, 'data'), 'TCRMP_CONFIG_PATH': settings,
+                       'VICARIUS_MACHINE_FILE': os.path.join(home, 'no_machine.json')})
+    try:
+        os.mkdir(os.path.join(home, 'data'))
+        summary = Q.apply_decisions(path, src, None)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    where = os.path.join(home, 'data', 'reef_point_seg', 'releases')
+    check(os.path.dirname(summary['out']) == where and os.path.basename(summary['out']).startswith('26-10-04_AT_release_'),
+          f"with no folder named, the release goes under the module's data folder: {summary['out']}")
+    check(sorted(R.read_release(summary['out'])['images']) == sorted(R.read_release(os.path.join(d, 'release'))['images']),
+          "and holds what the named folder holds")
+
+
+def _withdraw(export_dir, left_out):
+    """Publish a new generation from which an export withdrew left_out
+    ({image: reason}) with the exporter's own function, its manifest rows
+    marked left out as the annotator writes them."""
+    import _export_release as R
+    EYM = _qr().EY
+    with R.ExportAttempt(export_dir) as att:
+        g = att.gen_dir
+        n = EYM._withdraw_earlier_exports(left_out, os.path.join(g, 'all_images'), os.path.join(g, 'all_labels'),
+                                          export_dir, out_dir=g)
+        path = os.path.join(g, 'export_manifest.csv')
+        with open(path, newline='') as fh:
+            rows = list(csv.DictReader(fh))
+        for r in rows:
+            if r['image_file'] in left_out:
+                r.update({'label_file': '', 'image_file': '', 'outcome': 'left_out_' + left_out[r['image_file']]})
+        os.unlink(path)
+        with open(path, 'w', newline='') as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        att.publish()
+    return n
+
+
+def test_a_frame_an_export_takes_out_stays_listed_and_its_decision_applies():
+    """The order of the two steps: a frame an export takes out of the release
+    with an open question stays on the list, with the reason, under a key that
+    holds across lists; kept, the release carries its last released label
+    file; excluded, the release records why."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_left_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    check(_withdraw(src, {'D1.jpg': 'pending', 'N1.jpg': 'unanswered'}) == 2, "the export withdrew two frames")
+    check(not {'D1.jpg', 'N1.jpg'} & set(R.read_release(os.path.join(src, '_export', 'current'))['images']),
+          "the project's release no longer holds them")
+    rows = listed(root)
+    left = {r['image']: r for r in by(rows, 'left_release')}
+    check(sorted(left) == ['D1.jpg', 'N1.jpg'], f"both frames stay on the list: {sorted(left)}")
+    d1 = left['D1.jpg']
+    check('_superseded' in d1['evidence'] and 'left the release' in d1['evidence'] and d1['reason']
+          and d1['choices'] == 'keep, exclude' and d1['proposed'] == 'proposed: exclude',
+          f"its record says where its last label file is and why: {d1}")
+    check(not [r for r in rows if r['image'] in ('D1.jpg', 'N1.jpg') and r['kind'] != 'left_release'],
+          "no other record names a frame the release no longer holds")
+    again = listed(root)
+    check({r['content_key'] for r in by(again, 'left_release')} == {r['content_key'] for r in left.values()},
+          "the records keep their keys from one list to the next")
+    d = tmpdir('a06_left_out_')
+    decided = decide_to_build(rows, {('left_release', 'D1.jpg', ''): 'keep'})
+    first = _write(decided, d)
+    carried = Q.carry_decisions(again, Q.read_decisions(first))
+    check(all(r['decision'] for r in carried), "a decision made on the list applies to the next list by its key")
+    path = _write(carried, d, 'carried.csv')
+    out = os.path.join(d, 'release')
+    Q.apply_decisions(path, src, out)
+    rel = R.read_release(out)
+    with open(os.path.join(out, 'all_labels', 'D1.txt')) as fh:
+        check('D1.jpg' in rel['images'] and fh.read() == PA + '\n',
+              "kept, D1 is carried with its last released label file")
+    check(os.path.realpath(os.path.join(out, 'all_images', 'D1.jpg')) == os.path.join(proj, 'pictures', 'D1.jpg'),
+          "and its picture")
+    check('N1.jpg' not in rel['images'] and 'left_release' in rel.get('excluded', {}).get('N1.jpg', ''),
+          f"excluded, N1 is recorded with its reason: {rel.get('excluded', {}).get('N1.jpg')}")
+
+
+def test_the_smaller_refusals_and_one_source_listed_alone():
+    """Notes of the A06 review: an unrecorded negative offers no keep that
+    would train the same file as record_as_negative; a file over the size
+    limit and decisions that exclude the source are refused; a file saved
+    with semicolons is told to be saved again as comma-separated; one
+    source can be listed alone."""
+    Q = _qr()
+    root, proj = stand_in('a06_small_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    rows = listed(root)
+    check(all(r['choices'] == 'exclude, record_as_negative' for r in by(rows, 'unrecorded_negative')),
+          f"an unrecorded negative offers exclude or record_as_negative: {[r['choices'] for r in by(rows, 'unrecorded_negative')]}")
+    d = tmpdir('a06_small_out_')
+    path = _write(decide_to_build(rows), d)
+    saved = Q.MAX_DECISIONS_BYTES
+    Q.MAX_DECISIONS_BYTES = 1000
+    try:
+        _refused(path, src, os.path.join(d, 'release'), ['bytes', 'not read'])
+    finally:
+        Q.MAX_DECISIONS_BYTES = saved
+    out_rows = decide_to_build(rows)
+    for r in out_rows:
+        if r['kind'] == 'source' and r['scope'] == '26-10-04_AT':
+            r['decision'] = 'exclude'
+    _refused(_write(out_rows, d, 'out.csv'), src, os.path.join(d, 'release'), ['exclude', '26-10-04_AT'])
+    with open(path, encoding='utf-8') as fh:
+        semi = fh.read().replace(',', ';')
+    bad = os.path.join(d, 'semi.csv')
+    with open(bad, 'w', encoding='utf-8') as fh:
+        fh.write(semi)
+    _refused(bad, src, os.path.join(d, 'release'), ['semicolon', 'comma-separated'])
+    r = subprocess.run([PY, '-B', SCRIPT, 'list', '--root', root, '--only', '26-10-04_AT',
+                        '--out', os.path.join(d, 'one.csv')], capture_output=True, text=True)
+    one = Q.read_decisions(os.path.join(d, 'one.csv')) if r.returncode == 0 else []
+    check(one and {x['scope'] for x in one} == {'26-10-04_AT'}, f"--only lists one source: {r.stderr[-300:]}")
 
 
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
@@ -566,8 +876,7 @@ def test_relabel_rewrites_the_class_and_an_emptied_image_is_excluded():
                                      ('popup_class', 'S1.jpg', 'SPO'): 'exclude',
                                      ('conflict', 'C1.jpg', 'PA'): 'record_as_negative'})
     for r in rows:
-        if r['kind'] in ('integrity', 'source', 'test_project_in_set', 'unrecorded_negative',
-                         'pending_mask', 'edited_after_export'):
+        if r['kind'] in ('integrity', 'source', 'test_project_in_set', 'pending_mask', 'edited_after_export'):
             r['decision'] = 'keep'
     out = os.path.join(d, 'release')
     Q.apply_decisions(_write(rows, d), src, out)
