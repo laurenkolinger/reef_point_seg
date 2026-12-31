@@ -39,6 +39,11 @@ paths:
   # integrity/). Blank: run_snapshots in VEGA's folder of the VICARIUS data
   # home (location platform/data); scripts/run_snapshots_home.py reads it.
   run_snapshots_dir: ''
+  # Decisions files, releases and thesis freezes (the Decide + Release panel
+  # and scripts/questionable_records.py, scripts/thesis_freeze.py), in
+  # decisions/, releases/ and freezes/. Blank: VEGA's folder of the VICARIUS
+  # data home (location platform/data); scripts/run_snapshots_home.py reads it.
+  decisions_releases_dir: ''
 python_paths:
   1: ${unified_env_python}
   2: ${unified_env_python}

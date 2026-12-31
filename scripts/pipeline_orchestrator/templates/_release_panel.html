@@ -1,0 +1,194 @@
+{# The Decide + Release panel's body (release_panel.py serves its routes under
+   /release). Var-free: the host includes it inside #panel-release, links
+   static/release_panel.css, loads static/release_panel.js and calls
+   window.VegaRelease.onShow() when the panel opens. The table rows, the
+   source, release and class option lists and every result line are written
+   by release_panel.js; all styling lives in release_panel.css under the root
+   class .vega-release. #}
+<div class="vega-release" id="rel-root">
+
+  <div class="section-head">
+    <span class="field-label section-label" id="rel-records-title">Questionable records</span>
+    <button type="button" class="tip" aria-label="About questionable records" title="A questionable record is anything a person has to rule on before a release is built: an empty frame nobody answered, an outline of a label the project never asked for, a mask nobody accepted, a frame edited after its export. VEGA proposes a decision for each record and decides none."><span aria-hidden="true">i</span></button>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-owner">Projects of</label>
+      <button type="button" class="tip" aria-label="About whose projects" title="Type the initials the projects carry in their names, such as AT. VEGA lists those projects and every training set."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <input type="text" id="rel-owner" class="rel-initials" maxlength="4" autocomplete="off" spellcheck="false"
+             title="Type the initials the projects carry in their names, such as AT. VEGA lists those projects and every training set.">
+    </div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-by">Your initials</label>
+      <button type="button" class="tip" aria-label="About your initials" title="Type your initials. VEGA signs every decision you change with them and the time of the save."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <input type="text" id="rel-by" class="rel-initials" maxlength="4" autocomplete="off" spellcheck="false"
+             title="Type your initials. VEGA signs every decision you change with them and the time of the save.">
+    </div>
+  </div>
+  <div class="panel-actions rel-actions">
+    <button type="button" class="btn btn-magenta" id="rel-list-btn"
+            title="List every questionable record of these projects and of the training sets, with the newest saved decisions carried forward.">List questionable records</button>
+  </div>
+  <div class="result" id="rel-list-result" role="status" aria-live="polite"></div>
+
+  <div class="rel-board" id="rel-board" hidden>
+    <div class="form-group">
+      <div class="field-head"><span class="field-label">Show</span></div>
+      <div class="field-row">
+        <span class="field-cell"><label for="rel-f-scope">Source</label>
+          <select id="rel-f-scope" title="Pick a project or training set to show its records alone."></select></span>
+        <span class="field-cell"><label for="rel-f-kind">Kind</label>
+          <select id="rel-f-kind" title="Pick a kind of record to show that kind alone."></select></span>
+        <span class="field-cell"><label for="rel-f-state">State</label>
+          <select id="rel-f-state" title="Pick Undecided to show only the records still waiting for a decision.">
+            <option value="">All</option>
+            <option value="undecided">Undecided</option>
+            <option value="decided">Decided</option>
+          </select></span>
+        <button type="button" class="btn btn-outline btn-sm" id="rel-take-btn"
+                title="Set every shown record that is still undecided to its proposed decision. VEGA saves nothing until Save decisions is pressed.">Take proposals</button>
+      </div>
+    </div>
+    <div class="rel-table-wrap">
+      <table class="rel-table" id="rel-table" aria-labelledby="rel-records-title">
+        <colgroup>
+          <col class="rel-col-scope"><col class="rel-col-kind"><col class="rel-col-image"><col class="rel-col-label">
+          <col class="rel-col-evidence"><col class="rel-col-proposed"><col class="rel-col-decision"><col class="rel-col-note">
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col">Source</th>
+            <th scope="col">Kind</th>
+            <th scope="col">Image</th>
+            <th scope="col">Label</th>
+            <th scope="col" title="What VEGA read on disk that makes the record questionable.">Evidence</th>
+            <th scope="col" title="VEGA's proposal and the reason for it; a proposal decides nothing.">Proposed</th>
+            <th scope="col">Decision</th>
+            <th scope="col">Note</th>
+          </tr>
+        </thead>
+        <tbody id="rel-tbody"></tbody>
+      </table>
+    </div>
+    <div class="rel-pager">
+      <button type="button" class="btn btn-outline btn-sm" id="rel-prev-btn" title="Show the previous 50 records.">Previous</button>
+      <span class="hint rel-page" id="rel-page" aria-live="polite"></span>
+      <button type="button" class="btn btn-outline btn-sm" id="rel-next-btn" title="Show the next 50 records.">Next</button>
+    </div>
+  </div>
+
+  <div class="section-head rel-section">
+    <span class="field-label section-label">Decisions</span>
+    <button type="button" class="tip" aria-label="About decisions files" title="A decisions file holds every listed record with its decision, who decided it and when. Each save writes a new file beside the earlier ones, which stay as they were, and the next list carries the newest file's decisions forward wherever a record has not changed."><span aria-hidden="true">i</span></button>
+  </div>
+  <div class="panel-actions rel-actions">
+    <button type="button" class="btn btn-magenta" id="rel-save-btn"
+            title="Save every record with its decision as a new decisions file signed with your initials.">Save decisions</button>
+    <span class="hint" id="rel-unsaved" aria-live="polite"></span>
+  </div>
+  <div class="result" id="rel-save-result" role="status" aria-live="polite"></div>
+
+  <div class="section-head rel-section">
+    <span class="field-label section-label">Releases</span>
+    <button type="button" class="tip" aria-label="About releases" title="A release is a new folder of the images and label files Train reads, built from one project or training set with the newest decisions file once every record in it is decided. VEGA never changes the projects and training sets themselves."><span aria-hidden="true">i</span></button>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <span class="field-label">Sources</span>
+      <button type="button" class="tip" aria-label="About the sources" title="Tick the projects and training sets to build a release from. VEGA lists each with how many of its records are decided."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="opts rel-opts" id="rel-sources"><span class="hint">Not started.</span></div>
+  </div>
+  <div class="panel-actions rel-actions">
+    <button type="button" class="btn btn-magenta" id="rel-build-btn"
+            title="Build one new release from each ticked source with the newest decisions file.">Build releases</button>
+  </div>
+  <div class="result" id="rel-build-result" role="status" aria-live="polite"></div>
+
+  <div class="section-head rel-section">
+    <span class="field-label section-label">Thesis freeze</span>
+    <button type="button" class="tip" aria-label="About the thesis freeze" title="A thesis freeze is one read-only file that fixes the classes, every image with the hash of its picture and label file, its split and every exclusion, made from releases of one decisions file. Verify reads it again and checks every picture and label file it names."><span aria-hidden="true">i</span></button>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <span class="field-label">Releases</span>
+      <button type="button" class="tip" aria-label="About the releases to freeze" title="Tick the releases the thesis trains and tests on. VEGA lists the newest first."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="opts rel-opts" id="rel-releases"><span class="hint">Not started.</span></div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <span class="field-label">Thesis classes</span>
+      <button type="button" class="tip" aria-label="About the thesis classes" title="Tick the classes of the thesis; class numbers follow the order shown. VEGA offers the classes of the ticked releases."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="opts rel-opts" id="rel-classes"><span class="hint">Not started.</span></div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-version">Version</label>
+      <button type="button" class="tip" aria-label="About the version" title="Type a name for this freeze, such as thesis-2027-01. VEGA refuses a name an earlier freeze already uses."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <input type="text" id="rel-version" class="w-name" maxlength="64" autocomplete="off" spellcheck="false"
+             title="Type a name for this freeze, such as thesis-2027-01. VEGA refuses a name an earlier freeze already uses.">
+    </div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-supersedes">Replaces</label>
+      <button type="button" class="tip" aria-label="About the freeze replaced" title="Pick the freeze this one replaces. Once a freeze exists, VEGA makes a new one only when it names the one it replaces."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <select id="rel-supersedes" title="Pick the freeze this one replaces. Once a freeze exists, VEGA makes a new one only when it names the one it replaces.">
+        <option value="">Nothing</option>
+      </select>
+    </div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-manifest">Split manifest</label>
+      <button type="button" class="tip" aria-label="About the split manifest" title="Type the full path of a split manifest by transect to pin images to a split. Left blank, VEGA splits by transect: transect 5 validation, transect 6 test, the rest training."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <input type="text" id="rel-manifest" class="w-name" autocomplete="off" spellcheck="false"
+             title="Type the full path of a split manifest by transect to pin images to a split. Left blank, VEGA splits by transect: transect 5 validation, transect 6 test, the rest training.">
+    </div>
+  </div>
+  <div class="panel-actions rel-actions">
+    <button type="button" class="btn btn-magenta" id="rel-freeze-btn"
+            title="Make the freeze file from the ticked releases and classes, then read it back and check it.">Make freeze</button>
+  </div>
+  <div class="result" id="rel-freeze-result" role="status" aria-live="polite"></div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-verify-freeze">Freeze</label>
+      <button type="button" class="tip" aria-label="About the freeze to verify" title="Pick the freeze to verify. VEGA lists the newest first."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <select id="rel-verify-freeze" title="Pick the freeze to verify. VEGA lists the newest first.">
+        <option value="">Not started.</option>
+      </select>
+    </div>
+  </div>
+  <div class="form-group">
+    <div class="field-head">
+      <label for="rel-expect">Cited hash</label>
+      <button type="button" class="tip" aria-label="About the cited hash" title="Paste the freeze hash a thesis cites to check that the file is that freeze. Left blank, VEGA checks the file alone."><span aria-hidden="true">?</span></button>
+    </div>
+    <div class="field-row">
+      <input type="text" id="rel-expect" class="w-name" maxlength="64" autocomplete="off" spellcheck="false"
+             title="Paste the freeze hash a thesis cites to check that the file is that freeze. Left blank, VEGA checks the file alone.">
+    </div>
+  </div>
+  <div class="panel-actions rel-actions">
+    <button type="button" class="btn btn-outline" id="rel-verify-btn"
+            title="Read the freeze again and check every picture and label file it names.">Verify freeze</button>
+  </div>
+  <div class="result" id="rel-verify-result" role="status" aria-live="polite"></div>
+</div>

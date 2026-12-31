@@ -51,6 +51,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 SETTING_KEY = "run_snapshots_dir"
+RELEASE_HOME_KEY = "decisions_releases_dir"
 CONFIG_ENV = "TCRMP_CONFIG_PATH"
 DEFAULT_SETTINGS = Path(__file__).resolve().parent.parent / "config" / "pipeline.yaml"
 DATA_SUBFOLDER = "run_snapshots"
@@ -204,6 +205,22 @@ def module_data_folder(settings_path=None, needed_for="the module's data folder"
     except Exception as exc:  # noqa: BLE001 - the library raises its own LocationError
         raise HomeError(f"the data home ({DATA_LOCATION}) cannot be read: {exc}") from exc
     return home / module_id
+
+
+def release_home(settings_path=None):
+    """Return the folder that holds decisions/, releases/ and freezes/.
+
+    Parameters:
+        settings_path: the settings file; None reads settings_file().
+
+    Returns paths.decisions_releases_dir when set, else VEGA's folder of the
+    VICARIUS data home (module_data_folder). Raises HomeError.
+
+    Example: with a blank setting on this machine, /mnt/rip/vicarius_data/reef_point_seg.
+    """
+    path = Path(settings_path) if settings_path else settings_file()
+    explicit = _path_setting(_read_settings(path), RELEASE_HOME_KEY, path)
+    return explicit or module_data_folder(path, needed_for=RELEASE_HOME_KEY)
 
 
 def daily_dir(settings_path=None):

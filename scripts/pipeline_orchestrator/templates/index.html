@@ -81,6 +81,7 @@
     <link rel="stylesheet" href="/static/orchestrator_runs.css?v={{ asset_version }}">
     <link rel="stylesheet" href="/static/orchestrator_report.css?v={{ asset_version }}">
     <link rel="stylesheet" href="/static/orchestrator_gallery.css?v={{ asset_version }}">
+    <link rel="stylesheet" href="/static/release_panel.css?v={{ asset_version }}">
     <style>
         /* ── Label picker (Step 3) ─────────────────────────────── */
         .label-picker {
@@ -450,6 +451,18 @@
                     <div class="step-title">Edit Masks</div>
                     <div class="step-status" id="editmasks-status-text"
                         title="Live state of the Edit Masks tool. Reads 'relabel + fix' while nothing is running, then running, open, or error.">relabel + fix</div>
+                </div>
+            </li>
+            <!-- Decide + Release: the questionable records of a person's
+                 projects and the training sets, decided and saved as a signed
+                 decisions file, then releases and a thesis freeze built from it
+                 (templates/_release_panel.html, routes under /release). -->
+            <li data-step="release" onclick="switchStep('release')"
+                title="Rule on every questionable record before a release is built, then build releases and a thesis freeze. VEGA never changes a project or a training set here.">
+                <div class="step-circle">&#10003;</div>
+                <div class="step-info">
+                    <div class="step-title">Decide + Release</div>
+                    <div class="step-status" id="release-status-text">records, releases</div>
                 </div>
             </li>
             <li class="nav-section" aria-hidden="true"
@@ -1049,6 +1062,18 @@
                 <div class="log-output" id="s4em-log" style="display:none"></div>
 
                 <div class="step-nav-footer" id="nav-footer-editmasks"></div>
+            </div>
+        </div>
+
+        <!-- ── Decide + Release: questionable records, decisions, releases, thesis freeze ── -->
+        <div class="step-panel" id="panel-release">
+            <div class="card">
+                <div class="panel-head">
+                    <h2>Decide + Release</h2>
+                    {{ sec("Decide + Release lists every record of a person's projects and of the training sets that someone has to rule on before training, with its evidence and a proposed decision. VEGA saves each round of decisions as a new signed file, builds each release as a new folder from a fully decided file, and fixes a thesis's classes, images and splits in a freeze made from releases.", "Decide + Release") }}
+                </div>
+                {% include '_release_panel.html' %}
+                <div class="step-nav-footer" id="nav-footer-release"></div>
             </div>
         </div>
 
@@ -2311,6 +2336,7 @@
 <script src="/static/orchestrator_runs.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_report.js?v={{ asset_version }}"></script>
 <script src="/static/orchestrator_gallery.js?v={{ asset_version }}"></script>
+<script src="/static/release_panel.js?v={{ asset_version }}"></script>
     <!-- T20261103-195450: the tour is unverified, so it mounts only in admin mode. -->
     <script>window.VEGA_TOUR_ADMIN = {{ (admin|default(false))|tojson }};</script>
     <script src="/static/vega_tour_content.js?v={{ asset_version }}"></script>

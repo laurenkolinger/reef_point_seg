@@ -972,6 +972,11 @@ function switchStep(step) {
     // editmasks (Edit Masks) is a fourth non-chain tile; same pattern.
     const emli = document.querySelector('.step-nav li[data-step="editmasks"]');
     if (emli) emli.classList.toggle('active', step === 'editmasks');
+    // release (Decide + Release) is a fifth non-chain tile; it loads its own
+    // lists when it opens (static/release_panel.js).
+    const rli = document.querySelector('.step-nav li[data-step="release"]');
+    if (rli) rli.classList.toggle('active', step === 'release');
+    if (step === 'release' && window.VegaRelease && window.VegaRelease.onShow) window.VegaRelease.onShow();
 
     // Ensure the active panel always has working Prev/Next buttons.
     renderStepNavFooters();

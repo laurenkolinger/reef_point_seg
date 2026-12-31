@@ -268,20 +268,24 @@ def test_build_freeze_and_verify():
         srcs = {s['scope']: s for s in data['sources']}
         check(srcs['26-10-04_AT']['decided'] == srcs['26-10-04_AT']['records']
               and srcs['composite_26-11-04_1552']['decided'] == 0, f"counts per source: {srcs}")
+        refusal(*w.post('/build', {'owner': 'AT', 'scopes': ['26-10-04_AT']}), 400,
+                ['undecided', 'composite_26-11-04_1552', 'Save decisions'])
+        check(w.files('releases') == [], "a decisions file with an undecided record builds nothing")
+        code, data = w.post('/decisions', {'owner': 'AT', 'by': 'AT', 'decisions': proposals(recs)})
+        check(code == 200 and data['undecided'] == 0, f"every record decided: {data}")
         code, data = w.post('/build', {'owner': 'AT', 'scopes': ['26-10-04_AT', 'composite_26-11-04_1552']})
-        check(code == 200 and [b['scope'] for b in data['built']] == ['26-10-04_AT'], f"one built: {code} {data}")
-        ref = data['refused'][0]
-        check(ref['scope'] == 'composite_26-11-04_1552' and 'undecided' in ref['error'], f"one refused: {ref}")
-        _REFUSALS.append(ref['error'])
+        check(code == 200 and [b['scope'] for b in data['built']] == ['26-10-04_AT', 'composite_26-11-04_1552']
+              and data['refused'] == [], f"both built: {code} {data}")
         built = data['built'][0]
         check(re.match(r'^26-10-04_AT_release_\d{8}-\d{6}$', built['release']) and built['images'] > 0,
               f"the release by name and counts: {built}")
-        check(w.files('releases') == [built['release']], "the release is under the releases folder")
+        check(w.files('releases') == sorted(b['release'] for b in data['built']),
+              "the releases are under the releases folder")
         refusal(*w.post('/build', {'owner': 'AT', 'scopes': ['26-09-16_LO']}), 400, ['26-09-16_LO', 'AT'])
         refusal(*w.post('/build', {'owner': 'AT', 'scopes': []}), 400, ['Tick'])
         code, data = w.get('/releases')
-        check(code == 200 and [r['name'] for r in data['releases']] == [built['release']], f"listed: {data}")
-        rel = data['releases'][0]
+        check(code == 200 and built['release'] in [r['name'] for r in data['releases']], f"listed: {data}")
+        rel = next(r for r in data['releases'] if r['name'] == built['release'])
         check(rel['scope'] == '26-10-04_AT' and {'code': 'PA', 'name': 'Porites astreoides'} in rel['classes'],
               f"a release names its classes in full: {rel}")
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',

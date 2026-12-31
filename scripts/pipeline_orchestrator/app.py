@@ -91,6 +91,10 @@ from _reefreview.training_projects import (
 # annotator, refreshed before every launch (write_prior_screening).
 from _reefreview import screening as _screening
 import _superseded as _sup
+# The Decide + Release panel: questionable records, decisions files, releases
+# and thesis freezes (questionable_records.py and thesis_freeze.py behind it).
+import release_panel as _release_panel
+import run_snapshots_home as _rsh
 
 # ---------------------------------------------------------------------------
 # Asset cache-bust + user-facing step numbering
@@ -98,7 +102,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a05-images-words"
+ASSET_VERSION = "20261231-a07-release-panel"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -2884,6 +2888,15 @@ def _inprocess_root():
     labs (_models/). Read from pipeline.yaml paths.projects_dir, else the
     sibling of the repo. Own function so tests can point it at a fixture."""
     return PATHS.get("projects_dir") or os.path.join(os.path.dirname(REPO_DIR), "inprocess")
+
+
+def _release_paths():
+    """Where the Decide + Release panel lists records and writes its files:
+    the projects folder, and the folder holding decisions/, releases/ and
+    freezes/ (paths.decisions_releases_dir, else VEGA's folder of the
+    VICARIUS data home; _rsh.HomeError when that cannot be read). Own
+    function so tests can point it at a fixture."""
+    return {"projects_root": _inprocess_root(), "home": str(_rsh.release_home())}
 
 
 def _bbox_root():
@@ -5883,6 +5896,11 @@ def create_app():
         _make_boxes_bp(_boxes_paths, log_fn=lambda m: vic.note(f"[boxes] {m}")),
         url_prefix="/boxes",
     )
+
+    # Decide + Release: a panel of this window (templates/_release_panel.html),
+    # its routes under /release. The provider is looked up on every request,
+    # so a test can point _release_paths at a fixture.
+    app.register_blueprint(_release_panel.make_blueprint(lambda: _release_paths()), url_prefix="/release")
 
     # ------------------------------------------------------------------
     # Pages

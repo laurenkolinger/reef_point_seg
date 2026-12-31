@@ -86,6 +86,20 @@ KINDS = {
     'test_project_in_set': ((KEEP, EXCLUDE), 'image'),
 }
 KIND_ORDER = list(KINDS)
+# The one name of each kind and decision on every screen and in every sentence.
+KIND_WORDS = {
+    'source': 'Whole source',
+    'integrity': 'Integrity finding',
+    'unrecorded_negative': 'Empty frame with no recorded answer',
+    'unasked_label': 'Label the source never asked for',
+    'popup_class': 'Popup category trained as a class',
+    'conflict': 'Outline and absent answer for one label',
+    'pending_mask': 'Mask nobody accepted or rejected',
+    'edited_after_export': 'Edited after its export',
+    'left_release': 'Taken out of the release by an export',
+    'test_project_in_set': 'Test project outline in a training set',
+}
+ACTION_WORDS = {KEEP: 'Keep', EXCLUDE: 'Exclude', RELABEL: 'Relabel', NEGATIVE: 'Record as negative'}
 DECISION_FIELDS = ['record_id', 'scope', 'kind', 'image', 'label', 'label_name', 'evidence', 'model_hint', 'choices',
                    'proposed', 'reason', 'decision', 'relabel_to', 'decided_by', 'decided_at', 'note',
                    'content_key']
@@ -797,7 +811,7 @@ def write_decisions(path, rows):
     path = os.path.abspath(path)
     if os.path.lexists(path):
         raise DecisionError(f"The decisions file {path} already exists, so it was left as it is: "
-                            "name a new file (use --carry to keep its decisions).")
+                            "name a new file and carry its decisions into it.")
     folder = os.path.dirname(path)
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=DECISION_FIELDS, lineterminator='\n', extrasaction='ignore')
@@ -968,13 +982,14 @@ def resolve_source(path):
 
 
 def default_release_folder(scope):
-    """<VEGA's folder of the data home>/releases/<scope>_release_<YYYYMMDD-HHMMSS>, its parent made.
+    """<the release home>/releases/<scope>_release_<YYYYMMDD-HHMMSS>, its parent made; the release
+    home is paths.decisions_releases_dir, else VEGA's folder of the data home (RSH.release_home).
 
     Raises:
         DecisionError: the data home cannot be read or the folder cannot be made.
     """
     try:
-        parent = RSH.module_data_folder(needed_for='a release') / RELEASES_SUBFOLDER
+        parent = RSH.release_home() / RELEASES_SUBFOLDER
         RSH.ensure_folder(parent)
     except RSH.HomeError as e:
         raise DecisionError(f"No release folder was named and the default one cannot be used ({e}), "
