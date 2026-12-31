@@ -14,8 +14,11 @@ project whose outcome is strongest under the matrix ladder
 (found_expert > found_manual > found_ai > found_model), ties broken by the
 latest `at`. Only accepted, non-review, labeled masks export (the same
 filter as export_yolo.export_batch). An image with no exported mask is a
-negative only when some project reviewed it and no project holds a pending
-REVIEW mask for it; otherwise it is skipped.
+negative only when some project recorded every label of the build absent on
+it, with initials and a time, and no project holds a mask on it that is
+still undecided, waiting for an expert ID, accepted without a label, or a
+record that disagrees with its masks (_reefreview.negatives); otherwise it
+is left out and counted by reason in composite.json's "left_out".
 
 A composite can then be picked up as a regular pipeline project that starts
 at Train: create_training_project() mints a run_* dir whose
@@ -49,6 +52,7 @@ _PKG_SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_SCRIPTS not in sys.path:
     sys.path.insert(0, _PKG_SCRIPTS)
 
+from _reefreview import negatives as NEG  # noqa: E402
 from _reefreview.clock import now_ast  # noqa: E402
 from _reefreview.eml_writer import write_eml  # noqa: E402
 # The single place a training project's run dir is written, for either kind of
@@ -335,6 +339,81 @@ def _derived_outcome(masks):
     return "found_ai"
 
 
+def _new_image():
+    """An empty per-image entry of collect()."""
+    return {"blocked_unlabeled": 0, "paths": [], "by_label": {}, "records": []}
+
+
+def _holds_label_open(seg, label_set):
+    """True when a mask on this frame is, or could be, a build label and is
+    still undecided (not accepted, not rejected, not an expert flag)."""
+    for m in (seg.get("masks") or []):
+        if not isinstance(m, dict) or m.get("status") in ("accepted", "rejected"):
+            continue
+        if _is_review_mask(m):
+            continue
+        if str(m.get("species") or "").strip() in set(label_set) | {""}:
+            return True
+    return False
+
+
+def _holds_label_accepted(seg, label_set):
+    """True when a person accepted a labelled mask of a build label on this
+    frame (not an expert flag), whether or not the build writes its outline:
+    the source filter or a too-short outline can drop it, and the image is
+    then still no negative for that label."""
+    for m in (seg.get("masks") or []):
+        if not isinstance(m, dict) or m.get("status") != "accepted" or _is_review_mask(m):
+            continue
+        if str(m.get("species") or "").strip() in set(label_set):
+            return True
+    return False
+
+
+def negative_left_out_reason(img, label_set):
+    """'' when an image with no exported mask is a confirmed negative for the
+    build, else the reason it is left out (one of NEG.LEFT_OUT_REASONS).
+
+    Args:
+        img: one collect() entry; its "records" are the frame records of
+            every project that holds the image.
+        label_set: the build's labels.
+
+    Returns:
+        '' when some project recorded every label of the build absent on the
+        image (NEG.labels_confirmed_absent), no project holds it open, and no
+        project holds an accepted mask of a build label (that disagreement is
+        NEG.CONFLICTING); else the first reason, in the fixed order, any
+        project gives.
+    """
+    reasons = set()
+    confirmed = False
+    for seg in img.get("records") or []:
+        status = NEG.negative_status(seg) if isinstance(seg, dict) else NEG.UNREADABLE
+        if status == NEG.POSITIVE and _holds_label_accepted(seg, label_set):
+            reasons.add(NEG.CONFLICTING)
+            continue
+        if status in NEG.LEFT_OUT_REASONS and status not in (NEG.UNANSWERED, NEG.UNSIGNED):
+            reasons.add(status)
+            continue
+        if status == NEG.POSITIVE and _holds_label_open(seg, label_set):
+            reasons.add(NEG.PENDING)
+            continue
+        if NEG.outline_beside_expert_flag(seg):
+            reasons.add(NEG.EXPERT_BESIDE_OUTLINE)
+            continue
+        if status in (NEG.CONFIRMED_NEGATIVE, NEG.POSITIVE) and NEG.labels_confirmed_absent(seg, label_set):
+            confirmed = True
+        elif status == NEG.UNSIGNED:
+            reasons.add(NEG.UNSIGNED)
+    blocking = [r for r in NEG.LEFT_OUT_REASONS if r in reasons and r != NEG.UNSIGNED]
+    if blocking:
+        return blocking[0]
+    if confirmed:
+        return ""
+    return NEG.UNSIGNED if NEG.UNSIGNED in reasons else NEG.UNANSWERED
+
+
 def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
     """Scan every live project's segmentations into per-image candidates.
 
@@ -350,7 +429,7 @@ def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
     holds is absent from the result entirely (rather than exported as a
     negative). An explicit empty list matches no project.
 
-    Returns {stem: {"reviewed", "pending_review", "blocked_unlabeled",
+    Returns {stem: {"records", "blocked_unlabeled",
     "paths": [(project_id, filename, image_path_abs, width, height)],
     "by_label": {label: [candidate]}}} where a candidate is
     {project_id, name, filename, image_path, width, height, masks (raw),
@@ -366,20 +445,17 @@ def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
             continue
         for stem, entry in load_project_segmentations(info["project_dir"]).items():
             seg = entry["seg"]
+            if not isinstance(seg, dict):
+                images.setdefault(stem, _new_image()).setdefault("records", []).append(seg)
+                continue
             if seg.get("scrapped"):
                 continue
-            img = images.setdefault(stem, {
-                "reviewed": False, "pending_review": False, "blocked_unlabeled": 0,
-                "paths": [], "by_label": {},
-            })
-            if seg.get("reviewed") is True or seg.get("exported") is True:
-                img["reviewed"] = True
+            img = images.setdefault(stem, _new_image())
+            img["records"].append(seg)
             width = seg.get("image_width")
             height = seg.get("image_height")
             img["paths"].append((pid, entry["filename"], seg.get("image_path_abs") or "", width, height))
             masks = [m for m in (seg.get("masks") or []) if isinstance(m, dict)]
-            if any(_is_review_mask(m) and m.get("status") != "rejected" for m in masks):
-                img["pending_review"] = True
             accepted = [m for m in masks if m.get("status") == "accepted" and not _is_review_mask(m)]
             accepted = _filter_by_source_types(accepted, source_types)
             img["blocked_unlabeled"] += sum(1 for m in accepted if not (m.get("species") or ""))
@@ -606,6 +682,7 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     by_site = {}
     n_images = n_masks = 0
     skipped_review_only = skipped_unreviewed = skipped_missing_image = 0
+    left_out = []
     blocked_unlabeled = sum(img["blocked_unlabeled"] for img in images.values())
 
     def _link_image(stem, filename, image_path):
@@ -616,6 +693,20 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
 
     for stem in sorted(images):
         img = images[stem]
+        # An outline beside a mask nobody decided that is, or could be, a
+        # build label (in any project): writing the outline alone would make
+        # the undecided region background for that label, so the image is
+        # left out as pending, as an image with no outline already is.
+        if any(isinstance(seg, dict) and _holds_label_open(seg, label_set)
+               for seg in img.get("records") or []):
+            left_out.append(NEG.PENDING)
+            continue
+        # An outline beside a mask waiting for an expert ID (in any project):
+        # the flagged mask may be one of the build's labels, so the image is
+        # no negative for them and its outline waits with it.
+        if any(NEG.outline_beside_expert_flag(seg) for seg in img.get("records") or []):
+            left_out.append(NEG.EXPERT_BESIDE_OUTLINE)
+            continue
         lines = []
         rows = []
         chosen_path = None
@@ -648,11 +739,13 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
             if lines and chosen_path is None and cand["image_path"] and os.path.exists(cand["image_path"]):
                 chosen_path = (cand["filename"], cand["image_path"])
         if not lines:
-            if img["pending_review"]:
-                skipped_review_only += 1
-                continue
-            if not img["reviewed"]:
-                skipped_unreviewed += 1
+            reason = negative_left_out_reason(img, label_set)
+            if reason:
+                left_out.append(reason)
+                if reason == NEG.AWAITING_EXPERT:
+                    skipped_review_only += 1
+                elif reason == NEG.UNANSWERED:
+                    skipped_unreviewed += 1
                 continue
         if chosen_path is None:
             for _pid, filename, path, _w, _h in img["paths"]:
@@ -709,6 +802,7 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
         "skipped_review_only": skipped_review_only,
         "skipped_unreviewed": skipped_unreviewed,
         "skipped_missing_image": skipped_missing_image,
+        "left_out": NEG.count_left_out(left_out),
         "blocked_unlabeled": blocked_unlabeled,
         "n_preferred": counters["n_preferred"],
         "preference_unresolved": counters["preference_unresolved"],
@@ -771,6 +865,11 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
 
     result = {"success": True, "out_dir": out_dir}
     result.update(meta)
+    # The label matrix page shows the left-out count as a heading and one
+    # line per reason (composite.json keeps only the counts).
+    result["left_out_heading"] = NEG.left_out_heading(meta["left_out"], noun="image")
+    result["left_out_lines"] = NEG.left_out_lines(meta["left_out"])
+    result["left_out_where"] = NEG.left_out_where(meta["left_out"], noun="image")
     return result
 
 
@@ -817,9 +916,12 @@ def _readme(meta, out_dir):
         "reviewer chose in the matrix (preferences.csv), otherwise from the",
         "project whose outcome ranks highest (found_expert > found_manual >",
         "found_ai > found_model), ties broken by the latest annotation time.",
-        "Only accepted, non-review, labeled masks export. Images with no",
-        "exported mask are negatives when some project reviewed them and no",
-        "project still holds a pending review mask; otherwise they are skipped.",
+        "Only accepted, non-review, labeled masks export. An image with no",
+        "exported mask is a negative only when some project recorded every",
+        "label of this set absent on it, with initials and a time, and no",
+        "project holds a mask on it that is undecided, waiting for an expert",
+        "ID, accepted without a label, or a record that disagrees with its",
+        "masks; otherwise it is left out and counted below.",
         "",
         _source_filter_line(meta),
         "",
@@ -839,9 +941,10 @@ def _readme(meta, out_dir):
         f"- masks: {meta['n_masks']}",
         f"- labels: {', '.join(meta['labels']) or 'none'}",
         f"- chosen by preference: {meta['n_preferred']} (unresolved preferences: {meta['preference_unresolved']})",
-        f"- skipped, review pending: {meta['skipped_review_only']}",
-        f"- skipped, never reviewed: {meta['skipped_unreviewed']}",
-        f"- skipped, image file missing: {meta['skipped_missing_image']}",
+        "- " + ((NEG.left_out_sentence(meta.get("left_out") or {}, noun="image") + " "
+                 + NEG.left_out_where(meta.get("left_out") or {}, noun="image")).strip()
+                or "images left out, not exported as negatives: 0"),
+        f"- left out, image file missing: {meta['skipped_missing_image']}",
         f"- accepted masks without a label (never exported): {meta['blocked_unlabeled']}",
         f"- source projects: {', '.join(meta['projects']) or 'none'}",
         "- masks per source project: " + (", ".join(

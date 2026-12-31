@@ -49,7 +49,7 @@ def mask(species, status, source_type, **extra):
 
 # A target species whose ONLY accepted mask is a merge: found_manual, not
 # not_found (the bug this test locks against).
-seg = {"masks": [mask("PA", "accepted", "merged", merged_from=[1, 2])]}
+seg = {"reviewed": True, "masks": [mask("PA", "accepted", "merged", merged_from=[1, 2])]}
 out = P.compute_label_outcomes(seg, ["PA"], "step4test", "LO")
 check(out["PA"]["outcome"] == "found_manual",
       f"merged-only accepted mask -> found_manual, got {out.get('PA')}")
@@ -58,13 +58,13 @@ check(out["PA"]["outcome"] == "found_manual",
 # priority: found_expert beats found_manual regardless of source_type).
 em = mask("PA", "accepted", "merged")
 em["expert_id"] = {"code": "PA", "mode": "EXPERT", "labeler": "XY"}
-out = P.compute_label_outcomes({"masks": [em]}, ["PA"], "step5")
+out = P.compute_label_outcomes({"reviewed": True, "masks": [em]}, ["PA"], "step5")
 check(out["PA"]["outcome"] == "found_expert",
       "an expert-ID'd merged mask is still found_expert, not found_manual")
 
 # A merged mask sitting alongside an auto/exemplar mask of the same code
 # still reads as manual (merge wins over AI-only, same rule as manual_click).
-seg = {"masks": [mask("PA", "accepted", "auto"),
+seg = {"reviewed": True, "masks": [mask("PA", "accepted", "auto"),
                  mask("PA", "accepted", "merged")]}
 out = P.compute_label_outcomes(seg, ["PA"], "step5")
 check(out["PA"]["outcome"] == "found_manual",
@@ -72,7 +72,7 @@ check(out["PA"]["outcome"] == "found_manual",
 
 # A rejected merged mask contributes nothing (same rule as every other
 # source_type): a target species with no other accepted mask is not_found.
-seg = {"masks": [mask("PA", "rejected", "merged")]}
+seg = {"reviewed": True, "masks": [mask("PA", "rejected", "merged")]}
 out = P.compute_label_outcomes(seg, ["PA"], "step5")
 check(out["PA"]["outcome"] == "not_found",
       f"a rejected merged mask does not count, got {out.get('PA')}")

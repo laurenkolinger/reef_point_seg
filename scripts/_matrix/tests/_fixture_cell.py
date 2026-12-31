@@ -142,7 +142,9 @@ def build_root(root, seed_registry=True):
                  reviews=[{"reviewer": "AB", "code": "DSTO", "confidence": "high"}]),
         ]),
         T105: seg_entry(img_a[T105], [mask(0, "", status="accepted", sx=12, sy=22)]),
-        T403: seg_entry(img_a[T403], []),
+        # Reviewed, PA and OFAV recorded absent by LO: a confirmed negative.
+        T403: seg_entry(img_a[T403], [], label_outcomes={"PA": {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "LO", "at": "2026-08-14T10:06:00-04:00"},
+                                                         "OFAV": {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "LO", "at": "2026-08-14T10:06:00-04:00"}}),
         T404: seg_entry(img_a[T404], [], reviewed=False),
     }
     write(os.path.join(proj_a, "step4test_combinedAnnotate", "segmentations", "segmentations.json"),

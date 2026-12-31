@@ -26,6 +26,7 @@ if _PKG_SCRIPTS not in sys.path:
 from _reefreview.manual_sources import MANUAL_SOURCE_TYPES  # noqa: E402
 from _superseded import is_superseded_path  # noqa: E402
 from _reefreview.mask_registry import MaskRegistry  # noqa: E402
+from _reefreview import negatives as NEG  # noqa: E402
 # The one list of project.json project_type values that mean "trains from a
 # prepared source, holds no annotation work". Imported rather than copied so a
 # third kind of training source cannot be added there and silently start
@@ -258,8 +259,34 @@ def _processing_dir(seg_file):
     return os.path.dirname(d) if d else ""
 
 
+def _frame_records(step_dir):
+    """{image stem: frame record} from the segmentations.json files of one
+    step directory (flat and per-batch shapes), the records a ledger beside
+    them was written from. An unreadable file adds nothing."""
+    records = {}
+    patterns = (os.path.join(step_dir, "segmentations", "segmentations.json"),
+                os.path.join(step_dir, "segmentations", "*", "segmentations.json"))
+    for fpath in sorted(p for pat in patterns for p in glob.glob(pat)):
+        try:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for name, seg in doc.items():
+            image = seg.get("image_path") if isinstance(seg, dict) else ""
+            records[_basename_stem(image or name)] = seg
+    return records
+
+
 def _ledger_rows(project_dir):
     """Yield provenance rows from every label_provenance.csv under a project.
+
+    A not_found row is kept only when the frame record beside the ledger says
+    a person recorded that label absent (_reefreview.negatives): the October
+    export stamped not_found on frames nobody had reviewed, and a ledger row
+    alone cannot tell them apart. A dropped row leaves the cell unanswered.
 
     Returns a list of dicts: basename, label, outcome, source, reviewer, at.
     Returns None (not []) when NO ledger file exists anywhere, so callers
@@ -270,6 +297,7 @@ def _ledger_rows(project_dir):
         return None
     rows = []
     for fpath in files:
+        records = None
         try:
             with open(fpath, "r", encoding="utf-8", newline="") as fh:
                 reader = csv.DictReader(fh)
@@ -279,6 +307,11 @@ def _ledger_rows(project_dir):
                     outcome = (raw.get("outcome") or "").strip()
                     if not basename or not label or not outcome:
                         continue
+                    if outcome == "not_found":
+                        if records is None:
+                            records = _frame_records(os.path.dirname(fpath))
+                        if not NEG.labels_confirmed_absent(records.get(basename), [label]):
+                            continue
                     rows.append({
                         "basename": basename,
                         "label": label,
@@ -303,7 +336,8 @@ def _legacy_rows(project_dir, target_species, skip_dirs=None):
     exported image we emit one row per accepted (non-review) species
     (found_expert when an accepted expert ID is stamped), one pending_expert
     row per tentative code on each non-rejected review mask, plus a not_found
-    row for every target species with no accepted or pending presence.
+    row for every target species with no accepted or pending presence that a
+    person recorded absent on the frame (_reefreview.negatives).
     """
     flat = glob.glob(os.path.join(project_dir, "**", "segmentations", "segmentations.json"), recursive=True)
     nested = glob.glob(os.path.join(project_dir, "**", "segmentations", "*", "segmentations.json"), recursive=True)
@@ -396,9 +430,13 @@ def _legacy_rows(project_dir, target_species, skip_dirs=None):
                     "source_type": "",
                 })
 
-            # Target species with no accepted or pending mask -> not_found.
+            # Target species with no accepted or pending mask, recorded
+            # absent by a person on this frame -> not_found. A record with no
+            # absent answer reads as unanswered and yields no row.
             for code in target_species:
                 if code in present or code in pending_codes:
+                    continue
+                if not NEG.labels_confirmed_absent(seg, [code]):
                     continue
                 rows.append({
                     "basename": basename,

@@ -258,8 +258,8 @@ def main():
         check(r.status_code == 200 and r.get_json() == {"composites": []}, "/api/composites empty")
         r = c.post("/matrix/api/composite", json={"name": "routes test", "labels": None, "by": "lo"})
         body = r.get_json()
-        check(r.status_code == 200 and body["success"] is True and body["n_masks"] == 3 and body["n_images"] == 4
-              and body["n_negatives"] == 2 and body["skipped_review_only"] == 1 and body["by_label"] == {"OFAV": 1, "PA": 2}
+        check(r.status_code == 200 and body["success"] is True and body["n_masks"] == 3 and body["n_images"] == 3
+              and body["n_negatives"] == 1 and body["skipped_review_only"] == 1 and body["by_label"] == {"OFAV": 1, "PA": 2}
               and body["out_dir"] == os.path.join(root, "_composite", "routes_test"),
               f"/api/composite builds (got {r.status_code} {body})")
         comp_dir = body["out_dir"]

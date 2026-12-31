@@ -5673,6 +5673,7 @@ async function doExport() {
     Total classes: ${data.total_classes}
     ${data.blocked_unlabeled ? `<br><span style="color:var(--error)">Blocked (no species): ${data.blocked_unlabeled}, nothing was dropped silently, label and re-export.</span>` : ''}
     ${data.image_missing_total ? `<br><span style="color:var(--error)">Image file missing: ${data.image_missing_total} frame(s) not exported. They return to the queue when the file is back.</span>` : ''}
+    ${data.left_out_total ? `<br><span style="color:var(--error)">${data.left_out_heading}<br>${(data.left_out_lines || []).join('<br>')}<br>${(data.left_out || {}).awaiting_expert ? 'Frames waiting for an expert ID go to the expert; the others stay in the queue.' : 'They stay in the queue.'}</span>` : ''}
   `;
 
   // Last-batch detection: ask the backend whether any review batches remain

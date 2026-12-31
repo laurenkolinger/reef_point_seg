@@ -428,7 +428,7 @@ def test_get_image_data_with_no_prior_screening_loaded():
 # ── 3. compute_label_outcomes(screened_elsewhere=...) unit tests ────────
 
 def test_compute_label_outcomes_screened_elsewhere():
-    seg_empty = {"masks": []}
+    seg_empty = {"reviewed": True, "masks": []}
 
     out_default = P.compute_label_outcomes(seg_empty, ["PA"], "step5")
     check(out_default.get("PA", {}).get("outcome") == "not_found",
@@ -453,7 +453,7 @@ def test_compute_label_outcomes_screened_elsewhere():
           f"PA screened elsewhere but found locally -> found_manual still recorded "
           f"(got {out_found.get('PA')})")
 
-    out_partial = P.compute_label_outcomes({"masks": []}, ["PA", "OFRA"], "step5",
+    out_partial = P.compute_label_outcomes({"reviewed": True, "masks": []}, ["PA", "OFRA"], "step5",
                                             screened_elsewhere={"PA"})
     check("PA" not in out_partial, "PA excluded (screened elsewhere)")
     check(out_partial.get("OFRA", {}).get("outcome") == "not_found",
