@@ -208,6 +208,8 @@ def test_save_writes_a_new_file_signed_by_whoever_saved():
               and SIGNED_AT_RE.match(row['decided_at']) and Q.signed_time(row['decided_at'])
               and row['note'] == 'looked again: no colony', f"signed with AT and the time: {row}")
         check(sum(1 for r in rows.values() if r['decision']) == 1, "every other record stays undecided")
+        check(all(r.get('signature') == Q.signature(r) for r in rows.values()),
+              "N12: the panel writes every row with the signature over its key and its decision")
         with open(path, 'rb') as fh:
             before = fh.read()
         pend = next(r for r in recs if r['kind'] == 'pending_mask')
@@ -367,6 +369,16 @@ def test_the_initials_start_on_the_signed_in_initials():
     check('/^[A-Z]{2,4}$/' in js, "an invalid parameter is ignored")
 
 
+def test_a_code_with_no_name_says_so_on_screen():
+    """N15: a code the platform species table does not name (GORG, TURF) reads
+    "no name in the species table" beside its chip, in the table, the relabel
+    choices and the class list."""
+    with open(os.path.join(ORCH, 'static', 'release_panel.js'), encoding='utf-8') as fh:
+        js = fh.read()
+    check("UNNAMED = 'no name in the species table'" in js, "the page names the gap in one phrase")
+    check(js.count('UNNAMED') >= 3, "the table chip and the relabel choices both use it")
+
+
 def test_kind_and_decision_words_cover_every_kind():
     Q = QT._qr()
     check(set(Q.KIND_WORDS) == set(Q.KINDS), f"every kind has its words: {set(Q.KINDS) ^ set(Q.KIND_WORDS)}")
@@ -400,14 +412,10 @@ def test_every_route_answers_423_while_vega_is_locked():
 
 
 if __name__ == "__main__":
-    order = [test_list_gives_one_row_per_record_with_words_and_names, test_the_owner_must_be_initials,
-             test_save_writes_a_new_file_signed_by_whoever_saved, test_save_refuses_in_words,
-             test_build_freeze_and_verify, test_a_home_inside_the_projects_folder_is_refused,
-             test_no_refusal_names_a_command, test_the_panel_is_in_the_main_window_with_a_tooltip_on_every_field,
-             test_the_initials_start_on_the_signed_in_initials, test_kind_and_decision_words_cover_every_kind,
-             test_every_route_answers_423_while_vega_is_locked]
-    for fn in order:
-        run(fn)
+    # Every test_ function, in the order written, so a new one can never be left out.
+    for name, fn in list(globals().items()):
+        if name.startswith('test_') and callable(fn):
+            run(fn)
     for t in QT._TMP:
         shutil.rmtree(t, ignore_errors=True)
     left = [t for t in QT._TMP if os.path.exists(t)]

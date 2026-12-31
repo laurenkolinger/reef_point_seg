@@ -614,6 +614,61 @@ def test_a_decision_is_bound_to_its_image_label_and_kind():
           "a sheet sorted with every column together builds the same release")
 
 
+def test_a_decision_moved_apart_from_its_record_is_refused():
+    """N12: every row of a decisions file carries a signature over its content key
+    and its decision; a sheet whose decision columns alone were sorted, a decision
+    edited by hand and a file with no signatures are refused naming the row, and
+    a row whose signature fails is never carried into the next file."""
+    Q = _qr()
+    root, proj = stand_in('a06_sig_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    over = {('unrecorded_negative', 'N1.jpg', ''): 'exclude', ('unrecorded_negative', 'N2.jpg', ''): 'record_as_negative'}
+    d = tmpdir('a06_sig_out_')
+    path = _write(decide_to_build(listed(root), over), d)
+    rows = Q.read_decisions(path)
+    check(all(r.get('signature', '').startswith('S-') and r['signature'] == Q.signature(r) for r in rows),
+          "every row is written with the signature over its key and its decision")
+    i = next(n for n, r in enumerate(rows) if r['image'] == 'N1.jpg' and r['kind'] == 'unrecorded_negative')
+    j = next(n for n, r in enumerate(rows) if r['image'] == 'N2.jpg' and r['kind'] == 'unrecorded_negative')
+    moved = [dict(r) for r in rows]
+    for f in Q.PERSON_FIELDS:  # the decision columns sorted apart from the rest of the sheet
+        moved[i][f], moved[j][f] = rows[j][f], rows[i][f]
+    check(moved[i]['decision'] != rows[i]['decision'], "the two rows' decisions differ, so the move is real")
+    _rewrite(path, moved)
+    _refused(path, src, os.path.join(d, 'release'), ['row', str(min(i, j) + 2), 'saved'])
+    edited = tmpdir('a06_sig_edit_')
+    path2 = _write(decide_to_build(listed(root)), edited)
+    rows2 = Q.read_decisions(path2)
+    k = next(n for n, r in enumerate(rows2) if r['kind'] == 'pending_mask')
+    rows2[k]['decision'] = 'exclude' if rows2[k]['decision'] != 'exclude' else 'keep'
+    _rewrite(path2, rows2)
+    _refused(path2, src, os.path.join(edited, 'release'), ['row', str(k + 2), rows2[k]['record_id'], 'saved'])
+    carried = Q.carry_decisions(listed(root), Q.read_decisions(path2))
+    check(not next(r for r in carried if r['record_id'] == rows2[k]['record_id'])['decision'],
+          "a row whose signature fails is not carried")
+    check(sum(1 for r in carried if r['decision']) == len(rows2) - 1, "every other decision is carried")
+    bare = tmpdir('a06_sig_bare_')
+    path3 = _write(decide_to_build(listed(root)), bare)
+    rows3 = Q.read_decisions(path3)
+    with open(path3, 'w', encoding='utf-8', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=[f for f in Q.DECISION_FIELDS if f != 'signature'],
+                           lineterminator='\n', extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows3)
+    _refused(path3, src, os.path.join(bare, 'release'), ['signature'])
+
+
+def test_a_code_the_species_table_does_not_name_says_so():
+    """N15: GORG and TURF are not in the platform species table, so every sentence
+    writes them with "no name in the species table"; named codes keep their names."""
+    Q = _qr()
+    check(Q.named('GORG') == 'GORG (no name in the species table)', Q.named('GORG'))
+    check(Q.named('TURF') == 'TURF (no name in the species table)', Q.named('TURF'))
+    check(Q.named('PA') == 'PA (Porites astreoides)' and Q.named('') == '', f"{Q.named('PA')!r} {Q.named('')!r}")
+    check(Q.named_list(['PA', 'GORG']) == 'PA (Porites astreoides), GORG (no name in the species table)',
+          Q.named_list(['PA', 'GORG']))
+
+
 SS_POLY = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
 SS = '1 0.500000 0.500000 0.800000 0.500000 0.800000 0.800000'
 
