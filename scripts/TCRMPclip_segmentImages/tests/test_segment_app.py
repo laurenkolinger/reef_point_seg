@@ -435,7 +435,8 @@ def test_reviewer_route_and_export_stamp():
         fn = 'TCRMP20201022_clip_SCP_T101.jpeg'
         seg = {'image_path': fn, 'image_path_abs': os.path.join(tmp, fn),
                'image_width': W, 'image_height': H,
-               'masks': [_mask(0, 'PA', _rect_mask(0, 10, 0, 10), status='accepted')],
+               'masks': [dict(_mask(0, 'PA', _rect_mask(0, 10, 0, 10), status='accepted'),
+                              source_type='manual_click')],
                'reviewed': True, 'exported': False}
         app.session['segmentations_by_year'] = {'2020': {fn: seg}}
         app.session['review_files'] = [fn]

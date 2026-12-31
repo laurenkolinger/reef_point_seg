@@ -38,6 +38,13 @@ if _SCRIPTS_DIR not in sys.path:
 from _reefreview.ledger_io import CSV_HEADER, write_frames  # noqa: E402
 from _reefreview.manual_sources import MANUAL_SOURCE_TYPES  # noqa: E402
 
+# The one rule for an absent answer, when this tree carries it (the explicit
+# negatives work); None leaves this app's older rule in force.
+try:
+    from _reefreview.negatives import can_record_absent as _can_record_absent  # noqa: E402
+except ImportError:
+    _can_record_absent = None
+
 # Atlantic Standard Time, fixed UTC-4, no daylight saving.
 AST = timezone(timedelta(hours=-4))
 
@@ -66,13 +73,11 @@ def _is_expert(m):
 def may_record_absent(seg_dict, code):
     """Whether a save may write the absent answer (not_found) for one label.
 
-    The seam for the one rule, _reefreview.negatives.can_record_absent,
-    which the combined annotator and Edit Masks ask on the explicit
-    negatives branch (work/20261231-a04-explicit-negatives): at the merge
-    sitting this returns can_record_absent(seg_dict, code), so a pending or
-    unlabelled mask holds the label unanswered here too, and a frame nobody
-    reviewed records nothing absent. Until then it keeps this app's rule:
-    every target label with no accepted mask is recorded absent.
+    Asks the one rule, _reefreview.negatives.can_record_absent, which the
+    combined annotator and Edit Masks ask too, so a pending or unlabelled
+    mask holds the label unanswered here as well, and a frame nobody
+    reviewed records nothing absent. In a tree without that rule, every
+    target label with no accepted mask is recorded absent, as before.
 
     Args:
         seg_dict: one frame record (has 'masks').
@@ -81,7 +86,9 @@ def may_record_absent(seg_dict, code):
     Returns:
         True when the absent answer may be written.
     """
-    return True
+    if _can_record_absent is None:
+        return True
+    return _can_record_absent(seg_dict, code)
 
 
 def pending_labels(m):
