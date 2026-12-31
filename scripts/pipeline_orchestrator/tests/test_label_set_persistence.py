@@ -1592,6 +1592,106 @@ def test_runner_acceptance_hook_refuses_the_spawn():
         subprocess.Popen = _NO_POPEN
 
 
+# ── Evaluate and Inference: the output folder is made only at acceptance ──
+
+def tree_entries(root):
+    """Every folder and file under root, as relative paths (a refusal adds none)."""
+    return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+
+def _evaluate_fixture(project_dir):
+    """A trained run of the project's own and its dataset; the run's folder."""
+    step6 = Path(appmod.current_project["steps"]["6"]["dir"])
+    run_dir = step6 / "runs" / "r1"
+    (run_dir / "weights").mkdir(parents=True)
+    (run_dir / "weights" / "best.pt").write_bytes(b"weights")
+    (step6 / "dataset").mkdir()
+    return str(run_dir)
+
+
+def _with_step8_python(body):
+    """Run body() with Inference's interpreter set to one that exists."""
+    real = appmod.PYTHON_PATHS.get(8)
+    appmod.PYTHON_PATHS[8] = sys.executable
+    try:
+        return body()
+    finally:
+        if real is None:
+            appmod.PYTHON_PATHS.pop(8, None)
+        else:
+            appmod.PYTHON_PATHS[8] = real
+
+
+def _with_gpu_answer(answer, body):
+    """Run body() with the GPU right-of-way gate answering answer."""
+    import stage_runner
+    real = stage_runner.gpu_claim.check
+    stage_runner.gpu_claim.check = lambda *a, **k: answer
+    try:
+        return body()
+    finally:
+        stage_runner.gpu_claim.check = real
+
+
+def test_refused_evaluate_and_inference_make_no_output_folder():
+    """Evaluate and Inference refused after their own checks or at the GPU gate: no folder, no file, no write."""
+    granted_gate = {"decision": "granted"}
+    refused_gate = {"decision": "refused", "message": "A Metashape run holds every card."}
+    cases = (("evaluate, bad image size", 7, lambda run, src: {"run_dir": run, "imgsz": "abc"},
+              granted_gate, appmod.HTTP_BAD_REQUEST),
+             ("evaluate, GPU gate", 7, lambda run, src: {"run_dir": run}, refused_gate, appmod.HTTP_CONFLICT),
+             ("inference, no source folder", 8, lambda run, src: {"run_dir": run, "source_type": "dir"},
+              granted_gate, appmod.HTTP_SERVER_ERROR),
+             ("inference, GPU gate", 8, lambda run, src: {"run_dir": run, "source_type": "dir", "source_dir": src},
+              refused_gate, appmod.HTTP_CONFLICT))
+    for what, step, config, gate, status in cases:
+        client, project_dir = make_project()
+        try:
+            run_dir = _evaluate_fixture(project_dir)
+            entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+            with _WriteWatch(project_dir) as watch:
+                r = _with_gpu_answer(gate, lambda: _with_step8_python(lambda: client.post(
+                    f"/api/step/{step}/run",
+                    json={"_revision": rev, "config": config(run_dir, project_dir)})))
+            body = r.get_json() or {}
+            check(r.status_code == status, f"{what}: refused with {status} (got {r.status_code} {body})")
+            check(body.get("settings_saved") is False, f"{what}: nothing was saved ({body})")
+            check(tree_entries(project_dir) == entries,
+                  f"{what}: folders added {sorted(set(tree_entries(project_dir)) - set(entries))}")
+            watch.assert_never_written(what)
+            assert_unchanged(client, project_dir, before, rev, what)
+        finally:
+            appmod.runner.processes.pop(step, None)
+            _done(project_dir)
+
+
+def test_inference_spawn_that_raises_removes_the_folder_it_made():
+    """Inference accepted, then the spawn raises: the output folder it made is gone, the project as it was."""
+    client, project_dir = make_project()
+    seen = {}
+
+    def broken_spawn(*args, **kwargs):
+        """Record the folders at the spawn, then fail as a missing interpreter does."""
+        seen["entries"] = tree_entries(project_dir)
+        raise FileNotFoundError(2, "No such file or directory", "python3")
+    try:
+        run_dir = _evaluate_fixture(project_dir)
+        entries, before, rev = tree_entries(project_dir), tree_digest(project_dir), revision()
+        config = {"run_dir": run_dir, "source_type": "dir", "source_dir": project_dir}
+        r = _with_gpu_answer({"decision": "granted"}, lambda: _with_step8_python(lambda: _with_popen(
+            broken_spawn, lambda: client.post("/api/step/8/run", json={"_revision": rev, "config": config}))))
+        _check_refused_and_unchanged(client, project_dir, before, rev, r, "inference spawn raises",
+                                     appmod.HTTP_SERVER_ERROR)
+        made = sorted(set(seen.get("entries", [])) - set(entries))
+        check(any(m.startswith("step8_") and "infer_" in m for m in made),
+              f"the output folder existed at the spawn ({made})")
+        check(tree_entries(project_dir) == entries,
+              f"the folder is removed ({sorted(set(tree_entries(project_dir)) - set(entries))})")
+    finally:
+        appmod.runner.processes.pop(8, None)
+        _done(project_dir)
+
+
 def main():
     """Run every test, print a summary and return the process exit code."""
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
