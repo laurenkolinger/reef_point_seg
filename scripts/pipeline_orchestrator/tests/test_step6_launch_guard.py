@@ -821,11 +821,15 @@ def test_a_gpu_right_of_way_refusal_keeps_its_own_words():
         _close(tmp)
 
 
-def test_an_ordinary_failure_still_marks_the_step_errored():
+def test_an_ordinary_failure_is_answered_and_writes_nothing():
+    """A refusal that is not busy is answered, closes its event as failed, and leaves the step as it was."""
     vic = _fresh_vic()
     client, tmp, run_dir, dataset = _open_bbox_project()
     try:
         _put_config(client, _SECOND_CONFIG)
+        status_before = _step6()["status"]
+        with open(os.path.join(run_dir, "project.json"), "rb") as fh:
+            saved_before = fh.read()
 
         def _no_pairs(source_dir, dataset_dir, seed_name, **_fractions):
             raise ValueError(f"no image and label pairs found in {source_dir}")
@@ -835,7 +839,11 @@ def test_an_ordinary_failure_still_marks_the_step_errored():
         body = r.get_json() or {}
         check(r.status_code == 400, f"the builder's refusal still answers 400: {r.status_code} {body}")
         check("busy" not in body, f"an ordinary failure carries no busy marker: {body}")
-        check(_step6()["status"] == "error", f"the step is marked errored (got {_step6()['status']!r})")
+        check("no image and label pairs" in str(body.get("error")), f"the answer says why: {body}")
+        check(_step6()["status"] == status_before,
+              f"the step keeps its status (got {_step6()['status']!r}, was {status_before!r})")
+        with open(os.path.join(run_dir, "project.json"), "rb") as fh:
+            check(fh.read() == saved_before, "project.json is byte for byte as before the press")
         check(s.launch_calls == [], "the runner was never asked")
         check(vic.ends and vic.ends[-1]["status"] == "failed", f"the event is closed as failed: {vic.ends}")
     finally:
@@ -864,7 +872,7 @@ if __name__ == "__main__":
     run(test_a_driver_that_outlived_a_restart_is_found_and_refused)
     run(test_a_busy_flask_stage_gets_its_own_advice_and_keeps_its_port)
     run(test_a_gpu_right_of_way_refusal_keeps_its_own_words)
-    run(test_an_ordinary_failure_still_marks_the_step_errored)
+    run(test_an_ordinary_failure_is_answered_and_writes_nothing)
 
     leftovers = [d for d in _FIXTURES if os.path.exists(d)]
     if leftovers:

@@ -8147,8 +8147,12 @@ def create_app():
         def _refuse(message, http_status=HTTP_BAD_REQUEST):
             """Refuse this launch and forget the run that was picked.
 
-            The client saves the pick into steps.7.config.run_dir (PUT
-            /api/project/config/7) before this route sees it. Nothing was
+            Inside a Start this save is held with every other one and dropped
+            with the refusal (_PendingLaunch), so project.json keeps the pick
+            it had before the press; the note below explains why a refused
+            pick must never stay in the saved selection. Before Starts held
+            their writes, the client saved the pick into
+            steps.7.config.run_dir (PUT /api/project/config/7) first. Nothing was
             launched, so steps.7.outputs still describes this project's own
             last evaluation, and a refused pick left beside it would be
             paired with that folder by _resolve_evaluation on the next report

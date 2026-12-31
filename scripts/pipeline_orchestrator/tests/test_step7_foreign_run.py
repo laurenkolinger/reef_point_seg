@@ -291,11 +291,11 @@ def _close(fx):
 
 
 def _evaluate(client, config, launch_result=None):
-    """PUT the Step 7 config, POST the run with the stage runner captured.
+    """Press Evaluate with the Step 7 config, as the page does, the stage runner captured.
 
     Parameters:
         client: the Flask test client.
-        config: the Step 7 config dict to save before the run.
+        config: the Step 7 config dict the Start carries.
         launch_result: what the stage runner answers when the route hands it
             the command; None means a launch that started (a pid). Pass a
             busy result to model a press while the step's process is alive.
@@ -312,9 +312,7 @@ def _evaluate(client, config, launch_result=None):
 
     appmod.runner.run_cli_stage = _fake
     try:
-        r = client.put("/api/project/config/7", json=config)
-        check(r.status_code == 200, f"config PUT failed: {r.get_json()}")
-        return client.post("/api/step/7/run"), captured.get("cmd") or []
+        return client.post("/api/step/7/run", json={"config": config}), captured.get("cmd") or []
     finally:
         appmod.runner.run_cli_stage = real
 
@@ -822,10 +820,9 @@ def test_report_without_a_run_dir_names_the_projects_own_evaluation():
 def test_a_refused_foreign_run_is_not_left_in_the_saved_selection():
     """A refused foreign pick must not stay in project.json as this project's selection.
 
-    The client saves the picked run through PUT /api/project/config/7 before
-    the run route sees it, so a refusal would otherwise leave another run's
-    path beside this project's own evaluation folder, on disk and across a
-    restart.
+    The page sends the picked run with the Start; a refused Start saves
+    nothing, so another run's path is never left beside this project's own
+    evaluation folder, on disk or across a restart.
     """
     fx = _make_fixture()
     try:
@@ -1109,10 +1106,10 @@ def test_a_refused_own_run_leaves_the_saved_pair_describing_one_evaluation():
 
     The project evaluates its own run. The operator then picks a second run
     of the same project and the launch is refused, here because the split has
-    not been built. The client saved that pick before the route saw it, so
-    the project would otherwise hold run own_run_b beside run own_run's
-    evaluation folder, and the report card asked without a run_dir would
-    serve own_run's numbers under own_run_b's name.
+    not been built. A refused Start saves nothing, so the project never holds
+    run own_run_b beside run own_run's evaluation folder, where the report
+    card asked without a run_dir would serve own_run's numbers under
+    own_run_b's name.
     """
     fx = _make_fixture()
     try:
