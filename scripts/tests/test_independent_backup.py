@@ -294,7 +294,7 @@ def test_discovery_follows_the_code_places():
         places = B.Places(projects_dir=inprocess, archive_dir=tmp / 'drive' / 'archive',
                           standalone_dir=inprocess / '_standalone',
                           former_dirs=[tmp / 'drive' / 'hopper' / 'projects'])
-        roots, notes = B.discover(places, images=B.IMAGES_LIVE)
+        roots, notes, found = B.discover(places, images=B.IMAGES_LIVE)
         names = {r.backup_prefix: r for r in roots}
         check({'inprocess/run_A_AT', 'inprocess/run_B_AT', 'archive/run_OLD_AT',
                'inprocess/_standalone/session1', 'former/projects/april1'} <= set(names),
@@ -307,13 +307,13 @@ def test_discovery_follows_the_code_places():
         check(names['inprocess/run_A_AT'].images and not names['archive/run_OLD_AT'].images
               and not names['former/projects/april1'].images,
               'with --images live, archived and former projects give their records only')
-        roots_all, _ = B.discover(places, images=B.IMAGES_ALL)
+        roots_all, _, _ = B.discover(places, images=B.IMAGES_ALL)
         check(all(r.images for r in roots_all if r.kind != B.KIND_SHARED), '--images all takes every image copy')
         check(B.build_parser().parse_args(['backup']).images == B.IMAGES_ALL,
               'the default takes every image copy, archived projects included')
         missing = B.Places(projects_dir=inprocess, archive_dir=tmp / 'nope', standalone_dir=tmp / 'nope2',
                            former_dirs=[tmp / 'nope3'])
-        roots_m, notes_m = B.discover(missing, images=B.IMAGES_LIVE)
+        roots_m, notes_m, _ = B.discover(missing, images=B.IMAGES_LIVE)
         check(len(notes_m) == 3 and any(r.backup_prefix == 'inprocess/run_A_AT' for r in roots_m),
               'a missing archive, standalone or former folder is a note, not a refusal')
         try:
@@ -606,23 +606,71 @@ def test_sqlite_copied_through_backup_api():
         make_writable(bk)
 
 
-def test_locked_sqlite_refused():
+def test_locked_sqlite_copied_committed_without_waiting():
     with fixture() as (tmp, inprocess, target):
         db = inprocess / '_bbox' / 'cache.db'
         holder = sqlite3.connect(db, isolation_level=None)
         holder.execute('pragma journal_mode=delete')
         holder.execute('create table t (a text)')
+        holder.execute("insert into t values ('committed')")
         holder.execute('begin exclusive')
         holder.execute("insert into t values ('uncommitted')")
+        before = sorted(os.listdir(db.parent))
         try:
-            code, text = run(backup_args(inprocess, target, tmp, '--run', '--max-rounds', '2'))
+            code, text = run(backup_args(inprocess, target, tmp, '--run'))
+            after = sorted(os.listdir(db.parent))
         finally:
             holder.execute('rollback')
             holder.close()
-        check(code == B.EXIT_REFUSED and 'locked' in text and 'cache.db' in text,
-              f'a database another program holds locked is refused by name (exit {code}): {text[-200:]}')
-        for p in target.iterdir():
-            make_writable(p)
+        check(code == B.EXIT_OK, f'a database held in an exclusive transaction is copied (exit {code}): {text[-200:]}')
+        check(before == after, f'no file appears beside the live database ({before} -> {after})')
+        bk = only_backup(target)
+        con = sqlite3.connect(f'file:{bk / "inprocess" / "_bbox" / "cache.db"}?mode=ro', uri=True)
+        rows = con.execute('select a from t').fetchall()
+        con.close()
+        check(rows == [('committed',)], f'the copy holds the last committed state only ({rows})')
+        make_writable(bk)
+
+
+def test_wal_database_leaves_the_live_folder_alone():
+    with fixture() as (tmp, inprocess, target):
+        db = inprocess / '_bbox' / 'state.db'
+        con = sqlite3.connect(db)
+        con.execute('pragma journal_mode=wal')
+        con.execute('create table t (a text)')
+        con.execute("insert into t values ('one')")
+        con.commit()
+        con.close()
+        before = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in db.parent.iterdir()}
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        after = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in db.parent.iterdir()}
+        check(code == B.EXIT_OK, f'a WAL database is copied (exit {code})')
+        check(before == after, f'no -shm or -wal file is made beside a closed WAL database ({sorted(after)})')
+        bk = only_backup(target)
+        check(not (bk / B.SQLITE_STAGE).exists(), 'no staging folder is left in the backup')
+        make_writable(bk)
+    with fixture() as (tmp, inprocess, target):
+        db = inprocess / '_bbox' / 'state.db'
+        holder = sqlite3.connect(db)
+        holder.execute('pragma journal_mode=wal')
+        holder.execute('pragma wal_autocheckpoint=0')
+        holder.execute('create table t (a text)')
+        holder.execute("insert into t values ('in the wal')")
+        holder.commit()
+        before = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in db.parent.iterdir()}
+        try:
+            code, text = run(backup_args(inprocess, target, tmp, '--run'))
+            after = {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in db.parent.iterdir()}
+        finally:
+            holder.close()
+        check(code == B.EXIT_OK, f'an open WAL database is copied (exit {code}): {text[-200:]}')
+        check(before == after, 'the live database and its -wal and -shm files are untouched')
+        bk = only_backup(target)
+        con = sqlite3.connect(f'file:{bk / "inprocess" / "_bbox" / "state.db"}?mode=ro', uri=True)
+        rows = con.execute('select a from t').fetchall()
+        con.close()
+        check(rows == [('in the wal',)], 'rows still only in the -wal file are in the copy')
+        make_writable(bk)
 
 
 def test_empty_and_unreadable_files():
@@ -671,6 +719,142 @@ def test_device_rechecked_after_the_folder_is_made():
               f'a new folder that turns out to be on the live device is refused (exit {code})')
         for p in target.iterdir():
             make_writable(p)
+
+
+def test_leftover_partial_named_and_cleaned():
+    with fixture() as (tmp, inprocess, target):
+        victim = inprocess / 'run_A_AT' / 'project.json'
+        real_copy = B.copy_regular
+
+        def copy_then_touch(src, dest):
+            result = real_copy(src, dest)
+            if Path(src) == victim:
+                with open(victim, 'a', encoding='utf-8') as fh:
+                    fh.write(' ')
+            return result
+        B.copy_regular = copy_then_touch
+        try:
+            run(backup_args(inprocess, target, tmp, '--run', '--max-rounds', '1'))
+        finally:
+            B.copy_regular = real_copy
+        partial = [p for p in target.iterdir() if p.name.endswith(B.PARTIAL_SUFFIX)][0]
+        check((partial / B.PARTIAL_MARKER).is_file(), 'an unfinished copy carries the tool marker')
+        fake = target / '20200101-000000.partial'
+        fake.mkdir()
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        check(code == B.EXIT_FINDINGS and partial.name in text, f'the next run names the leftover (exit {code})')
+        bk = only_backup(target)
+        meta = json.loads((bk / 'BACKUP.json').read_text())
+        check(partial.name in json.dumps(meta['leftover_partials']), 'BACKUP.json lists the leftover')
+        code, text = run(['clean-partial', '--target', str(target)])
+        check(code == B.EXIT_OK and partial.name in text and partial.exists(), 'clean-partial lists it and removes nothing without --run')
+        code, text = run(['clean-partial', '--target', str(target), '--run'])
+        check(code == B.EXIT_OK and not partial.exists(), f'clean-partial --run removes the marked leftover (exit {code})')
+        check(fake.is_dir() and bk.is_dir(), 'a folder without the marker and a finished backup stay')
+        make_writable(bk)
+
+
+def test_linked_project_folder_is_a_finding():
+    with fixture() as (tmp, inprocess, target):
+        os.symlink(str(inprocess / 'run_A_AT'), inprocess / 'run_LINKED')
+        code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
+        check(code == B.EXIT_FINDINGS and 'run_LINKED' in text, f'a project folder that is a link is a finding (exit {code})')
+        make_writable(only_backup(target))
+
+
+def test_corrupt_segmentations_is_a_finding():
+    with fixture() as (tmp, inprocess, target):
+        seg = inprocess / 'run_B_AT' / 'step4test_combinedAnnotate' / 'segmentations' / 'segmentations.json'
+        seg.write_text('{not json')
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        check(code == B.EXIT_FINDINGS and 'segmentations.json' in text, f'an unreadable segmentations.json is a finding (exit {code})')
+        make_writable(only_backup(target))
+
+
+def test_restore_rewrites_paths_and_vega_opens_it():
+    with fixture() as (tmp, inprocess, target):
+        run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
+        bk = only_backup(target)
+        into = tmp / 'elsewhere'
+        code, text = run(['restore-check', str(bk), '--into', str(into)])
+        check(code == B.EXIT_OK, f'restore-check passes (exit {code}): {text[-400:]}')
+        seg = json.loads((into / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate' / 'segmentations'
+                          / 'segmentations.json').read_text())
+        paths = [f['image_path_abs'] for f in seg.values()]
+        check(all(p.startswith(str(into) + os.sep) and os.path.exists(p) for p in paths),
+              f'every image_path_abs names the restored image ({paths[:1]})')
+        dy = (into / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate' / 'data.yaml').read_text()
+        check(str(into) in dy and str(inprocess) not in dy, 'data.yaml names the restored folder')
+        result = json.loads((into / 'RESTORE_CHECK.json').read_text())
+        check(result['vega_reader']['opened'] >= 2 and not result['vega_reader']['errors'],
+              f"VEGA's project reader opens the restored projects ({result['vega_reader']})")
+        frames = result['frames_with_image']
+        check(frames['inprocess/run_A_AT'] == [3, 3], f'the annotator finds every frame image ({frames})')
+        check(result['text_files_naming_sources_after'] == 0, 'no restored text file names a source folder')
+        check((bk / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate' / 'data.yaml').read_text().count(str(inprocess)) == 1,
+              'the backup itself keeps the original bytes')
+        into2 = tmp / 'plain'
+        code, text = run(['restore', str(bk), '--into', str(into2)])
+        check(code == B.EXIT_OK and (into2 / 'inprocess' / 'run_A_AT' / 'project.json').is_file(), 'restore alone restores')
+        make_writable(bk)
+
+
+def test_target_from_the_locations_library():
+    with fixture() as (tmp, inprocess, target):
+        saved = B.locate_target
+        B.locate_target = lambda: (target, '')
+        try:
+            code, text = run(['backup', *place_args(inprocess, tmp), '--project', 'run_A_AT', '--run'])
+        finally:
+            B.locate_target = saved
+        check(code == B.EXIT_OK and str(target) in text, f'without --target the location reef_point_seg/independent_backup is used (exit {code})')
+        make_writable(only_backup(target))
+        def broken():
+            raise RuntimeError('no record')
+        saved_lib = B.load_location_library
+        B.load_location_library = broken
+        try:
+            path, note = B.locate_target()
+        finally:
+            B.load_location_library = saved_lib
+        check(path == B.DEFAULT_TARGET and 'no record' in note, 'an unreadable location falls back to the default with a note')
+
+
+def test_account_home_refused_whatever_HOME_says():
+    with fixture() as (tmp, inprocess, target):
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        B.device_of = lambda path: TARGET_DEVICE if str(path).startswith(str(home)) else SOURCE_DEVICE
+        code, text = run(backup_args(inprocess, home, tmp))
+        check(code == B.EXIT_REFUSED and 'home folder' in text, f'the account home itself is refused (exit {code})')
+
+
+def test_log_holds_the_plan_and_set_is_rechecked():
+    with fixture() as (tmp, inprocess, target):
+        other = inprocess / 'run_B_AT' / 'step4test_combinedAnnotate' / 'label_provenance.csv'
+        real_settle = B.settle
+        state = {'n': 0}
+
+        def settle_then_save(files, partial, max_rounds, log):
+            again = real_settle(files, partial, max_rounds, log)
+            if state['n'] == 0:
+                state['n'] += 1
+                time_ns = other.stat().st_mtime_ns + 1_000_000_000
+                other.write_text('basename,label,outcome\nsaved,PA,found_manual\n')
+                os.utime(other, ns=(time_ns, time_ns))
+            return again
+        B.settle = settle_then_save
+        try:
+            code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        finally:
+            B.settle = real_settle
+        bk = only_backup(target)
+        copied = bk / 'inprocess' / 'run_B_AT' / 'step4test_combinedAnnotate' / 'label_provenance.csv'
+        check(code == B.EXIT_OK and copied.read_bytes() == other.read_bytes(),
+              f'a file saved after its check is caught by the last sweep and copied again (exit {code})')
+        log = (bk / 'backup.log').read_text()
+        check('files:' in log and 'room:' in log, 'backup.log holds the plan summary written before the folder existed')
+        make_writable(bk)
 
 
 def test_concurrent_run_refused():
