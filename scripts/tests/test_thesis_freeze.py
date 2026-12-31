@@ -420,6 +420,46 @@ def test_three_makes_at_once_write_one_freeze():
     check(F.verify_freeze(os.path.join(d, written[0]))['problems'] == [], "the one written verifies")
 
 
+def test_a_freeze_is_replaced_once():
+    """N22: two freezes naming the same freeze they replace, one after the other or at the
+    same moment: one is made and the other refused, naming the freeze that replaced it."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_fork_')
+    d = QT.tmpdir('a07_fork_out_')
+    v1 = os.path.join(d, 'freeze_thesis-v1.json')
+    make([pa, mc], v1)
+    v2 = os.path.join(d, 'freeze_thesis-v2.json')
+    make([pa, mc], v2, version='thesis-v2', supersedes=v1)
+    v3 = os.path.join(d, 'freeze_thesis-v3.json')
+    msg = refused(lambda: make([pa, mc], v3, version='thesis-v3', supersedes=v1),
+                  ['freeze_thesis-v1.json', 'already replaced by', 'freeze_thesis-v2.json', 'nothing was frozen'])
+    check('--' not in msg and '.py' not in msg and not os.path.exists(v3), f"refused in words, nothing made: {msg}")
+    make([pa, mc], v3, version='thesis-v3', supersedes=v2)
+    check(F.verify_freeze(v3)['problems'] == [], "the newest freeze can be replaced")
+    d2 = QT.tmpdir('a07_fork_race_')
+    w1 = os.path.join(d2, 'freeze_thesis-v1.json')
+    make([pa, mc], w1)
+    lock = F.R.LocalLock(d2)
+    lock.take()
+    try:
+        procs = [subprocess.Popen([PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC',
+                                   '--version', v, '--by', 'AT', '--out', os.path.join(d2, f'freeze_{v}.json'),
+                                   '--supersedes', w1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for v in ('thesis-v2', 'thesis-v3')]
+        time.sleep(1.0)
+    finally:
+        lock.release()
+    results = [(p.wait(timeout=300), p.stderr.read()) for p in procs]
+    for p in procs:
+        p.stdout.close()
+        p.stderr.close()
+    codes = sorted(c for c, _e in results)
+    check(codes == [0, 2] and any('already replaced by' in e for c, e in results if c),
+          f"at the same moment one is made and one refused: {results}")
+    made = sorted(n for n in os.listdir(d2) if n.endswith('.json'))
+    check(len(made) == 2, f"one replacement only: {made}")
+
+
 def _load(path):
     with open(path) as fh:
         return json.load(fh)
