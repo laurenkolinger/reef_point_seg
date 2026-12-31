@@ -2425,6 +2425,14 @@ async function openStep4test() {
         annotatorLaunchFailed('step4test', win, 'Failed to start: ' + (e && e.message || e), null, paintable);
         return;
     }
+    if (r && r.label_set_changed) {
+        // The running annotator has another label set: the sentence names
+        // the one safe action, so it shows as it is, beside Stop Service.
+        annotatorLaunchFailed('step4test', win, r.error, null, paintable);
+        const svc = document.getElementById('s4test-service');
+        if (svc) svc.style.display = 'block';
+        return;
+    }
     if (r && r.error && !/already running/i.test(r.error)) {
         annotatorLaunchFailed('step4test', win, 'Failed to start: ' + r.error, null, paintable);
         return;
@@ -2901,8 +2909,9 @@ async function openStep4loop() {
         // The server says nothing launched, so the service row and its Stop
         // button would be offering to stop a process that does not exist. The
         // !port / !healthy paths below keep them, since there a half-started
-        // process really is out there.
-        if (rowWasHidden) {
+        // process really is out there, and so does a label set refusal: its
+        // annotator is running and Stop Service is the action it names.
+        if (rowWasHidden && !r.label_set_changed) {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
@@ -3235,8 +3244,9 @@ async function openEditMasks() {
         // The preflight refused, so nothing launched: the service row and its
         // Stop button would be offering to stop a process that does not exist.
         // The !port / !healthy paths below keep them, since there a half-started
-        // process really is out there.
-        if (rowWasHidden) {
+        // process really is out there, and so does a label set refusal: its
+        // annotator is running and Stop Service is the action it names.
+        if (rowWasHidden && !(r && r.label_set_changed)) {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
