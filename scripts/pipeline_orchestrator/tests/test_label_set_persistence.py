@@ -1587,6 +1587,7 @@ def test_runner_acceptance_hook_refuses_the_spawn():
         r = fresh.run_cli_stage(8, ["python3", "x.py"], cwd=_TMP_ROOT)
         check(r.get("pid") == 4242 and len(spawned) == 1, f"no hook: the stage spawns ({r})")
     finally:
+        fresh.processes.clear()  # its atexit kill_all must find no stand-in process
         stage_runner.gpu_claim.check, stage_runner.gpu_claim.claim = real_check, real_claim
         subprocess.Popen = _NO_POPEN
 
