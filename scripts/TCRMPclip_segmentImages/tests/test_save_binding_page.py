@@ -160,6 +160,48 @@ await settle();
 releaseWrites(); await late; await moving; await quiet();
 want(statusEl().textContent === 'Frame F1.jpg: ' + STALE_TEXT,
      'a refusal that arrives after the switch names the frame it belongs to: ' + statusEl().textContent);
+
+// 6. the category popup saves the label it confirms, and it reads back on reopen (A03b-2).
+async function startWithNew() {
+  reset([], 'F1.jpg');
+  serverFrames = frames(); serverBinding = true;
+  serverFrames['F1.jpg'].masks.push({id: 2, status: 'pending', species: '', label: 'C',
+                                     refinement_clicks: [], area: 10});
+  currentData = null; currentIdx = -1;
+  await selectImage(0); await settle();
+  pendingAddMaskIdx = currentData.masks.findIndex(m => m.id === 2);
+}
+const popupPut = () => fetchLog.filter(c => c.method === 'PUT' && c.url === '/api/image/F1.jpg/masks').pop();
+await startWithNew();
+fetchLog = [];
+stickyAddMode = false; autoAdvance = false;
+assignNewMaskSpecies('PA'); await quiet();
+const sent = popupPut();
+want(sent && sent.body.updates && sent.body.updates['2'] === 'accepted'
+     && sent.body.relabel && sent.body.relabel['2'] && sent.body.relabel['2'].species === 'PA',
+     'the popup sends the picked label with the accept: ' + JSON.stringify(sent && sent.body));
+want(bound(sent, 'F1.jpg', 0), 'under F1’s picture and revision');
+want(serverFrames['F1.jpg'].masks.find(m => m.id === 2).species === 'PA', 'the server holds PA on mask C');
+await selectImage(1); await settle(); await selectImage(0); await settle();
+want(currentData.masks.find(m => m.id === 2).species === 'PA', 'reopened, mask C still reads PA');
+
+await startWithNew();
+fetchLog = [];
+assignNewMaskCategory('Sponge'); await quiet();
+const sponge = popupPut();
+want(sponge && sponge.body.relabel && sponge.body.relabel['2'].species === 'SPO'
+     && sponge.body.relabel['2'].category === 'Sponge', 'a popup category is sent too: ' + JSON.stringify(sponge && sponge.body));
+
+// 7. a refused label puts the mask back as it was and says why.
+await startWithNew();
+respondWith({url: '/api/image/F1.jpg/masks', status: 400,
+             body: {ok: false, error: 'ZZ is not one of this project’s labels, so mask C was not saved.'}});
+assignNewMaskSpecies('ZZ'); await quiet();
+const back = currentData.masks.find(m => m.id === 2);
+want(back.status === 'pending' && back.species === '', 'the refused mask is back to pending with no label: '
+     + back.status + ' ' + JSON.stringify(back.species));
+want(statusEl().textContent === 'ZZ is not one of this project’s labels, so mask C was not saved.'
+     && statusEl().cls.has('conflict'), 'the refusal stays on the status row: ' + statusEl().textContent);
 """
 
 
