@@ -39,6 +39,8 @@ _SRC = os.path.join(os.path.dirname(_HERE), "src")
 sys.path.insert(0, _SRC)
 
 import app as A
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 import export_yolo as EY
 
 _fail = 0

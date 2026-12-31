@@ -1372,6 +1372,12 @@ def child_main(spec_path):
     sys.path.insert(0, spec.get('app_src', str(ANNOTATOR_SRC)))
     import app as annotator  # noqa: E402  (imported only here, with the launch environment set)
     annotator.app.config['TESTING'] = True
+    # The annotator refuses a frame change that names no decoded picture and
+    # revision (A03); bind each one as the page does after it loads a frame.
+    if hasattr(annotator, 'frame_binding'):
+        sys.path.insert(0, str(SCRIPTS / 'TCRMPclip_combinedAnnotate' / 'tests'))
+        import _bound_client  # noqa: E402
+        _bound_client.install(annotator)
     with annotator.app.test_client() as client:
         result = SCENARIOS[spec['scenario']](annotator, client, spec)
     # The real annotator saves once more when it quits (SIGTERM, Ctrl+C or a

@@ -295,6 +295,8 @@ def exercise(app_dir, label):
     sys.path.insert(0, src)
     try:
         import app as A
+        import _bound_client  # binds each frame change as the page does (A03)
+        _bound_client.install(A)
     finally:
         sys.path.remove(src)
 
@@ -395,7 +397,9 @@ print("\n[13] frame-switch repaint ordering")
 for name, tpl in TPLS:
     start = tpl.index("async function selectImage(")
     body = tpl[start:tpl.index("\n}\n", start)]
-    i_src = body.index("img.src = ")
+    # The picture starts in selectImage itself, or through loadPicture (the
+    # combined annotator, which binds edits to the decoded picture, A03).
+    i_src = body.index("img.src = ") if "img.src = " in body else body.index("loadPicture(")
     i_data = body.index("currentData = data;")
     repaint = re.search(r"if \(img && img\.complete\) \{[^}]*render\(\);?\s*\}", body)
     ordered = i_data < i_src
@@ -444,6 +448,8 @@ def exercise_store(app_dir, label):
     sys.path.insert(0, src)
     try:
         import app as A
+        import _bound_client  # binds each frame change as the page does (A03)
+        _bound_client.install(A)
     finally:
         sys.path.remove(src)
 

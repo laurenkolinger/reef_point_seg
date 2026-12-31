@@ -35,6 +35,8 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import app as A
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 
 _fail = 0
 

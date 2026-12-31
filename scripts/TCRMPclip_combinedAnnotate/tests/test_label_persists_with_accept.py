@@ -106,6 +106,8 @@ sys.path.insert(0, _SCRIPTS)
 from PIL import Image  # noqa: E402
 
 import app as A  # noqa: E402
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 import _annotator_page_harness as H  # noqa: E402
 
 FRAME = 'TCRMP20201022_clip_SCP_T101.jpeg'
@@ -437,6 +439,10 @@ await saveFrameNow();
 await settle();
 wantPersistentMessage(FRAME_REFUSED, 'Ctrl+S with a refused frame save');
 
+// Whether this page sends the changes to one frame one after the other
+// (sendInTurn, the combined annotator's save binding, A03).
+const SENDS_IN_TURN = typeof sendInTurn === 'function';
+
 // 18. A refused label never undoes a reject the server took, in every answer order.
 for (const order of ['label last', 'label first']) {
   reset([blankC()]);
@@ -447,7 +453,14 @@ for (const order of ['label last', 'label first']) {
   selectedMask = 0;
   rejectMask();
   await settle();
-  if (order === 'label last') { rej.release(taken); await settle(); lbl.release(refused); }
+  // On a page that sends changes to one frame in turn (save binding, A03:
+  // the combined annotator), the reject goes out only after the label's
+  // answer, so its answer can never come first: the 'label last' order is
+  // shown to wait instead.
+  if (SENDS_IN_TURN && order === 'label last') {
+    want(typeof rej.release !== 'function', 'refused label, saved reject: the reject waits for the label\'s answer');
+  }
+  if (!SENDS_IN_TURN && order === 'label last') { rej.release(taken); await settle(); lbl.release(refused); }
   else { lbl.release(refused); await settle(); rej.release(taken); }
   await settle();
   m = currentData.masks[0];
@@ -472,6 +485,15 @@ const twoWrites = async (second, firstAnswer, secondAnswer, laterFirst) => {
   if (second === 'label') { pendingAddMaskIdx = 0; assignNewMaskSpecies('AT'); }
   else { selectedMask = 0; rejectMask(); }
   await settle();
+  if (laterFirst && SENDS_IN_TURN) {
+    // The second change goes out only after the first is answered, so its
+    // answer can never come first: `waited` says it was still unsent while
+    // the first was out.
+    const waited = typeof w2.release !== 'function';
+    w1.release(firstAnswer); await settle();
+    w2.release(secondAnswer); await settle();
+    return {waited, end: currentData.masks[0]};
+  }
   if (laterFirst) {
     w2.release(secondAnswer); await settle();
     const between = Object.assign({}, currentData.masks[0]);
@@ -489,7 +511,8 @@ m = (await twoWrites('label', taken, refused, false)).end;
 want(m.species === 'PA' && m.status === 'accepted' && m.name === 'Porites astreoides',
      'two labels, first taken, second refused: PA accepted (got ' + m.species + ' ' + m.status + ')');
 let r = await twoWrites('label', taken, refused, true);
-want(r.between.species === 'PA' && r.between.status === 'accepted',
+if (SENDS_IN_TURN) want(r.waited, 'two labels: the second waits for the first answer before it is sent');
+else want(r.between.species === 'PA' && r.between.status === 'accepted',
      'two labels, second refused before the first answers: the page hands back to the first label, PA (got '
      + r.between.species + ' ' + r.between.status + ')');
 want(r.end.species === 'PA' && r.end.status === 'accepted' && r.end.name === 'Porites astreoides',
@@ -497,7 +520,8 @@ want(r.end.species === 'PA' && r.end.status === 'accepted' && r.end.name === 'Po
 r = await twoWrites('label', refused, refused, true);
 wantReverted(r.end, 'two labels, both refused, later answer first');
 r = await twoWrites('reject', taken, refused, true);
-want(r.between.status === 'accepted' && r.between.species === 'PA',
+if (SENDS_IN_TURN) want(r.waited, 'label then reject: the reject waits for the label\'s answer before it is sent');
+else want(r.between.status === 'accepted' && r.between.species === 'PA',
      'label then reject, reject refused first: the page shows the label still out, PA accepted (got '
      + r.between.species + ' ' + r.between.status + ')');
 want(r.end.status === 'accepted' && r.end.species === 'PA',

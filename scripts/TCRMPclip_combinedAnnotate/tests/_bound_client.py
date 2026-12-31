@@ -44,12 +44,14 @@ def install(annotator):
     """Make `annotator.app.test_client()` bind every frame change.
 
     Args:
-        annotator: the imported annotator module; it must expose app,
-            frame_binding, IMAGE_HEADER and REVISION_HEADER.
+        annotator: an imported annotator module (app.py).
+
+    Returns:
+        True when installed; False, changing nothing, for an annotator with
+        no save binding (the editMasks twin some suites run as well).
     """
-    for name in ('app', 'frame_binding', 'IMAGE_HEADER', 'REVISION_HEADER'):
-        if not hasattr(annotator, name):
-            raise RuntimeError('the annotator module has no %s; is it the A03 annotator?' % name)
+    if not all(hasattr(annotator, name) for name in ('app', 'frame_binding', 'IMAGE_HEADER', 'REVISION_HEADER')):
+        return False
 
     class BoundClient(FlaskClient):
         """A test client that adds the frame's binding to every frame change."""
@@ -71,3 +73,4 @@ def install(annotator):
             return super().open(*args, **kwargs)
 
     annotator.app.test_client_class = BoundClient
+    return True
