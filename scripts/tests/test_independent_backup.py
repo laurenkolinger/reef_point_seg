@@ -40,6 +40,7 @@ import contextlib
 import fcntl
 import io
 import json
+from datetime import datetime
 import re
 import os
 import sqlite3
@@ -1107,14 +1108,16 @@ def night_name(i):
     return f'{day:%Y%m%d}-034500'
 
 
-def make_backups(tmp, inprocess, target, names, extras=None):
+def make_backups(tmp, inprocess, target, names, extras=None, before=None):
     """Make one backup per name (full scope unless extras gives options), then rename them to names in order.
 
-    Every backup is written first at today's clock, so the clock check never refuses a run,
-    and the renames keep the order of the recorded sequence numbers.
+    Every backup is written first at today's clock and renamed after, so the names keep the
+    order of the recorded sequence numbers. before: {index: callable} run before that backup.
     """
     made = []
     for i, name in enumerate(names):
+        if before and i in before:
+            before[i]()
         extra = (extras or {}).get(i, [])
         code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run', *extra])
         assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
@@ -1249,20 +1252,132 @@ def test_h1_images_left_out_never_cover():
             make_writable(target / b)
 
 
-def test_h2_clock_behind_is_refused():
+@contextlib.contextmanager
+def clock(when):
+    """Stand in for the tool's clock: now_ast returns when (a 'YYYY-MM-DD HH:MM' text, AST)."""
+    saved = B.now_ast
+    fixed = datetime.strptime(when, '%Y-%m-%d %H:%M').replace(tzinfo=B.AST)
+    B.now_ast = lambda: fixed
+    try:
+        yield
+    finally:
+        B.now_ast = saved
+
+
+def full_run(inprocess, target, tmp):
+    return run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
+
+
+def meta_of(backup):
+    return json.loads((backup / 'BACKUP.json').read_text())
+
+
+def test_order_is_the_sequence_never_the_names():
+    entries = [info('20270105-000000', 1, {'a': '1'}), info('20270101-000000', 2, {'a': '2'})]
+    d = B.decide_prune(entries, 1, 0)
+    check(d.remove == ['20270105-000000'], f'prune orders by the recorded sequence, never by the names ({d.remove})')
+    entries = [info('20270101-000000', 1, {'a': '1'}), info('20270105-000000', 1, {'a': '2'})]
+    d = B.decide_prune(entries, 1, 0)
+    check(d.remove == [] and 'sequence' in ' '.join(d.findings), 'two backups with one sequence number: nothing listed')
+
+
+def test_k1_forward_jump_then_normal_nights():
     with fixture() as (tmp, inprocess, target):
         make_backups(tmp, inprocess, target, [night_name(i) for i in range(1, 4)])
-        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        with clock('2027-09-01 03:45'):
+            code, text = full_run(inprocess, target, tmp)
+        check(code in (B.EXIT_OK, B.EXIT_FINDINGS) and (target / '20270901-034500').is_dir(), 'the jumped night is written')
+        for day in ('2027-01-04', '2027-01-05', '2027-01-06'):
+            with clock(f'{day} 03:45'):
+                code, text = full_run(inprocess, target, tmp)
+            name = day.replace('-', '') + '-034500'
+            check(code in (B.EXIT_OK, B.EXIT_FINDINGS) and (target / name).is_dir(),
+                  f'the night of {day} is written after the forward jump (exit {code})')
+        seqs = [meta_of(target / n)['sequence'] for n in
+                [night_name(1), night_name(2), night_name(3), '20270901-034500', '20270104-034500', '20270105-034500',
+                 '20270106-034500']]
+        check(seqs == list(range(seqs[0], seqs[0] + 7)), f'each new sequence is the highest plus one ({seqs})')
+        fault = meta_of(target / '20270104-034500').get('clock_fault', '')
+        check('clock' in fault and '20270901-034500' in fault, f'the first night after the jump records the fault: {fault}')
+        check(not meta_of(target / '20270105-034500').get('clock_fault'), 'the next night is after its previous one: no fault')
+        with clock('2027-01-06 04:00'):
+            code, text, saved = prune_list(target, '--keep-newest', '2', '--keep-months', '0')
+        check('clock fault' in text and '20270901-034500' in text,
+              'prune shows the folder stamped months ahead as a clock fault')
+        names = [Path(p).name for p in listed(text)]
+        check('20270106-034500' not in names and '20270105-034500' not in names and '20270901-034500' in names,
+              f'the two newest by sequence are kept and the folder stamped ahead may be listed ({names})')
+        for b in B.finished_backups(target):
+            make_writable(b)
+
+
+def test_k1_backward_jump():
+    with fixture() as (tmp, inprocess, target):
+        make_backups(tmp, inprocess, target, [night_name(i) for i in range(1, 4)])
+        with clock('2026-06-01 03:45'):
+            code, text = full_run(inprocess, target, tmp)
         st = status_of(tmp)
-        check(code == B.EXIT_REFUSED and 'clock' in text and st['state'] == 'refused' and 'clock' in st['message'],
-              f'a run whose name sorts at or before the newest backup is refused, with the clock named (exit {code})')
-        check(len([p for p in target.iterdir() if p.name.endswith(B.PARTIAL_SUFFIX)]) == 0, 'nothing is written')
-        entries = [info('20270105-000000', 1, {'a': '1'}), info('20270101-000000', 2, {'a': '2'})]
-        d = B.decide_prune(entries, 1, 0)
-        check(d.remove == [] and 'order' in ' '.join(d.findings),
-              'when the recorded sequence and the names disagree on the order, nothing may be removed')
-        entries = [info('20270101-000000', 1, {'a': '1'}), info('20270105-000000', 1, {'a': '2'})]
-        check(B.decide_prune(entries, 1, 0).remove == [], 'two backups with one sequence number: nothing may be removed')
+        fault = meta_of(target / '20260601-034500').get('clock_fault', '')
+        check((target / '20260601-034500').is_dir() and 'clock' in fault and 'clock' in st['message']
+              and st['state'] == 'findings', f'a run with the clock behind is written and records the fault ({st["state"]}: '
+                                             f'{st["message"][:120]})')
+        with clock('2026-06-02 03:45'):
+            code, text = full_run(inprocess, target, tmp)
+            code, text, saved = prune_list(target, '--keep-newest', '2', '--keep-months', '0')
+        names = [Path(p).name for p in listed(text)]
+        check('20260601-034500' not in names and '20260602-034500' not in names,
+              f'the two backups written last are the newest, whatever their names ({names})')
+        check('clock fault' in text and night_name(1) in text, 'folders stamped after the clock are shown as clock faults')
+        for b in B.finished_backups(target):
+            make_writable(b)
+
+
+def test_k2_lost_record_versions_are_named():
+    with fixture() as (tmp, inprocess, target):
+        seg = inprocess / 'run_A_AT' / 'step4test_combinedAnnotate' / 'segmentations' / 'segmentations.json'
+        good = seg.read_bytes()
+        names = [night_name(i) for i in range(1, 5)]
+        make_backups(tmp, inprocess, target, names, before={1: lambda: seg.write_text('{}')})
+        code, text, saved = prune_list(target, '--keep-newest', '3', '--keep-months', '0')
+        rel = 'inprocess/run_A_AT/step4test_combinedAnnotate/segmentations/segmentations.json'
+        check(listed(text) == [str(target / names[0])], f'the night with the good record is listed ({listed(text)})')
+        line = f'older version of {rel} ({len(good):,} bytes) is lost if this backup is removed'
+        check(line in text, f'the listing names the record whose older version would be lost')
+        check('empty' in text and 'smaller' in text, 'the listing says the newer copy is smaller and empty')
+        check(line in saved.read_text(), 'the saved list carries the same lines')
+        check('older versions' in text, 'the listing says that removal loses older versions')
+        for b in B.finished_backups(target):
+            make_writable(b)
+    a = info('20270101-000000', 1, {'r.json': 'old', 'raw/i.jpeg': 'i'})
+    b = info('20270102-000000', 2, {'r.json': 'old', 'raw/i.jpeg': 'i'})
+    c = info('20270103-000000', 3, {'r.json': 'new', 'raw/i.jpeg': 'i'})
+    d = B.decide_prune([a, b, c], 1, 0)
+    lost = d.lost
+    check(d.remove == ['20270101-000000', '20270102-000000'] and [x[0] for x in lost['20270101-000000']] == ['r.json']
+          and lost['20270101-000000'][0][4] == ['20270102-000000'],
+          'a version held by two listed backups is named under each, with the other that holds it')
+
+
+def test_k3_lock_holder_and_edited_list():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000', '20261103-000000'])
+        holder = B.take_lock(target, 'remove')
+        try:
+            code, text = full_run(inprocess, target, tmp)
+        finally:
+            B.release_lock(holder)
+        check(code == B.EXIT_REFUSED and 'remove' in text and f'process {os.getpid()}' in text,
+              f'the lock refusal names what holds it: {text.strip()[-160:]}')
+        code, text, saved = prune_list(target, '--keep-newest', '1', '--keep-months', '0')
+        first = listed(text)[0]
+        copy = saved.with_name('copy.tsv')
+        copy.write_bytes(saved.read_bytes())
+        code, text = run(['remove', '--list', str(copy), first])
+        check(code == B.EXIT_REFUSED and Path(first).is_dir(), f'a copy of a list is refused (exit {code})')
+        saved.write_text(saved.read_text().replace('# keep rule\t1\t0', '# keep rule\t1\t1'))
+        code, text = run(['remove', '--list', str(saved), first])
+        check(code == B.EXIT_REFUSED and 'changed' in text and Path(first).is_dir(),
+              f'an edited list is refused by its hash (exit {code})')
         for b in B.finished_backups(target):
             make_writable(b)
 
