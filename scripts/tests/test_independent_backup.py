@@ -1076,12 +1076,12 @@ def test_prune_reports_a_failing_newest_backup():
 
 
 def make_backups(tmp, inprocess, target, names):
-    """Run small backups of run_A_AT and rename them to the given stamps, oldest first."""
+    """Run full-scope backups of the fixture drive and rename them to the given stamps, oldest first."""
     for name in names:
-        code, text = run(backup_args(inprocess, target, tmp, '--run'))
-        assert code == B.EXIT_OK, text[-300:]
-        newest = sorted(p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name))[-1]
-        os.rename(newest, target / name)
+        code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run'])
+        assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
+        fresh = [p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name) and p.name not in names]
+        os.rename(fresh[0], target / name)
     return [target / n for n in names]
 
 
@@ -1257,8 +1257,8 @@ def test_checker_fixture_of_sixteen_backups():
             extra = ['--project', 'run_A_AT'] if i == 0 else []
             code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run', *extra])
             assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
-            newest = sorted(p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name))[-1]
-            os.rename(newest, target / name)
+            fresh = [p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name) and p.name not in names]
+            os.rename(fresh[0], target / name)
         code, text = run(['prune', '--target', str(target)])
         check(f'would remove: {target / "20261231-063657"}' not in text,
               f'prune never lists the only whole December backup: {text[-400:]}')

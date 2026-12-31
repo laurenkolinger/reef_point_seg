@@ -78,16 +78,18 @@ files that are not hard links, plus their manifest rows and folders) and
 before the copy and again before every file; a disk that falls under the
 margin stops the run, which leaves its marked .partial for clean-partial.
 
-Status. Every real backup run writes independent_backup_status.json in the
+Status. Every real backup run writes independent_backup_status.json (and every
+prune --run independent_backup_prune_status.json) in the
 location reef_point_seg/independent_backup_status (kind state, declared in
 module.yaml: /home/bizon/.local/state/vicarius/reef_point_seg by default,
 VEGA_INDEPENDENT_BACKUP_STATE_DIR moves it): running when it starts, with a
 stale_after time RUNNING_STALE_AFTER_HOURS (6) later, then done, findings,
 refused or failed, with the message, the exit code and last_good_backup, the
-newest finished backup on that run's target. A rejected command line of a real
-run is refused. The status command, and the next run, mark a running status
-stale when its process is gone or its stale_after time has passed. Nothing
-reads the file yet.
+newest backup on that run's target that verifies. A rejected command line of
+a real run is refused. A live run's running status is never replaced by
+another run. The status command, and the next run, mark a running status
+stale when its process is gone or its stale_after time has passed, naming any
+unfinished folder. Nothing reads the files yet.
 
 The target. Without --target, the location reef_point_seg/independent_backup
 declared in module.yaml, read through the platform locations library: the
@@ -145,15 +147,17 @@ status         Prints the status file, marking a running status stale first
                when it is; exit 1 when the last run did not finish cleanly.
 prune          [--target DIR] [--run] [--keep-newest N] [--keep-months M]
                Lists, with exact paths, sizes and the bytes removal would
-               free, the backups outside the keep rule: the newest N (default
-               KEEP_NEWEST 14, or VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST) and the
-               oldest of each of the M most recent months (default KEEP_MONTHS
-               12, or VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS). With --run removes
-               them. It never removes the newest backup that verifies, a
-               backup whose verify fails (a finding), or a folder whose
-               BACKUP.json does not name this tool; a backup that does not
-               verify, the newest included, is a finding. A run holding the
-               lock refuses it.
+               free, the backups decide_prune lets go, and with --run removes
+               them. Kept always: the newest N (default KEEP_NEWEST 14, or
+               VEGA_INDEPENDENT_BACKUP_KEEP_NEWEST); the oldest full-scope
+               backup of each of the M most recent months (default KEEP_MONTHS
+               12, or VEGA_INDEPENDENT_BACKUP_KEEP_MONTHS); the newest backup
+               that verifies and anything newer; a backup that does not verify
+               (a finding); a backup holding a project or store no newer kept
+               verified backup holds; a folder whose BACKUP.json does not name
+               this tool. A run holding the lock refuses it. With --run it
+               writes independent_backup_prune_status.json beside the backup
+               status.
 
 Outputs of a backup
 -------------------
@@ -262,6 +266,7 @@ STATE_LOCATION_KEY = 'independent_backup_status'
 STATE_ENV = 'VEGA_INDEPENDENT_BACKUP_STATE_DIR'
 DEFAULT_STATE_DIR = Path('/home/bizon/.local/state/vicarius/reef_point_seg')
 STATUS_NAME = 'independent_backup_status.json'
+PRUNE_STATUS_NAME = 'independent_backup_prune_status.json'
 RUNNING_STALE_AFTER_HOURS = 6  # a whole run takes minutes; a running status older than this is stale
 MARGIN_BYTES = DEFAULT_MARGIN_GIB * GIB
 DEFAULT_MAX_ROUNDS = 3
@@ -1423,27 +1428,117 @@ def own_backups(target: Path) -> tuple[list, list]:
     return ours, others
 
 
-def keep_by_rule(backups: list, keep_newest: int, keep_months: int) -> set:
-    """Names the keep rule keeps: the newest keep_newest, and the oldest of each of the keep_months newest months."""
-    names = sorted(b.name for b in backups)
+@dataclass(frozen=True)
+class BackupInfo:
+    """What prune needs of one backup: its stamp name, the projects and stores it holds, and whether it is full-scope."""
+    name: str
+    roots: frozenset
+    full: bool
+
+
+@dataclass
+class PruneDecision:
+    """The backups to remove, why each kept backup outside the rule is kept, and the findings."""
+    remove: list = field(default_factory=list)
+    kept: dict = field(default_factory=dict)
+    findings: list = field(default_factory=list)
+    newest_verified: str = ''
+
+
+def infer_legacy_full(legacy: list) -> dict:
+    """{name: full} for backups whose BACKUP.json records no scope (made before tool version 1.1.0).
+
+    Such a backup counts as full-scope when it holds every root of every other
+    backup without a recorded scope; the set of those backups never grows, so
+    the answer never changes. On this machine that makes 20261231-063657 full
+    and 20261231-060417 (made with --project) not.
+    """
+    roots = {row['name']: set(row['roots']) for row in legacy}
+    return {name: all(other <= mine for o, other in roots.items() if o != name) for name, mine in roots.items()}
+
+
+def backup_infos(backups: list) -> list:
+    """BackupInfo for each backup folder, read from its BACKUP.json; the scope is inferred when not recorded."""
+    metas = {}
+    for b in backups:
+        meta = json.loads((b / META_NAME).read_text(encoding='utf-8'))
+        metas[b.name] = (frozenset(r['backup_prefix'] for r in meta.get('roots', [])), meta.get('scope'))
+    legacy = infer_legacy_full([{'name': n, 'roots': r} for n, (r, scope) in metas.items() if scope is None])
+    return [BackupInfo(b.name, metas[b.name][0],
+                       metas[b.name][1] == 'all' if metas[b.name][1] is not None else legacy[b.name]) for b in backups]
+
+
+def keep_by_rule(entries: list, keep_newest: int, keep_months: int) -> set:
+    """Names the keep rule keeps: the newest keep_newest backups, and the oldest full-scope backup
+    of each of the keep_months most recent months that have one."""
+    names = sorted(e.name for e in entries)
     keep = set(names[-keep_newest:]) if keep_newest else set()
     oldest = {}
-    for name in names:
-        oldest.setdefault(name[:6], name)
+    for e in sorted(entries, key=lambda e: e.name):
+        if e.full:
+            oldest.setdefault(e.name[:6], e.name)
     for month in sorted(oldest, reverse=True)[:keep_months]:
         keep.add(oldest[month])
     return keep
 
 
-def run_prune(args) -> int:
-    """The prune command: list, and with --run remove, the backups outside the keep rule.
+def decide_prune(entries: list, keep_newest: int, keep_months: int, verifies) -> PruneDecision:
+    """Decide which backups prune removes; reads nothing but verifies(name) -> bool.
 
-    Never removed: the newest backup that verifies, a backup whose verify
-    fails (it is reported), and any folder this tool did not make. Removal
-    unlinks names only (remove_tree), so the backups that stay keep every
-    shared file as it was.
+    Kept always: the keep rule's backups; every backup newer than the newest
+    one that verifies, and that one; a backup that does not verify (a
+    finding). A backup outside the rule is removed only when, for every
+    project and store it holds, a kept backup that verifies and is newer holds
+    it too. So no removal can leave a project or store without a verified copy.
+    """
+    by_name = {e.name: e for e in entries}
+    keep = keep_by_rule(entries, keep_newest, keep_months)
+    decision = PruneDecision()
+    known = {}
+
+    def ok(name):
+        if name not in known:
+            known[name] = bool(verifies(name))
+        return known[name]
+    for name in sorted(by_name, reverse=True):
+        keep.add(name)
+        if ok(name):
+            decision.newest_verified = name
+            decision.kept[name] = 'the newest backup that verifies'
+            break
+        decision.findings.append(f'{name} does not verify, so it is kept for a person to look at')
+    else:
+        decision.findings.append('no backup in the target verifies')
+    for name in sorted(by_name, reverse=True):
+        if name in keep:
+            continue
+        if not ok(name):
+            keep.add(name)
+            decision.findings.append(f'{name} does not verify, so it is kept for a person to look at')
+            continue
+        covers = [by_name[k] for k in keep if k > name and ok(k)]
+        alone = sorted(r for r in by_name[name].roots if not any(r in k.roots for k in covers))
+        if alone:
+            keep.add(name)
+            decision.kept[name] = (f'it holds the newest verified copy of {len(alone)} project(s) or store(s), '
+                                   f'for example {alone[0]}')
+            continue
+        decision.remove.append(name)
+    decision.remove.sort()
+    return decision
+
+
+def run_prune(args) -> int:
+    """The prune command: list, and with --run remove, the backups decide_prune lets go.
+
+    Never removed: a backup the keep rule keeps, the newest backup that
+    verifies and anything newer, a backup whose verify fails (a finding), a
+    backup holding the newest verified copy of any project or store, and any
+    folder this tool did not make. Removal unlinks names only (remove_tree),
+    so the backups that stay keep every shared file as it was.
     """
     target = Path(args.target) if args.target else locate_target()[0]
+    args.resolved_target = str(target)
     ours, others = own_backups(target)
     for p in others:
         print(f'left alone: {p} is not a backup this tool made')
@@ -1456,39 +1551,22 @@ def run_prune(args) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Refused(f'A backup run holds {target / LOCK_NAME}; prune waits until it finishes.')
-        keep = keep_by_rule(ours, args.keep_newest, args.keep_months)
-        verified = {}
-        findings = []
-        for backup in reversed(ours):
-            verified[backup.name] = not verify_backup(backup)
-            if verified[backup.name]:
-                keep.add(backup.name)
-                print(f'kept: {backup} is the newest backup that verifies')
-                break
-            keep.add(backup.name)
-            findings.append(f'{backup} does not verify, so it is kept for a person to look at; '
-                            f'"independent_backup.py verify {backup}" names what differs')
-        else:
-            findings.append('no backup in the target verifies')
-        candidates = []
-        for backup in ours:
-            if backup.name in keep:
-                continue
-            if backup.name not in verified:
-                verified[backup.name] = not verify_backup(backup)
-            if not verified[backup.name]:
-                keep.add(backup.name)
-                findings.append(f'{backup} does not verify, so it is kept for a person to look at')
-                continue
-            candidates.append(backup)
+        cache, folders = {}, {b.name: b for b in ours}
+        decision = decide_prune(backup_infos(ours), args.keep_newest, args.keep_months,
+                                lambda name: not verify_backup(folders[name], cache))
+        args.newest_verified = str(target / decision.newest_verified) if decision.newest_verified else ''
+        for name, why in sorted(decision.kept.items()):
+            print(f'kept: {target / name}: {why}')
+        removing = [folders[n] for n in decision.remove]
         kept_inodes = {}
         for backup in ours:
-            if backup.name in keep:
+            if backup.name not in decision.remove:
                 kept_inodes.update(tree_inodes(backup))
         counted, total_freed = set(), 0
-        print(f'keep rule: the newest {args.keep_newest} and the oldest of each of the {args.keep_months} most recent '
-              f'months; {len(ours)} backup(s), {len(candidates)} outside the rule')
-        for backup in candidates:
+        print(f'keep rule: the newest {args.keep_newest} and the oldest full backup of each of the '
+              f'{args.keep_months} most recent months, and no removal that leaves a project without a newer '
+              f'verified copy; {len(ours)} backup(s), {len(removing)} to remove')
+        for backup in removing:
             inodes = tree_inodes(backup)
             freed = sum(size for key, size in inodes.items() if key not in kept_inodes and key not in counted)
             counted.update(inodes)
@@ -1501,9 +1579,12 @@ def run_prune(args) -> int:
             print(f'removed: {backup} ({size:,} bytes in its files, {freed:,} bytes freed)'
                   if not os.path.lexists(backup) else f'not removed: {backup}')
         print(f'{"freed" if args.run else "would free"}: {total_freed:,} bytes'
-              + ('' if args.run or not candidates else '; add --run to remove'))
+              + ('' if args.run or not removing else '; add --run to remove'))
+        findings = [f.replace(f'{n}', str(target / n), 1) if (n := f.split(' ', 1)[0]) in folders else f
+                    for f in decision.findings]
         for finding in findings:
             print(f'finding: {finding}')
+        args.findings, args.removed = findings, [str(b) for b in removing]
     finally:
         lock.close()
     return EXIT_FINDINGS if findings else EXIT_OK
@@ -1511,33 +1592,67 @@ def run_prune(args) -> int:
 
 # ---------------------------------------------------------------- status for the desktop
 def state_dir() -> Path:
-    """The folder of the status file: location reef_point_seg/independent_backup_status."""
+    """The folder of the status files: location reef_point_seg/independent_backup_status."""
     return locate(STATE_LOCATION_KEY, STATE_ENV, DEFAULT_STATE_DIR)[0]
 
 
-def newest_backup_on(target: str) -> str:
-    """The newest finished backup of this tool in target, as a path, or '' when there is none."""
+def last_good_on(target: str, cache: Optional[dict] = None) -> str:
+    """The newest backup of this tool in target that verifies, as a path, or '' when none does."""
     if not target:
         return ''
     ours, _ = own_backups(Path(target))
-    return str(ours[-1]) if ours else ''
+    for backup in reversed(ours):
+        try:
+            if not verify_backup(backup, cache):
+                return str(backup)
+        except (Refused, OSError):
+            continue
+    return ''
 
 
-def write_status(state: str, code: int, message: str, started: str, target: str, backup: str = '') -> None:
-    """Write the status file atomically: the outcome of one real backup run.
+def read_status(path: Path) -> tuple[Optional[dict], str]:
+    """(the status dict, '') or (None, a sentence saying why it is missing or damaged)."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None, ''
+    except (OSError, ValueError) as exc:
+        return None, f'the status file {path} is damaged ({exc}); the next real run replaces it'
+    if not isinstance(data, dict):
+        return None, (f'the status file {path} is damaged (it holds a JSON {type(data).__name__}, not an object); '
+                      'the next real run replaces it')
+    return data, ''
+
+
+def write_status(state: str, code: int, message: str, started: str, target: str, backup: str = '',
+                 last_good: Optional[str] = None, name: str = STATUS_NAME, command: str = 'backup') -> None:
+    """Write one status file atomically: the outcome of one real backup or prune run.
 
     state is running, done, findings, refused, failed or stale. last_good_backup
-    is the backup this run wrote, else the newest finished backup of this tool
-    that exists in this run's target, else ''. A running status carries
-    stale_after, RUNNING_STALE_AFTER_HOURS after it was written. A status that
-    cannot be written is said on stderr and never changes the run's exit code.
+    is last_good when given, else the newest backup of this tool in target that
+    verifies (a running status carries the previous one when it still exists
+    in target). A running status carries stale_after, RUNNING_STALE_AFTER_HOURS
+    later. A live running status of another process is never replaced: that
+    is said on stdout and nothing is written. A status that cannot be written
+    is said on stderr; neither changes the run's exit code.
     """
-    path = state_dir() / STATUS_NAME
+    path = state_dir() / name
+    old, _ = read_status(path)
+    if old and old.get('state') == 'running' and old.get('pid') != os.getpid() and not stale_reason(old):
+        print(f'A run (process {old.get("pid")}, started {old.get("started")}) is writing; its status in {path} is '
+              'left as it is.')
+        return
+    if last_good is None:
+        if state == 'running':
+            previous = str((old or {}).get('last_good_backup') or '')
+            inside = bool(previous) and bool(target) and Path(previous).parent == Path(target)
+            last_good = previous if inside and Path(previous).is_dir() else ''
+        else:
+            last_good = last_good_on(target)
     now = now_ast()
-    status = {'tool': TOOL_PATH, 'state': state, 'exit': code, 'message': message, 'started': started,
-              'written': now.strftime(TEXT_TIME), 'target': target, 'backup': backup,
-              'last_good_backup': backup if state in ('done', 'findings') and backup else newest_backup_on(target),
-              'pid': os.getpid()}
+    status = {'tool': TOOL_PATH, 'command': command, 'state': state, 'exit': code, 'message': message,
+              'started': started, 'written': now.strftime(TEXT_TIME), 'target': target, 'backup': backup,
+              'last_good_backup': last_good, 'pid': os.getpid()}
     if state == 'running':
         status['stale_after'] = (now + timedelta(hours=RUNNING_STALE_AFTER_HOURS)).strftime(TEXT_TIME)
     put_status(path, status)
@@ -1582,36 +1697,51 @@ def stale_reason(status: dict) -> str:
     return ''
 
 
+def unfinished_sentence(target: str) -> str:
+    """Name the unfinished copies left in target, or say there are none."""
+    if not target:
+        return 'its target is not recorded, so no unfinished folder can be named'
+    rows = leftover_partials(Path(target))
+    if not rows:
+        return f'no unfinished folder is left in {target}'
+    names = ', '.join(str(Path(target) / r['name']) for r in rows)
+    return f'unfinished folder(s) left: {names} ("independent_backup.py clean-partial --run" removes marked ones)'
+
+
 def mark_stale() -> str:
     """Mark a running status stale when stale_reason says so; return the sentence, or ''."""
     path = state_dir() / STATUS_NAME
-    try:
-        status = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return ''
-    why = stale_reason(status)
+    status, _ = read_status(path)
+    why = stale_reason(status) if status else ''
     if not why:
         return ''
-    sentence = (f'the run started {status.get("started")} stopped without finishing (stale: {why}); its '
-                f'unfinished copy, if any, is named below')
+    sentence = (f'the run started {status.get("started")} stopped without finishing (stale: {why}); '
+                f'{unfinished_sentence(str(status.get("target") or ""))}')
     put_status(path, {**status, 'state': 'stale', 'message': sentence,
                       'marked_stale': now_ast().strftime(TEXT_TIME)})
     return sentence
 
 
 def run_status(args) -> int:
-    """The status command: print the status file, marking a running status stale first when it is."""
+    """The status command: print the status files, marking a running backup status stale first when it is."""
     why = mark_stale()
-    path = state_dir() / STATUS_NAME
-    try:
-        status = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        print(f'No status yet ({path}).')
-        return EXIT_OK
-    print(json.dumps(status, indent=2))
+    worst = EXIT_OK
+    for name in (STATUS_NAME, PRUNE_STATUS_NAME):
+        path = state_dir() / name
+        status, damaged = read_status(path)
+        if damaged:
+            print(f'{damaged[0].upper()}{damaged[1:]}.')
+            worst = EXIT_FINDINGS
+            continue
+        if status is None:
+            print(f'No status yet ({path}).')
+            continue
+        print(json.dumps(status, indent=2))
+        if status.get('state') in ('stale', 'refused', 'failed', 'findings'):
+            worst = EXIT_FINDINGS
     if why:
         print(f'stale: {why}')
-    return EXIT_FINDINGS if status.get('state') in ('stale', 'refused', 'failed', 'findings') else EXIT_OK
+    return worst
 
 
 def run_backup_with_status(args) -> int:
@@ -1631,10 +1761,45 @@ def run_backup_with_status(args) -> int:
         write_status('failed', EXIT_REFUSED, f'{type(exc).__name__}: {exc}', started, target)
         raise
     found = getattr(args, 'findings', [])
+    written = getattr(args, 'written', '')
     write_status('findings' if code == EXIT_FINDINGS else 'done', code,
-                 f'{len(found)} finding(s): {found[0]}' if found else 'backup written',
-                 started, target, getattr(args, 'written', ''))
+                 f'{len(found)} finding(s): {found[0]}' if found else 'backup written', started, target, written,
+                 last_good=written if written and getattr(args, 'verified', False) else None)
     return code
+
+
+def run_prune_with_status(args) -> int:
+    """Run the prune command; with --run, record its outcome in the prune status file."""
+    if not args.run:
+        return run_prune(args)
+    started = now_ast().strftime(TEXT_TIME)
+    target = args.target or str(locate_target()[0])
+
+    def put(state, code, message):
+        write_status(state, code, message, started, target, last_good=getattr(args, 'newest_verified', None),
+                     name=PRUNE_STATUS_NAME, command='prune')
+    try:
+        code = run_prune(args)
+    except Refused as exc:
+        put('refused', EXIT_REFUSED, str(exc))
+        raise
+    except BaseException as exc:
+        put('failed', EXIT_REFUSED, f'{type(exc).__name__}: {exc}')
+        raise
+    found, removed = getattr(args, 'findings', []), getattr(args, 'removed', [])
+    put('findings' if code == EXIT_FINDINGS else 'done', code,
+        (f'{len(found)} finding(s): {found[0]}; ' if found else '') + f'{len(removed)} backup(s) removed')
+    return code
+
+
+def target_in_argv(argv: list) -> str:
+    """The --target of a command line argparse refused, else the declared location."""
+    for i, word in enumerate(argv):
+        if word == '--target' and i + 1 < len(argv):
+            return argv[i + 1]
+        if word.startswith('--target='):
+            return word.split('=', 1)[1]
+    return str(locate_target()[0])
 
 
 def run_backup(args) -> int:
@@ -1676,7 +1841,7 @@ def run_backup(args) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Refused(f'Another backup run holds {target / LOCK_NAME}; wait for it to finish.')
+            raise Refused(f'Another backup run holds the lock {target / LOCK_NAME}; wait for it to finish.')
         return write_backup(plan, places, target, previous, prev_rows, args, log)
     finally:
         lock.close()
@@ -1745,6 +1910,7 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
         'places': {'projects_dir': str(places.projects_dir), 'archive_dir': str(places.archive_dir or ''),
                    'standalone_dir': str(places.standalone_dir or ''), 'former_dirs': [str(p) for p in places.former_dirs]},
         'images': args.images,
+        'scope': 'selected' if args.project else 'all', 'selected_projects': list(args.project or []),
         'roots': [{**asdict(r), 'path': str(r.path), 'real_path': str(real_of(r.path))} for r in plan.roots],
         'source_devices': sorted({device_of(r.path) for r in plan.roots}),
         'target_device': device_of(partial),
@@ -1766,7 +1932,11 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
     make_read_only(partial)
     os.rename(partial, final)
     print(f'Backup written: {final}')
-    args.written, args.findings = str(final), findings
+    after = verify_backup(final)
+    for finding in after:
+        print(f'finding: the new backup does not verify: {finding}')
+    findings = findings + [f'the new backup does not verify: {f}' for f in after]
+    args.written, args.findings, args.verified = str(final), findings, not after
     return EXIT_FINDINGS if findings else EXIT_OK
 
 
@@ -1779,7 +1949,21 @@ def require_backup(backup: Path) -> None:
         raise Refused(f'{backup} holds no {META_NAME} and {SUMS_NAME}, so it is not a backup of this tool.')
 
 
-def verify_backup(backup: Path) -> list:
+def cached_hash(path: Path, cache: Optional[dict]) -> str:
+    """hash_file(path), remembered by device, inode, size and modification time when cache is a dict.
+
+    Backups share unchanged files through hard links, so one prune hashes each shared file once.
+    """
+    if cache is None:
+        return hash_file(path)
+    st = os.lstat(path)
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in cache:
+        cache[key] = hash_file(path)
+    return cache[key]
+
+
+def verify_backup(backup: Path, cache: Optional[dict] = None) -> list:
     """Return the findings of a full recheck of one backup (empty when it is whole). Writes nothing."""
     require_backup(backup)
     findings = []
@@ -1794,7 +1978,7 @@ def verify_backup(backup: Path) -> list:
         shown = escape_text(os.fsdecode(rel))
         if path.is_symlink() or not path.is_file():
             findings.append(f'missing or not a file: {shown}')
-        elif hash_file(path) != digest:
+        elif cached_hash(path, cache) != digest:
             findings.append(f'changed since the backup: {shown}')
     real_backup = Path(os.path.realpath(backup))
     seen_links = {}
@@ -2160,9 +2344,10 @@ def _rounds(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """The command line: backup (default), verify, restore, restore-check, clean-partial, prune."""
-    parser = argparse.ArgumentParser(prog='independent_backup.py', description=__doc__.split('\n\n')[1])
+    parser = argparse.ArgumentParser(prog='independent_backup.py', description=__doc__.split('\n\n')[1],
+                                     allow_abbrev=False)
     sub = parser.add_subparsers(dest='command', required=True)
-    b = sub.add_parser('backup', help='copy the annotation projects to another device (dry run without --run)')
+    b = sub.add_parser('backup', allow_abbrev=False, help='copy the annotation projects to another device (dry run without --run)')
     b.add_argument('--run', action='store_true', help='write the backup; without it nothing is written')
     b.add_argument('--target', help='the backup folder; without it, location reef_point_seg/independent_backup')
     b.add_argument('--images', default=IMAGES_ALL, choices=(IMAGES_LIVE, IMAGES_ALL, IMAGES_NONE),
@@ -2185,11 +2370,11 @@ def build_parser() -> argparse.ArgumentParser:
     rs = sub.add_parser('restore', help='restore one backup into a new folder, its records naming the restored folders')
     rs.add_argument('backup')
     rs.add_argument('--into', required=True)
-    c = sub.add_parser('clean-partial', help='list, and with --run remove, unfinished copies this tool left')
+    c = sub.add_parser('clean-partial', allow_abbrev=False, help='list, and with --run remove, unfinished copies this tool left')
     c.add_argument('--target')
     c.add_argument('--run', action='store_true')
     sub.add_parser('status', help='print the status of the last real run, marking a stopped run stale')
-    pr = sub.add_parser('prune', help='list, and with --run remove, the backups outside the keep rule')
+    pr = sub.add_parser('prune', allow_abbrev=False, help='list, and with --run remove, the backups outside the keep rule')
     pr.add_argument('--target')
     pr.add_argument('--run', action='store_true')
     pr.add_argument('--keep-newest', type=_count(1), default=int(os.environ.get(KEEP_NEWEST_ENV) or KEEP_NEWEST))
@@ -2205,12 +2390,14 @@ def main(argv=None) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
-        if exc.code and argv[0] == 'backup' and '--run' in argv:
+        if exc.code and argv[0] in ('backup', 'prune') and '--run' in argv:
             write_status('refused', EXIT_REFUSED, 'the command line was refused: ' + ' '.join(argv[1:]),
-                         now_ast().strftime(TEXT_TIME), '')
+                         now_ast().strftime(TEXT_TIME), target_in_argv(argv),
+                         name=STATUS_NAME if argv[0] == 'backup' else PRUNE_STATUS_NAME, command=argv[0])
         raise
     handlers = {'backup': run_backup_with_status, 'verify': run_verify, 'restore-check': run_restore_check,
-                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune, 'status': run_status}
+                'restore': run_restore, 'clean-partial': run_clean_partial, 'prune': run_prune_with_status,
+                'status': run_status}
     try:
         return handlers[args.command](args)
     except Refused as exc:

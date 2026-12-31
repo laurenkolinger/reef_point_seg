@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-31 07:28 AST - Prune never leaves a project without a verified copy (LO)
+- **Removal is coverage-safe (`scripts/independent_backup.py`, `decide_prune`, `BackupInfo`).** A backup outside the keep rule is removed only when, for every project and store it holds, a newer kept backup that verifies holds it too. Rationale: the rule took the four-project backup `20261231-060417` as December's monthly copy and would have removed the only whole backup `20261231-063657` after 14 nights.
+- **The monthly copy is chosen among full-scope backups only (`keep_by_rule`).** `BACKUP.json` records `scope` (`all` or `selected`) and `selected_projects`; a backup made before that counts as full when it holds every project and store of every other such backup (`infer_legacy_full`).
+- **Prune writes a status (`run_prune_with_status`, `independent_backup_prune_status.json`)** beside the backup status, with the same fields.
+- **Status details.** `last_good_backup` names only a backup that verifies (each new backup is verified right after it is written); a refused command line keeps the target and the last good backup; `status` says when a status file is damaged; the stale message names the unfinished folder; a run never replaces another live run's `running` status; command-line options are never abbreviated.
+- **Verification.** `scripts/tests/test_independent_backup.py` 216 checks, among them the 16-backup fixture of the fourth check and a property test over 300 random sequences of up to 60 nights; the new ones written first and seen failing (12).
+
 ## 2026-12-31 07:11 AST - The backup status is a declared location and says when a run stopped (LO)
 - **The status file is a declared location (`module.yaml`, `locations.independent_backup_status`, kind state; `scripts/independent_backup.py`, `locate`, `state_dir`).** `independent_backup_status.json` sits in `/home/bizon/.local/state/vicarius/reef_point_seg` by default, resolved through the locations library like the backup folder. Rationale: the folder was undeclared and not named by the module id.
 - **A stopped run is marked stale (`stale_reason`, `mark_stale`, command `status`).** A `running` status carries `stale_after`, 6 hours on; `status` and the next run mark it `stale` when its process is gone or that time has passed. A rejected command line of a real run writes `refused`.
