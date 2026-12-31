@@ -66,6 +66,7 @@ import _export_release as R  # noqa: E402
 import check_project_integrity as CPI  # noqa: E402
 import run_snapshots_home as RSH  # noqa: E402
 from _reefreview import negatives as NEG  # noqa: E402
+from _superseded import SUPERSEDED_DIR_NAME  # noqa: E402
 
 KEEP, EXCLUDE, RELABEL, NEGATIVE = 'keep', 'exclude', 'relabel', 'record_as_negative'
 ACTIONS = (KEEP, EXCLUDE, RELABEL, NEGATIVE)
@@ -80,6 +81,7 @@ KINDS = {
     'conflict': ((KEEP, EXCLUDE, NEGATIVE), 'label'),
     'pending_mask': ((KEEP, EXCLUDE), 'image'),
     'edited_after_export': ((KEEP, EXCLUDE), 'image'),
+    'left_release': ((KEEP, EXCLUDE), 'image'),
     'test_project_in_set': ((KEEP, EXCLUDE), 'image'),
 }
 KIND_ORDER = list(KINDS)
@@ -203,6 +205,13 @@ class Source:
             return dict(self.view.names)
         return R.names_on_disk(self.view.root)
 
+    @property
+    def withdrawn(self):
+        """{image name: (label file, picture, stamp)} of the frames an export took out of this project's release."""
+        if not hasattr(self, '_withdrawn'):
+            self._withdrawn = withdrawn_frames(self)
+        return self._withdrawn
+
     def label_path(self, lbl):
         return os.path.join(self.view.label_dir, lbl)
 
@@ -215,6 +224,37 @@ class Source:
             if i == cid:
                 return code
         return f'#{cid}'
+
+
+def withdrawn_frames(src):
+    """{image name: (label file, picture, stamp)} of a project's frames an
+    export took out of the release: not in the release now, their saved
+    record kept and not scrapped, their picture on disk, and their last
+    released label file set aside by the export under
+    <export folder>/_superseded/<stamp>/all_labels/ (the newest stamp wins)."""
+    holding = os.path.join(src.folder, SUPERSEDED_DIR_NAME)
+    if src.kind != 'project' or src.view is None or not os.path.isdir(holding):
+        return {}
+    released = set(src.names)
+    waiting = {stem: key for stem, (key, seg) in src.segs.items()
+               if os.path.basename(key) not in released and not seg.get('scrapped')}
+    out = {}
+    for stamp in sorted(os.listdir(holding), reverse=True):
+        labels_dir = os.path.join(holding, stamp, 'all_labels')
+        if not waiting or not os.path.isdir(labels_dir) or os.path.islink(labels_dir):
+            continue
+        for stem, key in sorted(waiting.items()):
+            label = os.path.join(labels_dir, stem + '.txt')
+            if not os.path.isfile(label):
+                continue
+            name = os.path.basename(key)
+            kept_link = os.path.join(holding, stamp, 'all_images', name)
+            picture = os.path.realpath(kept_link) if os.path.lexists(kept_link) else \
+                src.segs[stem][1].get('image_path_abs') or ''
+            if picture and os.path.isfile(picture):
+                out[name] = (label, picture, stamp)
+            del waiting[stem]
+    return out
 
 
 def _read_class_map(*folders):
@@ -612,6 +652,21 @@ def frame_rows(src, name, lines, seg):
     return rows
 
 
+def left_release_row(src, name, label, seg):
+    """The row for a frame an export took out of the release with its question open."""
+    lines = read_lines(label)
+    status = NEG.export_status(seg, src.labels)
+    held = _plural(len(lines), 'outline') if lines else 'no outline, an empty label file'
+    now = NEG.REASON_SHORT.get(status, f"reading {status.replace('_', ' ')}")
+    evidence = (f"{name} left the release: an export took it out and set its last released label file aside as "
+                f"{os.path.relpath(label, src.folder)} ({held}, sha256 {_sha_file(label)[:16]}); its saved record "
+                f"is a frame {now}; {_answers(seg, src.labels)}.")
+    return make_row(src, 'left_release', name, '', evidence, EXCLUDE,
+                    f"{NEG.REASON_TEXT.get(status, 'Its saved record no longer exports as it was released.')} Settle "
+                    "it in Edit Masks and export again, or keep it to carry its last released label file into "
+                    "this release knowingly.")
+
+
 def set_member_rows(src, name, manifest):
     """The row for a set image whose outlines come from a project named as a test, or none."""
     stem = os.path.splitext(name)[0]
@@ -661,6 +716,10 @@ def source_records(src, index, findings):
         if seg is not None:
             rows += frame_rows(src, name, lines, seg)
         rows += set_member_rows(src, name, manifest)
+    for name, (label, _picture, _stamp) in sorted(src.withdrawn.items()):
+        seg = src.segs[os.path.splitext(name)[0]][1]
+        rows.append(left_release_row(src, name, label, seg))
+        rows += label_rows(src, name, read_lines(label), seg)
     return rows
 
 
@@ -1065,6 +1124,21 @@ def _write_data_yaml(folder, class_map, final):
         fh.write('\n'.join(lines) + '\n')
 
 
+def _frames_to_build(src, image_rows, excluded):
+    """[(image, label file name, label path, picture)] a release reads: every
+    released image, then each frame an export took out that a decision keeps
+    (its last released label file); one excluded is recorded in excluded."""
+    frames = [(name, lbl, src.label_path(lbl), os.path.realpath(src.image_path(name)))
+              for name, lbl in sorted(src.names.items())]
+    for name, (label, picture, _stamp) in sorted(src.withdrawn.items()):
+        decided = [r for r in image_rows.get(name, []) if r['kind'] == 'left_release']
+        if decided and decided[0]['decision'] == KEEP:
+            frames.append((name, os.path.splitext(name)[0] + '.txt', label, picture))
+        elif decided:
+            excluded[name] = _why(decided[0])
+    return frames
+
+
 def build_release(src, rows, data, out):
     """Write the new release into a temporary folder beside out, then rename it to out.
 
@@ -1081,8 +1155,7 @@ def build_release(src, rows, data, out):
         os.mkdir(os.path.join(tmp, 'all_images'))
         os.mkdir(os.path.join(tmp, 'all_labels'))
         names, excluded, counts = {}, {}, Counter()
-        for name, lbl in sorted(src.names.items()):
-            path = src.label_path(lbl)
+        for name, lbl, path, picture in _frames_to_build(src, image_rows, excluded):
             lines = read_lines(path) if os.path.isfile(path) else []
             new, why = decide_image(src, name, lines, image_rows.get(name, []), label_rows_, class_map)
             if why:
@@ -1090,7 +1163,7 @@ def build_release(src, rows, data, out):
                 continue
             counts['lines_dropped'] += len(lines) - len(new)
             counts['lines_relabelled'] += sum(1 for a, b in zip(lines, new) if a[0] != b[0])
-            os.symlink(os.path.realpath(src.image_path(name)), os.path.join(tmp, 'all_images', name))
+            os.symlink(picture, os.path.join(tmp, 'all_images', name))
             _write_label(os.path.join(tmp, 'all_labels', lbl), new)
             names[name] = lbl
         sha = hashlib.sha256(data).hexdigest()
