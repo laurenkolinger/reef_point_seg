@@ -600,6 +600,7 @@ SUITES=(
   "py tests/test_blackbox_openapi_drift.py"
   "py tests/test_clip_trees_keep_images.py"
   "py tests/test_run_snapshots_home.py"
+  "py tests/test_independent_backup.py"
   "py tools/tests/test_remove_test_events.py"
 )
 
