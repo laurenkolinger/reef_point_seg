@@ -1789,14 +1789,20 @@ def reload_segmentations():
     if not disk_seg:
         return jsonify({'error': 'no on-disk segmentation for this frame'}), 404
 
-    merged_count, expert_count = _merge_imported_review_fields(
-        seg.get('masks', []), disk_seg.get('masks', []))
+    # The merge and the revision after it are read under the store lock, so
+    # the page binds its next change to exactly the masks it is given.
+    with _store_write_lock:
+        merged_count, expert_count = _merge_imported_review_fields(
+            seg.get('masks', []), disk_seg.get('masks', []))
+        masks = seg.get('masks', [])
+        revision = frame_revision(filename)
 
     return jsonify({
         'ok': True,
         'merged': merged_count,
         'expert': expert_count,
-        'masks': seg.get('masks', []),
+        'masks': masks,
+        'revision': revision,
     })
 
 

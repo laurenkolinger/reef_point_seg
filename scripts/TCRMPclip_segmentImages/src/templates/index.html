@@ -222,6 +222,7 @@ body::after {
 .batch-info { font-size: 12px; color: var(--text-dim); font-family: 'Space Mono', monospace; }
 .status { font-size: 12px; color: var(--text-dim); font-family: 'Space Mono', monospace; }
 .status.flash { color: var(--success); }
+.status.conflict { color: var(--error); }
 
 /* Toolbar row */
 .toolbar-bar {
@@ -1188,6 +1189,158 @@ async function loadReviewBatch() {
 }
 
 // ══════════════════════════════════════════════
+// SAVE BINDING: an edit saves only to the frame on screen
+// ══════════════════════════════════════════════
+// The two headers every change to a frame carries: the identity of the
+// picture decoded for that frame, and the revision the frame was last shown
+// at. The server refuses a change whose two values are not the ones it holds
+// for the frame now, and says why in a sentence.
+const IMAGE_HEADER = 'X-Annotator-Image';
+const REVISION_HEADER = 'X-Annotator-Revision';
+
+// The last change sent to each frame (by file name), so the next change goes
+// out only after that one is answered and carries the revision it answered.
+const _frameSendChain = new Map();
+
+// Numbers each frame switch, so the answer of a switch overtaken by a later
+// one is dropped; true while a switch is loading the next frame's masks.
+let _frameLoadSeq = 0;
+let _frameLoading = false;
+
+// The picture decoded on screen, {filename, imageId}, or null while none is.
+let decodedPicture = null;
+
+// The URL of one frame's picture under the identity the server gave it. The
+// server serves the picture only while it still has that identity.
+function pictureUrl(filename, imageId) {
+  const url = `/images/${encodeURIComponent(filename)}`;
+  return imageId ? `${url}?image=${encodeURIComponent(imageId)}` : url;
+}
+
+// Start decoding a frame's picture into `img`. Once it is decoded, and only
+// if it is still the picture in `img`, it is recorded as the picture on
+// screen, bound to the loaded frame when the two agree, and painted.
+function loadPicture(filename, imageId) {
+  decodedPicture = null;
+  const pic = new Image();
+  pic.onload = () => {
+    if (img !== pic) return;
+    decodedPicture = {filename, imageId: imageId || ''};
+    bindDecodedPicture();
+    // Always start each new frame in full view. Enter zooms to the first
+    // pending mask so the user can review each in turn.
+    fitImage();
+    render();
+  };
+  pic.onerror = () => {
+    if (img !== pic) return;
+    setConflictStatus(`Reopen ${filename}: its picture did not load, so editing it stays off.`);
+  };
+  img = pic;
+  pic.src = pictureUrl(filename, imageId);
+}
+
+// Stamp the loaded frame with the picture decoded for it when the two agree,
+// so every change to that frame names this picture. True when bound.
+function bindDecodedPicture() {
+  const frame = currentData;
+  if (_frameLoading || !frame || !decodedPicture || !frame.image_id) return false;
+  if (decodedPicture.filename !== frame.filename || decodedPicture.imageId !== frame.image_id) return false;
+  frame.decodedImageId = decodedPicture.imageId;
+  return true;
+}
+
+// True when the picture decoded on screen is the loaded frame's own picture.
+function pictureOnScreenIsLoadedFrame() {
+  const frame = currentData;
+  return !!(frame && decodedPicture && frame.decodedImageId
+            && decodedPicture.filename === frame.filename
+            && decodedPicture.imageId === frame.decodedImageId);
+}
+
+// The frame whose masks are loaded, '' while none is.
+function loadedFrameName() {
+  return (currentData && currentData.filename) || '';
+}
+
+// True when `frame` (a currentData object taken before an await) is no
+// longer the loaded frame, so its answer changes nothing on the page. The
+// object is compared, not the name, so a reload of the same frame counts.
+function frameChanged(frame) {
+  return currentData !== frame;
+}
+
+// The loaded frame when an edit may go to it now, else null after saying
+// why: while a switch is loading the next frame's masks, or before the
+// loaded frame's own picture is on screen, an edit would act on the masks of
+// another frame or over a picture that is not this frame's.
+function editableFrame() {
+  if (_frameLoading) { setStatus('This frame is still loading. Try again in a moment.'); return null; }
+  if (!currentData) return null;
+  if (!pictureOnScreenIsLoadedFrame()) {
+    setStatus("This frame's picture is still loading. Try again in a moment.");
+    return null;
+  }
+  return currentData;
+}
+
+// The binding headers for a change to `frame`: empty when either value is
+// unknown, so the server refuses the change rather than guess.
+function frameBindingHeaders(frame) {
+  if (!frame || !frame.decodedImageId || !frame.revision) return {};
+  return {[IMAGE_HEADER]: frame.decodedImageId, [REVISION_HEADER]: frame.revision};
+}
+
+// Keep the revision an answer gives for `frame`, so its next change is bound
+// to the state the page now shows.
+function takeFrameRevision(frame, res) {
+  const headers = res && res.headers;
+  const revision = headers && typeof headers.get === 'function' ? headers.get(REVISION_HEADER) : null;
+  if (frame && revision) frame.revision = revision;
+}
+
+// Send one change to `frame` once every change sent to that frame before it
+// has been answered, so two quick changes never carry the same revision.
+// `send(headers)` starts the fetch and returns its promise. Rejects as the
+// fetch does.
+function sendInTurn(frame, send) {
+  const key = (frame && frame.filename) || '';
+  const before = _frameSendChain.get(key) || Promise.resolve();
+  const sent = before.then(() => send(frameBindingHeaders(frame)))
+    .then(res => { takeFrameRevision(frame, res); return res; });
+  const answered = sent.then(() => {}, () => {});
+  _frameSendChain.set(key, answered);
+  answered.then(() => { if (_frameSendChain.get(key) === answered) _frameSendChain.delete(key); });
+  return sent;
+}
+
+// Send one change to `frame` at /api/image/<file>/<route>, bound and in turn.
+// Resolves to {res, data}, `data` being the answer's JSON or {} when it has
+// none. Rejects as fetch does.
+async function frameRequest(frame, route, body, method) {
+  const url = `/api/image/${encodeURIComponent(frame.filename)}/${route}`;
+  const res = await sendInTurn(frame, headers => fetch(url, {
+    method: method || 'POST',
+    headers: Object.assign({'Content-Type': 'application/json'}, headers),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+  let data = {};
+  try { data = await res.json(); } catch (e) { data = {}; }
+  return {res, data};
+}
+
+// True, after showing it on the status row to stay, when `data` is the
+// server's refusal of a change; `filename` is the frame the change was for,
+// named when another frame is open by the time the refusal arrives, so the
+// person knows which frame lost the change.
+function bindingRefused(data, filename) {
+  if (!data || !data.binding || !data.error) return false;
+  const elsewhere = filename && filename !== loadedFrameName();
+  setConflictStatus(elsewhere ? `Frame ${filename}: ${data.error}` : data.error);
+  return true;
+}
+
+// ══════════════════════════════════════════════
 // REVIEW — IMAGE SELECTION
 // ══════════════════════════════════════════════
 async function selectImage(idx) {
@@ -1197,23 +1350,36 @@ async function selectImage(idx) {
   // time is correctly excluded from the rolling average.
   _timerRecordPrev();
 
-  // Save current image masks before switching
-  if (currentData && currentIdx >= 0) await saveCurrentMasks();
+  // The frame being left is saved with its own binding; the save goes out
+  // beside the next frame's load, so a slow change never holds the switch.
+  if (currentData) saveCurrentMasks();
 
+  const seq = ++_frameLoadSeq;
   currentIdx = idx;
   const filename = images[idx].filename;
-
-  const res = await fetch(`/api/image/${encodeURIComponent(filename)}`);
-  currentData = await res.json();
-
-  img = new Image();
-  img.onload = () => {
-    // Always start each new frame in full view. Enter zooms to the first
-    // pending mask so the user can review each in turn.
-    fitImage();
-    render();
-  };
-  img.src = `/images/${encodeURIComponent(filename)}`;
+  _frameLoading = true;
+  let data;
+  try {
+    // Every change already sent to this frame is answered first, so the
+    // masks and revision read now include them (a reopen of the same frame).
+    await (_frameSendChain.get(filename) || Promise.resolve());
+    const res = await fetch(`/api/image/${encodeURIComponent(filename)}`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    data = await res.json();
+  } catch (e) {
+    if (seq !== _frameLoadSeq) return;
+    _frameLoading = false;
+    currentData = null; img = null; decodedPicture = null;
+    setConflictStatus(`Reopen ${filename}: it did not load (${e.message || e}), so editing it stays off.`);
+    renderMaskList(); render();
+    return;
+  }
+  // A later switch is loading another frame: this answer changes nothing.
+  if (seq !== _frameLoadSeq) return;
+  data.filename = filename;
+  currentData = data;
+  _frameLoading = false;
+  loadPicture(filename, data.image_id);
 
   selectedMask = -1;
   interactionMode = 'select';
@@ -1238,17 +1404,20 @@ function prevImage() { if (currentIdx > 0) selectImage(currentIdx - 1); }
 function nextImage() { if (currentIdx < images.length - 1) selectImage(currentIdx + 1); }
 
 async function saveCurrentMasks() {
-  if (!currentData || currentIdx < 0) return;
-  const filename = images[currentIdx].filename;
+  // A frame whose own picture never reached the screen was never edited, so
+  // it sends nothing.
+  const frame = currentData;
+  if (!frame || !frame.filename || !frame.decodedImageId) return;
   const updates = {};
-  for (const m of currentData.masks) {
+  for (const m of frame.masks) {
     updates[String(m.id)] = m.status;
   }
-  await fetch(`/api/image/${encodeURIComponent(filename)}/masks`, {
-    method: 'PUT',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ updates }),
-  });
+  try {
+    const {data} = await frameRequest(frame, 'masks', { updates }, 'PUT');
+    bindingRefused(data, frame.filename);
+  } catch (e) {
+    setConflictStatus(`Reopen ${frame.filename} and check its masks: its save did not reach the app (${e.message || e}).`);
+  }
 }
 
 // Persist JUST the status for a single mask, right now. Used by
@@ -1256,15 +1425,17 @@ async function saveCurrentMasks() {
 // stays in sync — otherwise Add/Refine would still clip against a
 // just-rejected mask because the backend hadn't seen the status change
 // yet (saveCurrentMasks only runs on frame change).
-async function persistMaskStatus(maskId, status) {
-  if (currentIdx < 0 || !images[currentIdx]) return;
-  const filename = images[currentIdx].filename;
+async function persistMaskStatus(maskId, status, previous) {
+  const frame = currentData;
+  if (!frame || !frame.filename) return;
   try {
-    await fetch(`/api/image/${encodeURIComponent(filename)}/masks`, {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ updates: { [String(maskId)]: status } }),
-    });
+    const {data} = await frameRequest(frame, 'masks', { updates: { [String(maskId)]: status } }, 'PUT');
+    if (bindingRefused(data, frame.filename) && previous !== undefined) {
+      // The status was not saved: the mask shows what the app still holds.
+      const m = frame.masks.find(mm => mm.id === maskId);
+      if (m && m.status === status) m.status = previous;
+      if (!frameChanged(frame)) { renderMaskList(); render(); }
+    }
   } catch (e) {
     // Non-fatal: next frame-change save will catch up.
     console.warn('persistMaskStatus failed', e);
@@ -1609,14 +1780,16 @@ function selectMaskFromList(i, event) {
 // recovered. Persists each status so Add/Refine stop clipping against them.
 async function deleteCheckedMasks() {
   if (!currentData || currentIdx < 0) return;
+  if (checkedMaskIds.size >= 1 && !editableFrame()) return;
   if (checkedMaskIds.size < 1) { setStatus('No masks selected (Ctrl+click rows)'); return; }
   const ids = Array.from(checkedMaskIds);
   let n = 0;
   for (const id of ids) {
     const m = currentData.masks.find(mm => mm.id === id);
     if (!m || m.status === 'rejected') continue;
+    const before = m.status;
     m.status = 'rejected';
-    persistMaskStatus(m.id, 'rejected');
+    persistMaskStatus(m.id, 'rejected', before);
     n++;
   }
   // If the single selected mask was in the deleted set, drop the selection.
@@ -1740,6 +1913,7 @@ function acceptMask() {
     advanceToNextOrFrame();
     return;
   }
+  if (!editableFrame()) return;
   const m = currentData.masks[selectedMask];
   // If no species assigned yet, show popup first
   if (!m.species) {
@@ -1747,9 +1921,10 @@ function acceptMask() {
     showCatPopup();
     return;
   }
+  const before = m.status;
   m.status = 'accepted';
-  persistMaskStatus(m.id, 'accepted');
-  flashMode('\u2713 ' + m.label);
+  persistMaskStatus(m.id, 'accepted', before);
+  flashMode('✓ ' + m.label);
   // In sticky Add mode, after acceptance snap back to Add so the next click
   // creates a new mask. Otherwise follow the normal auto-advance (or stay
   // put when auto-advance is off).
@@ -1768,13 +1943,14 @@ function acceptMask() {
 }
 
 function rejectMask() {
-  if (selectedMask < 0 || !currentData) return;
+  if (selectedMask < 0 || !editableFrame()) return;
   const m = currentData.masks[selectedMask];
+  const before = m.status;
   m.status = 'rejected';
   // Persist right away so the next Add/Refine request sees this mask as
   // rejected and stops clipping against it.
-  persistMaskStatus(m.id, 'rejected');
-  flashMode('\u2717 ' + m.label);
+  persistMaskStatus(m.id, 'rejected', before);
+  flashMode('✗ ' + m.label);
   if (stickyAddMode) {
     selectedMask = -1;
     setInteractionMode('add');
@@ -1789,12 +1965,19 @@ function rejectMask() {
 }
 
 async function acceptAllMasks() {
-  if (!currentData || currentIdx < 0) return;
-  const filename = images[currentIdx].filename;
-  const res = await fetch(`/api/image/${encodeURIComponent(filename)}/accept_all`, { method: 'POST' });
-  const data = await res.json();
+  const frame = editableFrame();
+  if (!frame) return;
+  const filename = frame.filename;
+  let data;
+  try {
+    ({data} = await frameRequest(frame, 'accept_all'));
+  } catch (e) {
+    if (!frameChanged(frame)) setStatus('Accept all error: ' + e.message);
+    return;
+  }
+  if (bindingRefused(data, filename) || frameChanged(frame)) return;
   if (data.ok) {
-    for (const m of currentData.masks) {
+    for (const m of frame.masks) {
       if (m.status === 'pending') m.status = 'accepted';
     }
     setStatus(`${data.accepted} masks accepted`);
@@ -1826,25 +2009,26 @@ function applyAffected(affected) {
 }
 
 async function doRefine(clickX, clickY, clickLabel) {
-  if (selectedMask < 0 || !currentData || refineInFlight) return;
-  const mask = currentData.masks[selectedMask];
-  const filename = images[currentIdx].filename;
+  if (selectedMask < 0 || refineInFlight) return;
+  const frame = editableFrame();
+  if (!frame) return;
+  const mask = frame.masks[selectedMask];
+  const filename = frame.filename;
 
   refineInFlight = true;
   setStatus(clickLabel === 1 ? 'Adding...' : 'Removing...');
 
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/refine`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        mask_id: mask.id,
-        click_x: clickX, click_y: clickY,
-        click_label: clickLabel,
-      }),
+    const {data} = await frameRequest(frame, 'refine', {
+      mask_id: mask.id,
+      click_x: clickX, click_y: clickY,
+      click_label: clickLabel,
     });
-    const data = await res.json();
-    if (data.ok && data.mask) {
+    if (bindingRefused(data, filename)) {
+      // nothing changed: the line says what to redo
+    } else if (frameChanged(frame)) {
+      // another frame is open: this answer changes nothing on screen
+    } else if (data.ok && data.mask) {
       // Update mask in place
       Object.assign(mask, data.mask);
       setStatus(clickLabel === 1 ? 'Region added' : 'Region removed');
@@ -1853,7 +2037,7 @@ async function doRefine(clickX, clickY, clickLabel) {
       setStatus('Refinement failed: ' + (data.error || ''));
     }
   } catch (e) {
-    setStatus('Refinement error');
+    if (!frameChanged(frame)) setStatus('Refinement error');
   }
   refineInFlight = false;
 }
@@ -1862,18 +2046,16 @@ async function doRefine(clickX, clickY, clickLabel) {
 // BOX REDRAW
 // ══════════════════════════════════════════════
 async function doBoxRedraw(imgBox) {
-  if (selectedMask < 0 || !currentData) return;
-  const mask = currentData.masks[selectedMask];
-  const filename = images[currentIdx].filename;
+  if (selectedMask < 0) return;
+  const frame = editableFrame();
+  if (!frame) return;
+  const mask = frame.masks[selectedMask];
+  const filename = frame.filename;
 
   setStatus('Redrawing from box...');
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/rebox`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ mask_id: mask.id, box: imgBox }),
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'rebox', { mask_id: mask.id, box: imgBox });
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -1883,7 +2065,7 @@ async function doBoxRedraw(imgBox) {
       setStatus('Box redraw failed: ' + (data.error || ''));
     }
   } catch (e) {
-    setStatus('Box redraw error');
+    if (!frameChanged(frame)) setStatus('Box redraw error');
   }
 }
 
@@ -1893,10 +2075,11 @@ async function doBoxRedraw(imgBox) {
 // Merge every mask in checkedMaskIds into the first one (lowest id), using
 // the existing pairwise /merge endpoint. Fails fast if any step errors.
 async function mergeCheckedMasks() {
-  if (!currentData || currentIdx < 0) return;
-  if (checkedMaskIds.size < 2) { setStatus('Check at least 2 masks first'); return; }
+  if (checkedMaskIds.size < 2 && currentData) { setStatus('Check at least 2 masks first'); return; }
+  const frame = editableFrame();
+  if (!frame) return;
 
-  const filename = images[currentIdx].filename;
+  const filename = frame.filename;
   // Anchor = lowest id in the selection (arbitrary but deterministic).
   const ids = Array.from(checkedMaskIds).sort((a, b) => a - b);
   let anchorId = ids[0];
@@ -1905,24 +2088,21 @@ async function mergeCheckedMasks() {
   setStatus(`Merging ${ids.length} masks...`);
   for (const otherId of toMerge) {
     try {
-      const res = await fetch(`/api/image/${encodeURIComponent(filename)}/merge`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ mask_id_a: anchorId, mask_id_b: otherId }),
-      });
-      const data = await res.json();
+      const {data} = await frameRequest(frame, 'merge', { mask_id_a: anchorId, mask_id_b: otherId });
+      if (bindingRefused(data, filename) || frameChanged(frame)) return;
       if (!data.ok) {
-        setStatus(`Merge stopped: ${data.error || 'unknown'} (some merges may have landed)`);
+        setStatus(`Merge stopped: ${data.error || 'unknown'} (merges before this one were saved)`);
         break;
       }
       // Replace the anchor mask with the merged result locally.
-      const anchorIdx = currentData.masks.findIndex(m => m.id === anchorId);
-      if (anchorIdx >= 0) Object.assign(currentData.masks[anchorIdx], data.mask);
+      const anchorIdx = frame.masks.findIndex(m => m.id === anchorId);
+      if (anchorIdx >= 0) Object.assign(frame.masks[anchorIdx], data.mask);
       // Drop the removed mask locally.
-      currentData.masks = currentData.masks.filter(m => m.id !== data.removed_id);
+      frame.masks = frame.masks.filter(m => m.id !== data.removed_id);
       // The backend may have assigned a new id to the merged mask — follow it.
       anchorId = data.mask.id;
     } catch (e) {
+      if (frameChanged(frame)) return;
       setStatus('Merge error: ' + e.message);
       break;
     }
@@ -1930,7 +2110,7 @@ async function mergeCheckedMasks() {
 
   // Leave only the surviving anchor checked, select it for immediate review.
   checkedMaskIds = new Set([anchorId]);
-  const newIdx = currentData.masks.findIndex(m => m.id === anchorId);
+  const newIdx = frame.masks.findIndex(m => m.id === anchorId);
   if (newIdx >= 0) {
     selectedMask = newIdx;
     if (interactionMode !== 'refine') setInteractionMode('refine');
@@ -1941,23 +2121,20 @@ async function mergeCheckedMasks() {
 }
 
 async function doMerge(idxA, idxB) {
-  if (!currentData) return;
-  const maskA = currentData.masks[idxA];
-  const maskB = currentData.masks[idxB];
-  const filename = images[currentIdx].filename;
+  const frame = editableFrame();
+  if (!frame) return;
+  const maskA = frame.masks[idxA];
+  const maskB = frame.masks[idxB];
+  const filename = frame.filename;
 
   setStatus('Merging...');
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/merge`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ mask_id_a: maskA.id, mask_id_b: maskB.id }),
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'merge', { mask_id_a: maskA.id, mask_id_b: maskB.id });
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok) {
       Object.assign(maskA, data.mask);
-      currentData.masks = currentData.masks.filter(m => m.id !== data.removed_id);
-      selectedMask = currentData.masks.indexOf(maskA);
+      frame.masks = frame.masks.filter(m => m.id !== data.removed_id);
+      selectedMask = frame.masks.indexOf(maskA);
       setStatus('Masks merged');
       interactionMode = 'select'; mergeFirstId = -1;
       updateModeButtons();
@@ -1966,7 +2143,7 @@ async function doMerge(idxA, idxB) {
       setStatus('Merge failed: ' + (data.error || ''));
     }
   } catch (e) {
-    setStatus('Merge error');
+    if (!frameChanged(frame)) setStatus('Merge error');
   }
 }
 
@@ -1975,23 +2152,21 @@ async function doMerge(idxA, idxB) {
 // overlapping same-species masks; this unions them back so a colony split
 // across two clicks becomes a single mask. Server returns the rebuilt list.
 async function mergeSameId() {
-  if (!currentData || currentIdx < 0) return;
-  const filename = images[currentIdx].filename;
+  const frame = editableFrame();
+  if (!frame) return;
+  const filename = frame.filename;
   setStatus('Merging overlapping same-ID masks...');
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/merge_same_id`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'merge_same_id');
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok) {
       // Preserve the selected mask's identity across the rebuild if possible.
-      const selId = (selectedMask >= 0 && currentData.masks[selectedMask])
-        ? currentData.masks[selectedMask].id : null;
-      currentData.masks = data.masks || [];
+      const selId = (selectedMask >= 0 && frame.masks[selectedMask])
+        ? frame.masks[selectedMask].id : null;
+      frame.masks = data.masks || [];
       checkedMaskIds = new Set();
       selectedMask = selId != null
-        ? currentData.masks.findIndex(m => m.id === selId) : -1;
+        ? frame.masks.findIndex(m => m.id === selId) : -1;
       const refused = (data.refused || []).length;
       let msg = data.merged > 0
         ? `Merged ${data.merged} overlapping same-ID mask${data.merged === 1 ? '' : 's'}`
@@ -2005,7 +2180,7 @@ async function mergeSameId() {
       setStatus('Merge same-ID failed: ' + (data.error || ''));
     }
   } catch (e) {
-    setStatus('Merge same-ID error: ' + e.message);
+    if (!frameChanged(frame)) setStatus('Merge same-ID error: ' + e.message);
   }
 }
 
@@ -2034,6 +2209,7 @@ async function reloadSegmentations() {
       const selId = (selectedMask >= 0 && currentData.masks[selectedMask])
         ? currentData.masks[selectedMask].id : null;
       currentData.masks = data.masks || currentData.masks;
+      if (data.revision) currentData.revision = data.revision;
       selectedMask = selId != null
         ? currentData.masks.findIndex(m => m.id === selId) : -1;
       setStatus(data.merged > 0
@@ -2080,35 +2256,35 @@ document.getElementById('scan-threshold').addEventListener('input', function() {
 document.getElementById('scan-threshold').addEventListener('change', function() { this.blur(); });
 
 async function doExemplarScan(mode) {
-  if (!currentData || currentIdx < 0) return;
-  if (mode === 'this' && selectedMask < 0) { setStatus('Select a mask first'); return; }
+  if (mode === 'this' && selectedMask < 0 && currentData) { setStatus('Select a mask first'); return; }
+  const frame = editableFrame();
+  if (!frame) return;
 
-  const filename = images[currentIdx].filename;
+  const filename = frame.filename;
   const threshold = getScanThreshold();
 
   const body = { mode: mode, threshold: threshold };
   if (mode === 'this') {
-    body.mask_id = currentData.masks[selectedMask].id;
+    body.mask_id = frame.masks[selectedMask].id;
   }
 
-  const label = mode === 'all' ? 'Scanning all species' : `Scanning ${currentData.masks[selectedMask].species}`;
+  const label = mode === 'all' ? 'Scanning all species' : `Scanning ${frame.masks[selectedMask].species}`;
   setStatus(`${label} (threshold ${threshold})...`);
 
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/exemplar`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'exemplar', body);
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok) {
       if (data.count > 0) {
         // For 'all' mode, masks already added server-side; reload image data
         if (mode === 'all') {
           const imgRes = await fetch(`/api/image/${encodeURIComponent(filename)}`);
-          currentData = await imgRes.json();
+          const fresh = await imgRes.json();
+          if (frameChanged(frame)) return;
+          frame.masks = fresh.masks || [];
+          if (fresh.revision) frame.revision = fresh.revision;
         } else {
-          currentData.masks.push(...data.new_masks);
+          frame.masks.push(...data.new_masks);
         }
         const species = data.species_scanned ? ` (${data.species_scanned.join(', ')})` : '';
         setStatus(`Found ${data.count} candidates${species}`);
@@ -2120,7 +2296,7 @@ async function doExemplarScan(mode) {
       setStatus('Scan failed: ' + (data.error || ''));
     }
   } catch (e) {
-    setStatus('Scan error: ' + e.message);
+    if (!frameChanged(frame)) setStatus('Scan error: ' + e.message);
   }
 }
 
@@ -2179,8 +2355,9 @@ function nextAddLabel() {
 let pendingAddClick = null; // {imgX, imgY, label}
 
 async function addMaskAt(imgX, imgY) {
-  if (!currentData || currentIdx < 0) return;
-  const filename = images[currentIdx].filename;
+  const frame = editableFrame();
+  if (!frame) return;
+  const filename = frame.filename;
   const label = nextAddLabel();
 
   // If a target-label number is currently held, pre-assign species+category
@@ -2197,26 +2374,22 @@ async function addMaskAt(imgX, imgY) {
   setStatus(`Segmenting ${label}${species ? ' as ' + species : ''}...`);
 
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/add`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        click_x: imgX, click_y: imgY,
-        label: label, species: species, category: category,
-      }),
+    const {data} = await frameRequest(frame, 'add', {
+      click_x: imgX, click_y: imgY,
+      label: label, species: species, category: category,
     });
-    const data = await res.json();
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok && data.mask) {
       // If we pre-assigned, hydrate the returned mask so the list shows it.
       if (species && !data.mask.species) data.mask.species = species;
       if (category && !data.mask.category) data.mask.category = category;
       if (name && !data.mask.name) data.mask.name = name;
-      currentData.masks.push(data.mask);
-      selectedMask = currentData.masks.length - 1;
+      frame.masks.push(data.mask);
+      selectedMask = frame.masks.length - 1;
       // Merge in any neighbor updates (edited-wins trimmed their RLEs).
       applyAffected(data.affected);
       // Re-find the new mask after applyAffected potentially reordered.
-      const newIdx = currentData.masks.findIndex(m => m.id === data.mask.id);
+      const newIdx = frame.masks.findIndex(m => m.id === data.mask.id);
       if (newIdx >= 0) selectedMask = newIdx;
       // Straight into refine mode for immediate touch-up (user request).
       setInteractionMode('refine');
@@ -2227,7 +2400,7 @@ async function addMaskAt(imgX, imgY) {
       setStatus('Add failed: ' + (data.error || 'no mask'));
     }
   } catch (e) {
-    setStatus('Add error: ' + e.message);
+    if (!frameChanged(frame)) setStatus('Add error: ' + e.message);
   }
 }
 
@@ -2272,8 +2445,9 @@ function assignNewMaskSpecies(species) {
   mask.category = 'Coral';
   mask.name = species;
   hideCatPopup();
+  const before = mask.status;
   mask.status = 'accepted';
-  persistMaskStatus(mask.id, 'accepted');
+  persistMaskStatus(mask.id, 'accepted', before);
   flashMode('\u2713 ' + mask.label + ' ' + species);
   if (stickyAddMode) {
     selectedMask = -1;
@@ -2295,8 +2469,9 @@ function assignNewMaskCategory(category) {
   mask.species = catCodes[category] || category.toUpperCase().slice(0, 4);
   mask.category = category;
   hideCatPopup();
+  const before = mask.status;
   mask.status = 'accepted';
-  persistMaskStatus(mask.id, 'accepted');
+  persistMaskStatus(mask.id, 'accepted', before);
   flashMode('\u2713 ' + mask.label + ' ' + (mask.species || ''));
   if (stickyAddMode) {
     selectedMask = -1;
@@ -2559,21 +2734,19 @@ canvas.addEventListener('wheel', e => {
 // UNDO / RESET
 // ══════════════════════════════════════════════
 async function undoRefine() {
-  if (selectedMask < 0 || !currentData) return;
-  const mask = currentData.masks[selectedMask];
+  if (selectedMask < 0) return;
+  const frame = editableFrame();
+  if (!frame) return;
+  const mask = frame.masks[selectedMask];
   if (!mask.refinement_clicks || mask.refinement_clicks.length === 0) {
     setStatus('Nothing to undo');
     return;
   }
-  const filename = images[currentIdx].filename;
+  const filename = frame.filename;
   setStatus('Undoing...');
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/undo_refine`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ mask_id: mask.id }),
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'undo_refine', { mask_id: mask.id });
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       setStatus(`Undo (${data.remaining_undos} edits left)`);
@@ -2581,21 +2754,19 @@ async function undoRefine() {
     } else {
       setStatus('Undo failed: ' + (data.error || ''));
     }
-  } catch (e) { setStatus('Undo error'); }
+  } catch (e) { if (!frameChanged(frame)) setStatus('Undo error'); }
 }
 
 async function resetMask() {
-  if (selectedMask < 0 || !currentData) return;
-  const mask = currentData.masks[selectedMask];
-  const filename = images[currentIdx].filename;
+  if (selectedMask < 0) return;
+  const frame = editableFrame();
+  if (!frame) return;
+  const mask = frame.masks[selectedMask];
+  const filename = frame.filename;
   setStatus('Resetting to original...');
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/reset_mask`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ mask_id: mask.id }),
-    });
-    const data = await res.json();
+    const {data} = await frameRequest(frame, 'reset_mask', { mask_id: mask.id });
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       flashMode('RESET');
@@ -2603,7 +2774,7 @@ async function resetMask() {
     } else {
       setStatus('Reset failed: ' + (data.error || ''));
     }
-  } catch (e) { setStatus('Reset error'); }
+  } catch (e) { if (!frameChanged(frame)) setStatus('Reset error'); }
 }
 
 // ══════════════════════════════════════════════
@@ -2928,21 +3099,19 @@ loadPrefs();
 // Scrap Frame — same API shape as step 4.
 // ══════════════════════════════════════════════
 async function submitDrawEdit(path) {
-  if (selectedMask < 0 || !currentData || currentIdx < 0) return;
-  const mask = currentData.masks[selectedMask];
-  const filename = images[currentIdx].filename;
+  if (selectedMask < 0) return;
+  const frame = editableFrame();
+  if (!frame) return;
+  const mask = frame.masks[selectedMask];
+  const filename = frame.filename;
 
   setStatus(`Applying draw edit (${path.length} pts)...`);
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/draw_edit`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        mask_id: mask.id,
-        path: path.map(p => [p.x, p.y]),
-      }),
+    const {data} = await frameRequest(frame, 'draw_edit', {
+      mask_id: mask.id,
+      path: path.map(p => [p.x, p.y]),
     });
-    const data = await res.json();
+    if (bindingRefused(data, filename) || frameChanged(frame)) return;
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -2953,27 +3122,32 @@ async function submitDrawEdit(path) {
       setStatus('Draw edit failed: ' + (data.error || 'unknown'));
     }
   } catch (e) {
-    setStatus('Draw edit error: ' + e.message);
+    if (!frameChanged(frame)) setStatus('Draw edit error: ' + e.message);
   }
   render();
 }
 
 async function scrapFrame() {
-  if (currentIdx < 0 || !images[currentIdx]) return;
-  const filename = images[currentIdx].filename;
+  const frame = editableFrame();
+  if (!frame) return;
+  const filename = frame.filename;
   if (!confirm(`Scrap this frame?\n\n${filename}\n\nExcluded from review and export. Reversible via /unscrap.`)) return;
 
-  const res = await fetch(`/api/image/${encodeURIComponent(filename)}/scrap`, {method: 'POST'});
-  const data = await res.json();
+  const {res, data} = await frameRequest(frame, 'scrap');
+  if (bindingRefused(data, filename)) return;
   if (!res.ok) { alert('Scrap failed: ' + (data.error || res.status)); return; }
+  if (frameChanged(frame)) return;
 
   setStatus(`Scrapped ${filename} — ${data.remaining} frames remaining`);
-  images.splice(currentIdx, 1);
+  const at = images.findIndex(f => f.filename === filename);
+  if (at >= 0) images.splice(at, 1);
+  // The scrapped frame is gone: nothing of it is saved on the way out.
+  currentData = null;
   if (!images.length) {
     setStatus('No more frames to review.');
     return;
   }
-  const nextIdx = Math.min(currentIdx, images.length - 1);
+  const nextIdx = Math.min(at >= 0 ? at : currentIdx, images.length - 1);
   selectImage(nextIdx);
 }
 
@@ -3127,9 +3301,23 @@ let statusTimer = null;
 function setStatus(msg) {
   const el = document.getElementById('status-text');
   el.textContent = msg;
+  el.title = msg;
+  el.classList.remove('conflict');
   el.classList.add('flash');
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => { el.textContent = ''; el.classList.remove('flash'); }, 3000);
+}
+
+// A refused change, or a frame that did not load: shown in the error colour
+// with no timer, so it stays until the person acts. The next ordinary
+// setStatus replaces it.
+function setConflictStatus(msg) {
+  const el = document.getElementById('status-text');
+  clearTimeout(statusTimer);
+  el.textContent = msg;
+  el.title = msg;
+  el.classList.remove('flash');
+  el.classList.add('conflict');
 }
 
 // ══════════════════════════════════════════════

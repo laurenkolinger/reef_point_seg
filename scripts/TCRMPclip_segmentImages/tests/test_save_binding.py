@@ -14,7 +14,7 @@ Cases: the frame GET and the review batch give the binding; a bound save
 goes through and answers the next revision; a replayed save; a missing,
 malformed or hostile identity; another frame's picture; a label set change;
 two saves racing from one revision; the picture route refuses a picture
-whose identity moved; every frame write route is bound; the refusal
+whose identity moved; Reload IDs answers the revision after it; every frame write route is bound; the refusal
 sentences read without machinery words.
 
 Inputs: none (made-up frames in a temporary folder). Outputs: PASS/FAIL
@@ -191,6 +191,19 @@ def case_picture_route(c):
     check(stale.status_code == 409, f'and refused under an identity it no longer has ({stale.status_code})')
 
 
+def case_reload_answers_revision(c):
+    data = load(c, F1)
+    folder = os.path.join(A.session['export_dir'], 'segmentations', YEAR)
+    os.makedirs(folder, exist_ok=True)
+    A.save_segmentations(A.session['export_dir'], YEAR, A.session['segmentations_by_year'][YEAR])
+    r = c.post('/api/reload_segmentations', json={'filename': F1})
+    body = r.get_json() or {}
+    check(r.status_code == 200 and body.get('revision') == A.frame_revision(F1),
+          f"Reload IDs answers the frame's revision after it ({r.status_code} {body.get('revision')!r})")
+    nxt = put(c, F1, {'1': 'accepted'}, data['image_id'], body.get('revision'))
+    check(nxt.status_code == 200, f'and that revision saves the next change ({nxt.status_code})')
+
+
 def case_every_route_bound():
     for route in FRAME_WRITE_ROUTES:
         rule = '/api/image/<path:filename>/' + route
@@ -205,7 +218,7 @@ def main():
     A.app.config['TESTING'] = True
     case_every_route_bound()
     for case in (case_binding_given, case_bound_save, case_bad_bindings, case_label_set_moves_project,
-                 case_race, case_picture_route):
+                 case_race, case_picture_route, case_reload_answers_revision):
         tmp = tempfile.mkdtemp(prefix='si_binding_')
         print(case.__name__)
         try:
