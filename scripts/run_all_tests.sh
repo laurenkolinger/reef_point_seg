@@ -636,6 +636,9 @@ SUITES=(
   # Every questionable record gets a person's decision, and a decisions file
   # is applied to a new release only (2026-12-31, LO).
   "py tests/test_questionable_records.py"
+  # Thesis classes, images, splits and exclusions frozen in one file that a
+  # second read verifies (2026-12-31, LO).
+  "py tests/test_thesis_freeze.py"
   # Four suites the list check named on 2026-12-31: class 0 of two projects
   # stays two classes in a composite; a new project records the code that
   # made it; a refused label set change leaves every saved file as it was;
