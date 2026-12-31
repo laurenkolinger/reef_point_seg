@@ -26,6 +26,7 @@ _isolation.install()
 
 import hashlib
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -179,23 +180,45 @@ def the_preview_says_what_a_rebuild_would_do_and_writes_nothing():
                             "folder, not deleted."),
               f"the preview ends by saying the old set is moved aside, not deleted, and where: {note!r}")
         line = pv["left_out_lines"][0]
-        check("nobody recorded every label of the set as absent on the frame" in line
+        check("nobody recorded that every label of the set is absent" in line
               and "absent answer" not in line, f"the reason is said in plain words: {line!r}")
         check(pv.get("preview_warnings") == [], f"a rebuild that keeps a negative and drops no outline carries no warning: {pv.get('preview_warnings')!r}")
         unfinish(root, N[102])
         pz = preview_rebuild(root, "set_p")
         warn = (pz.get("preview_warnings") or [""])[0]
         check(warn.startswith("This rebuild keeps none of its 2 negatives"), f"keeping none is a warning: {warn!r}")
-        check("2 frames where nobody recorded every label of the set as absent on the frame" in warn,
+        check("2 images where nobody recorded that every label of the set is absent" in warn,
               f"which says why, with the count: {warn!r}")
-        check("training on the rebuilt set would then have no negative frames" in warn and warn.endswith("."),
+        check("training on the rebuilt set would then have no negatives" in warn and warn.endswith("."),
               f"and what it means for training: {warn!r}")
         zs = pz.get("preview_sentence") or ""
         check(zs.startswith("Nothing changes until Rebuild now is pressed") and "keeps 0" not in zs,
               f"the nothing-changes sentence follows it, without repeating the count: {zs!r}")
         check(view(d) == before, "and neither preview wrote anything")
+        _one_term([zs] + (pz.get("preview_warnings") or []) + (pz.get("account_lines") or [])
+                  + (pz.get("left_out_lines") or []), "the keeps-none preview")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+_OTHER_TERMS = re.compile(r"\b(frames?|pictures?)\b", re.IGNORECASE)
+
+
+def _one_term(texts, where):
+    """One term per thing: every line the rebuild shows says image, never frame or picture."""
+    bad = [t for t in texts if _OTHER_TERMS.search(t or "")]
+    check(not bad, f"{where} says image, never frame or picture: {bad}")
+
+
+def _feature_literals(js):
+    """Every quoted string in the page code of the set rebuild (from the rebuild
+    comment to the end of rebuildComposite) and in the row's two buttons."""
+    start = js.find("// Rebuild a set under its own name")
+    end = js.find("function renderComposites(", start)
+    row = js.find("var act3 = ")
+    row_end = js.find("act3.appendChild", row)
+    chunk = js[start:end] + js[row:row_end]
+    return re.findall(r"'([^'\\]*(?:\\.[^'\\]*)*)'", chunk)
 
 
 def every_reason_root():
@@ -246,7 +269,7 @@ def the_whole_account_matches_the_build():
         change_every_way(root)
         pv = preview_rebuild(root, "set_e")
         a = pv.get("account") or {}
-        want = {"pictures_before": 7, "pictures_after": 5,
+        want = {"images_before": 7, "images_after": 5,
                 "outlined_before": 4, "outlined_kept": 1, "outlined_added": 2,
                 "outlined_dropped": {"expert_beside_outline": 1, "pending": 1, "now_negative": 1},
                 "negatives_before": 3, "negatives_kept": 1, "negatives_added": 1,
@@ -254,29 +277,33 @@ def the_whole_account_matches_the_build():
         for k, v in want.items():
             check(a.get(k) == v, f"preview account {k} = {v}: {a.get(k)}")
         lines = pv.get("account_lines") or []
-        check(len(lines) == 3 and lines[0] == "Pictures in the set: 7 now, 5 after the rebuild.",
-              f"the account opens with the pictures now and after: {lines[:1]}")
-        check(lines[1].startswith("Outlined pictures: 1 kept, 3 dropped (") and lines[1].endswith(", 2 added.")
-              and "1 beside a mask waiting for an expert ID" in lines[1]
-              and "1 beside a mask not yet accepted or rejected" in lines[1]
+        check(len(lines) == 3 and lines[0] == "Images in the set: 7 now, 5 after the rebuild.",
+              f"the account opens with the images now and after: {lines[:1]}")
+        check(lines[1].startswith("Outlined images: 1 kept, 3 dropped (") and lines[1].endswith(", 2 added.")
+              and "1 beside a mask waiting for an expert ID: export again after the ID" in lines[1]
+              and "1 beside a mask not yet accepted or rejected: accept or reject it" in lines[1]
               and "1 now without an outline, so a negative" in lines[1],
-              f"then the outlined pictures kept, dropped with reasons, and added: {lines[1:2]}")
-        check(lines[2] == ("Negatives: 1 kept, 2 dropped (1 where nobody recorded every label of the set as absent "
-                           "on the frame, 1 now with an outline), 1 added."),
+              f"then the outlined images kept, dropped with each reason and the step that settles it, and added: {lines[1:2]}")
+        check(lines[2] == ("Negatives: 1 kept, 2 dropped (1 where nobody recorded that every label of the set is "
+                           "absent: open each and save it; 1 now with an outline), 1 added."),
               f"then the negatives: {lines[2:3]}")
         warns = pv.get("preview_warnings") or []
-        check(len(warns) == 1 and warns[0].startswith("This rebuild drops 3 outlined pictures: ")
-              and warns[0].endswith("."), f"dropping an outlined picture is a warning: {warns}")
+        check(len(warns) == 1 and warns[0].startswith("This rebuild drops 3 outlined images: ")
+              and warns[0].endswith("."), f"dropping an outlined image is a warning: {warns}")
+        _one_term(lines + warns + (pv.get("left_out_lines") or []) + [pv.get("preview_sentence") or ""],
+                  "the every-reason preview")
         res = rebuild_from_recipe(root, "set_e", "AL")
         built = meta(d)
+        _one_term((res.get("account_lines") or []) + [res.get("rebuild_sentence") or "", res.get("rebuild_done") or ""],
+                  "the every-reason result")
         check(res.get("account") == a, f"the build's account is the preview's: {res.get('account')}")
-        check(built["n_images"] == a["pictures_after"], f"the built set holds the pictures the preview said: {built['n_images']}")
+        check(built["n_images"] == a["images_after"], f"the built set holds the images the preview said: {built['n_images']}")
         check(len(built["negatives"]) == a["negatives_kept"] + a["negatives_added"],
               f"and the negatives: {built['negatives']}")
         check(res.get("account_lines") == lines, "and the result shows the same account")
         note = res.get("rebuild_sentence") or ""
-        check("it holds 5 pictures where it held 7" in note
-              and "1 of its 4 outlined pictures kept, 3 dropped and 2 added" in note
+        check("it holds 5 images where it held 7" in note
+              and "1 of its 4 outlined images kept, 3 dropped and 2 added" in note
               and "1 of its 3 negatives kept" in note, f"the result sentence names the same counts: {note!r}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -287,14 +314,14 @@ def the_warning_names_the_biggest_reasons():
     counts = {"unanswered": 1438, "pending": 46, "unlabelled": 3, "unsigned": 17, "conflicting": 260}
     w = _keeps_none_warning(1764, counts)
     check(w.startswith("This rebuild keeps none of its 1764 negatives"), f"the count first: {w!r}")
-    i1 = w.find("1438 frames where nobody recorded")
-    i2 = w.find("260 frames whose record disagrees with its masks")
-    i3 = w.find("46 frames with a mask not yet accepted or rejected")
+    i1 = w.find("1438 images where nobody recorded")
+    i2 = w.find("260 images whose record disagrees with its masks")
+    i3 = w.find("46 images with a mask not yet accepted or rejected")
     check(0 < i1 < i2 < i3, f"the three biggest reasons, largest first: {w!r}")
     check("17 " not in w and " 3 " not in w, f"and no more than three: {w!r}")
-    check(w.endswith("training on the rebuilt set would then have no negative frames."), f"ending on training: {w!r}")
+    check(w.endswith("training on the rebuilt set would then have no negatives."), f"ending on training: {w!r}")
     w1 = _keeps_none_warning(5, {"pending": 5})
-    check("5 frames with a mask not yet accepted or rejected" in w1, f"one reason reads whole: {w1!r}")
+    check("5 images with a mask not yet accepted or rejected" in w1, f"one reason reads whole: {w1!r}")
 
 
 def a_set_built_from_every_project_keeps_its_projects():
@@ -401,7 +428,7 @@ def the_route_and_the_page():
         i = js.find("Rebuild with current rules")
         check(i > 0, "the row's button reads Rebuild with current rules")
         tip1 = ("Press this to see what rebuilding this training set under the current rules would do. "
-                "VICARIUS reports the pictures, outlined pictures and negatives the rebuild keeps, drops "
+                "VICARIUS reports the images, outlined images and negatives the rebuild keeps, drops "
                 "and adds, and changes nothing yet.")
         tip2 = ("Press this to replace the training set with the rebuild. VICARIUS moves the old set, whole, "
                 "into the _composite/_superseded folder of the projects folder, deletes nothing, and records "
@@ -418,16 +445,26 @@ def the_route_and_the_page():
         f = js.find("function drawRebuildNote(")
         body = js[f:js.find("\n  }", f)]
         check(f > 0 and 0 < body.find("mx-rebuild-warn") < body.find("mx-rebuild-line")
-              < body.find("createTextNode(sentence)"),
+              < body.find("appendPathText(note, sentence)"),
               "a rebuild note draws its warning lines first, then one line per account line, then its sentence")
         w = js.find("drawRebuildNote(note, j.preview_warnings")
         check(w > 0 and w < js.find("j.account_lines", w) < js.find("j.preview_sentence", w),
               "the preview passes its warnings, then the account, then the nothing-changes sentence")
+        pf = js.find("function previewRebuild(")
+        check("left_out_lines" not in js[pf:js.find("function rebuildComposite(", pf)],
+              "the reasons are listed once, in the account lines, not again in a separate left-out list")
+        g = js.find("function appendPathText(")
+        helper = js[g:js.find("\n  }", g)]
+        check(g > 0 and "createElement('wbr')" in helper and "mx-path-seg" in helper,
+              "a path breaks only after a slash: each segment whole, a break opportunity after each slash")
+        _one_term(_feature_literals(js), "the page's rebuild strings")
         check(js.count("j.account_lines") == 2, "the preview and the result both draw the whole account")
         with open(os.path.join(_SCRIPTS, "_matrix", "static", "matrix.css"), encoding="utf-8") as fh:
             css = fh.read()
         check(".mx-rebuild-warn" in css and "var(--warning)" in css[css.find(".mx-rebuild-warn"):][:200],
               "the warning line is warning-coloured")
+        check(".mx-path-seg" in css and "white-space: nowrap" in css[css.find(".mx-path-seg"):][:120],
+              "a path segment never breaks inside")
         check("rebuild_sentence" in js, "the row shows the rebuild's sentence")
         check("preview: true" in js and "preview_sentence" in js,
               "the first press asks for the preview and shows its sentence")

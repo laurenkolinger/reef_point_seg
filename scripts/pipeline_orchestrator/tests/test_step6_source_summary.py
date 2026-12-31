@@ -43,6 +43,7 @@ _isolation.install()
 
 import contextlib
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -447,28 +448,39 @@ def test_outline_counts_only_what_the_release_names():
 
 def test_left_out_and_read_whole_lines_reach_the_panel():
     """A05: the lines Train writes to its log about files it leaves out, or a
-    source it reads whole, show on the Train panel before Start Training, in
-    the same words."""
+    source it reads whole, show on the Train panel before Start Training, as
+    plain sentences with proper plurals and one term (image) for the thing."""
+    other_terms = re.compile(r"\b(frames?|pictures?)\b", re.IGNORECASE)
     with _Roots() as roots:
-        images = {"named_a.jpg": [0], "named_b.jpg": [0], "stray.jpg": [0]}
+        images = {"named_a.jpg": [0], "named_b.jpg": [0], "stray.jpg": [0], "stray2.jpg": [0]}
         src = _make_outline_source(roots.composite, "set_rel", images)
         with open(os.path.join(src, "release.json"), "w") as f:
             json.dump({"schema_version": 1, "images": {"named_a.jpg": "named_a.txt",
                                                        "named_b.jpg": "named_b.txt"}}, f)
-        want = (f"1 picture(s) in {os.path.join(src, 'all_images')} are not named by the export's "
-                f"release; they are not read.")
+        want = (f"2 images in {os.path.join(src, 'all_images')} are not named by the source's release, "
+                f"so Train does not read them.")
         with _project_client() as client:
             status, data = _get_summary(client, source_dir=src)
             notes = data.get("source_notes") or []
-            check(status == 200 and any(n.endswith(want) for n in notes),
-                  f"the left-out line is on the panel, in the log's words: {notes}")
-            check(not any(w.endswith(want) for w in data.get("warnings") or []),
+            check(status == 200 and want in notes, f"the left-out line is on the panel, a plain sentence: {notes}")
+            check(not any(n.startswith("WARNING") or "(s)" in n or other_terms.search(n) for n in notes),
+                  f"no log prefix, no (s) plural, and image as the one term: {notes}")
+            check(want not in (data.get("warnings") or []),
                   f"and kept apart from the split's warnings: {data.get('warnings')}")
+        os.unlink(os.path.join(src, "all_images", "stray2.jpg"))
+        os.unlink(os.path.join(src, "all_labels", "stray2.txt"))
+        with _project_client() as client:
+            status, data = _get_summary(client, source_dir=src)
+            notes = data.get("source_notes") or []
+            one = (f"1 image in {os.path.join(src, 'all_images')} is not named by the source's release, "
+                   f"so Train does not read it.")
+            check(one in notes, f"one image reads singular: {notes}")
         whole = _make_outline_source(roots.composite, "set_whole", {"a.jpg": [0]})
         with _project_client() as client:
             status, data = _get_summary(client, source_dir=whole)
             notes = data.get("source_notes") or []
-            check(status == 200 and any("names no files" in n and "is read" in n and whole in n for n in notes),
+            check(status == 200 and any("names no files" in n and "Train reads every image in" in n
+                                        and whole in n and not other_terms.search(n) for n in notes),
                   f"a source that names nothing says it is read whole, naming the source: {notes}")
         os.unlink(os.path.join(src, "release.json"))
         with open(os.path.join(src, "export_manifest.csv"), "w") as f:
@@ -489,8 +501,24 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
           "the Train panel draws the lines under the picture count")
     check("showNotes((data && data.source_notes || []).concat(data && data.warnings || []))" in js,
           "and the summary's own warnings (a class Min samples drops, a split that falls back) after them")
-    check("Train leaves out because the source does not name them" in tpl,
-          "and the Pictures tooltip says what the line means")
+    tip = ("VICARIUS counts the images that carry at least one ticked class. It also says how many files "
+           "Train leaves out because the source's release does not name them, and when a source names no "
+           "files, that Train reads it whole.")
+    check(tpl.count(tip) == 1, "and the Pictures tooltip says what the lines mean, in the reviewed words")
+    sec_at = tpl.find('id="s6-section-data"')
+    check("A release is" in tpl[sec_at:sec_at + 1200] and "release.json" in tpl[sec_at:sec_at + 1200],
+          "the Training data heading's glyph says once what a release is")
+    check(not other_terms.search(tpl[sec_at:sec_at + 1200]),
+          "and that tooltip says image, never frame or picture")
+    g = js.find("function appendPathText(")
+    helper = js[g:js.find("\n}", g)]
+    check(g > 0 and "createElement('wbr')" in helper and "path-seg" in helper,
+          "a path breaks only after a slash: each segment whole, a break opportunity after each slash")
+    check("appendPathText(div, line)" in js, "and every Train panel line is drawn through it")
+    with open(os.path.join(here, "..", "static", "style.css"), encoding="utf-8") as f:
+        css = f.read()
+    check(".path-seg" in css and "white-space: nowrap" in css[css.find(".path-seg"):][:120],
+          "a path segment never breaks inside")
 
 
 def test_outline_hostile_basenames():
