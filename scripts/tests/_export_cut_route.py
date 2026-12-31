@@ -178,6 +178,17 @@ def run_cases(A, check, prefix):
         check(rows.get('POS2', {}).get('outcome') == 'exported_with_masks', "the manifest names the new frames")
         v = R.training_view(d)
         check(sorted(v.names) == imgs and v.unnamed_images == [], f"Train sees exactly the release: {sorted(v.names)}")
+
+        # 5. The integrity checker reads the release through the links and
+        # finds nothing wrong with the export.
+        import check_project_integrity as cic
+        proj = cic.Project(d)
+        proj.exp, proj.seg_path = d, os.path.join(d, 'segmentations', 'segmentations.json')
+        for rule in (cic.rule_r05, cic.rule_r06, cic.rule_r07):
+            fails = [f for f in (rule(proj) or []) if f[0] == cic.FAIL]
+            check(not fails, f"integrity {rule.__name__} finds no fault in the published export: {fails}")
+        seen = sorted((proj._label_stats or {}).keys())
+        check(seen == ['CONF', 'NEG2', 'POS1', 'POS2'], f"and it read the four label files of the release: {seen}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "fixture removed")
