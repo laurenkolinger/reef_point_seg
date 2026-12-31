@@ -196,6 +196,47 @@ want(res.ok && merge && merge.headers['X-Annotator-Revision'] === 'F1.jpg-r1'
      && merge.headers['X-Annotator-Image'] === 'img-F1.jpg',
      'the merge names the picture and the revision the earlier write answered');
 want(currentData.revision === 'F1.jpg-r2', "the merge's answer moves the page's revision");
+
+// 10. Closing the tab while a change is out or waiting warns, and a line shows it.
+start();
+await openFrame(0);
+const pendingLine = () => document.getElementById('save-pending');
+want(!closeTabWarns(), 'nothing out: closing the tab gives no warning');
+serverWriteDelayMs = 60;
+const slow = beginFrameRequest('F1.jpg');
+const slowSent = slow.send('/api/image/F1.jpg/draw_edit', {method: 'POST',
+  headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mask_id: 0, path: []})});
+const queued = labelMask(currentData.masks[0], 'accepted', pa());
+want(closeTabWarns(), 'a model edit out and an accept waiting behind it: closing the tab warns');
+want(pendingLine().hidden === false && /^Saving 2 changes/.test(pendingLine().textContent),
+     'a line says two changes are not saved yet (got: ' + pendingLine().textContent + ')');
+await slowSent; slow.end(); await queued; await settle();
+want(!closeTabWarns(), 'once both are answered: no warning');
+want(pendingLine().hidden === true, 'and the line is gone');
+
+// 11. A drawn edit refused for its binding keeps the server's sentence on screen.
+start();
+await openFrame(0);
+currentData.revision = 'F1.jpg-r7';
+selectedMask = 0;
+await submitDrawEdit([{x: 1, y: 1}, {x: 5, y: 1}, {x: 5, y: 5}]);
+want(/^Reopen the frame to see what it holds/.test(statusEl().textContent),
+     'the refused draw edit shows the server sentence (got: ' + statusEl().textContent + ')');
+want(statusEl().classList.contains('conflict'), 'in the lasting error style');
+await sleep(3300);
+want(/^Reopen the frame/.test(statusEl().textContent), 'and it is still on screen after 3 seconds');
+
+// 12. A refused merge, add or undo says the same, in the same lasting line.
+start();
+await openFrame(0);
+currentData.revision = 'F1.jpg-r7';
+const bindingAnswer = {ok: false, binding: 'frame', error: 'Reopen F1.jpg to see what it holds, then make the change again: it changed after this window loaded it, so the change was not saved.'};
+want(bindingRefused(bindingAnswer) === true && /^Reopen F1/.test(statusEl().textContent)
+     && statusEl().classList.contains('conflict'), 'bindingRefused puts the sentence in the lasting line');
+setStatus('');
+want(bindingRefused({ok: false, error: 'no mask'}) === false && statusEl().textContent === '',
+     'an ordinary failure is left to the caller');
+want(bindingRefused(null) === false, 'no answer is left to the caller');
 """
 
 

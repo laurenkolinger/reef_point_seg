@@ -233,8 +233,18 @@ const document = {
   body: new FakeEl('body'),
 };
 let windowClosed = false;
-const window = { location: { search: '', href: '' }, addEventListener() {},
+// Window listeners are kept by type, so a scenario can fire one (closeTab).
+const _winHandlers = {};
+const window = { location: { search: '', href: '' },
+                 addEventListener(type, fn) { (_winHandlers[type] = _winHandlers[type] || []).push(fn); },
                  close() { windowClosed = true; } };
+// Fire the page's beforeunload listeners as a closing tab does; true when one
+// asked the browser to warn (preventDefault or a returnValue).
+function closeTabWarns() {
+  const ev = {prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; }};
+  for (const fn of (_winHandlers['beforeunload'] || [])) fn(ev);
+  return ev.prevented || ev.returnValue !== undefined;
+}
 const localStorage = { getItem() { return null; }, setItem() {} };
 // A picture decodes as soon as the running code yields, as a cached one does,
 // unless its frame is held (holdPicture): it then waits for releasePicture,
@@ -383,6 +393,14 @@ function _slowWrite(apply, o) {
   });
 }
 function _serverAnswer(url, o) {
+  // A model or drawn edit (draw_edit, add, add_box, refine, rebox,
+  // undo_refine) under the binding rule: refused when stale, else a plain
+  // ok answer with the next revision, unless the scenario queued its own.
+  const edit = String(url).match(/^\/api\/image\/([^/]+?)\/(draw_edit|add|add_box|refine|rebox|undo_refine)$/);
+  if (edit && serverBinding && _planIndex(url) < 0) {
+    const file = decodeURIComponent(edit[1]);
+    return _slowWrite(() => _boundWrite(file, o, () => ({status: 200, body: {ok: true}})), o);
+  }
   const hit = String(url).match(/^\/api\/image\/([^/]+?)(\/masks|\/merge|\/merge_many)?$/);
   if (hit) {
     const file = decodeURIComponent(hit[1]);
