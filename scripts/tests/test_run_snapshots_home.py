@@ -154,6 +154,21 @@ def test_explicit_setting_wins():
             check(H.snapshot_root(settings) == Path(other) / "copies", "an explicit setting wins over the data home")
 
 
+def test_release_home_is_the_setting_else_the_data_folder():
+    """paths.decisions_releases_dir names the folder of decisions files, releases and freezes; blank is VEGA's data folder."""
+    with fixture() as (tmp, settings):
+        check(H.release_home(settings) == tmp / "data" / "reef_point_seg",
+              f"a blank setting is VEGA's folder of the data home ({H.release_home(settings)})")
+    with tempfile.TemporaryDirectory() as other:
+        with fixture(extra_paths=f"  decisions_releases_dir: {other}/thesis\n") as (_tmp, settings):
+            check(H.release_home(settings) == Path(other) / "thesis", "an explicit setting wins")
+    with fixture(extra_paths="  decisions_releases_dir: relative/place\n") as (_tmp, settings):
+        text = refused(H.release_home, settings)
+        check("absolute" in text and "decisions_releases_dir" in text, f"a relative setting is refused: {text}")
+    live = (Path(__file__).resolve().parents[2] / "config" / "pipeline.yaml").read_text()
+    check("  decisions_releases_dir: ''" in live, "the module's settings carry the setting, blank")
+
+
 def test_repo_root_placeholder_expands():
     with fixture(setting="${repo_root}/../elsewhere") as (tmp, settings):
         root = H.snapshot_root(settings)
