@@ -399,6 +399,9 @@ def negative_left_out_reason(img, label_set):
         if status == NEG.POSITIVE and _holds_label_open(seg, label_set):
             reasons.add(NEG.PENDING)
             continue
+        if NEG.outline_beside_expert_flag(seg):
+            reasons.add(NEG.EXPERT_BESIDE_OUTLINE)
+            continue
         if status in (NEG.CONFIRMED_NEGATIVE, NEG.POSITIVE) and NEG.labels_confirmed_absent(seg, label_set):
             confirmed = True
         elif status == NEG.UNSIGNED:
@@ -698,6 +701,12 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
                for seg in img.get("records") or []):
             left_out.append(NEG.PENDING)
             continue
+        # An outline beside a mask waiting for an expert ID (in any project):
+        # the flagged mask may be one of the build's labels, so the image is
+        # no negative for them and its outline waits with it.
+        if any(NEG.outline_beside_expert_flag(seg) for seg in img.get("records") or []):
+            left_out.append(NEG.EXPERT_BESIDE_OUTLINE)
+            continue
         lines = []
         rows = []
         chosen_path = None
@@ -860,6 +869,7 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     # line per reason (composite.json keeps only the counts).
     result["left_out_heading"] = NEG.left_out_heading(meta["left_out"], noun="image")
     result["left_out_lines"] = NEG.left_out_lines(meta["left_out"])
+    result["left_out_where"] = NEG.left_out_where(meta["left_out"], noun="image")
     return result
 
 
@@ -931,7 +941,8 @@ def _readme(meta, out_dir):
         f"- masks: {meta['n_masks']}",
         f"- labels: {', '.join(meta['labels']) or 'none'}",
         f"- chosen by preference: {meta['n_preferred']} (unresolved preferences: {meta['preference_unresolved']})",
-        "- " + (NEG.left_out_sentence(meta.get("left_out") or {}, noun="image")
+        "- " + ((NEG.left_out_sentence(meta.get("left_out") or {}, noun="image") + " "
+                 + NEG.left_out_where(meta.get("left_out") or {}, noun="image")).strip()
                 or "images left out, not exported as negatives: 0"),
         f"- left out, image file missing: {meta['skipped_missing_image']}",
         f"- accepted masks without a label (never exported): {meta['blocked_unlabeled']}",

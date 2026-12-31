@@ -218,12 +218,19 @@ def update_data_yaml(export_dir, class_map):
 
 
 def _export_labels(segmentations, class_map, labels):
-    """The label set an export trains on: the labels the person was asked
-    about, every class of the class map, and every label an accepted mask of
-    this batch gives a class. An empty label file in this export says none
-    of these is on the frame, so a negative needs an absent answer for each."""
-    codes = {str(c).strip() for c in (labels or []) if str(c).strip()}
-    codes |= {str(c).strip() for c in (class_map or {}) if str(c).strip()}
+    """The label set the negative rule runs over.
+
+    When the session names its labels (the labels the person is asked about),
+    those alone: an accepted mask or a class-map class of another label never
+    makes the project's signed negatives unanswered, because nobody is asked
+    to answer it absent. With no labels given (a direct call outside a
+    session), the class map's classes and the labels of this batch's accepted
+    masks stand in, so an empty label file still needs an absent answer for
+    every class it trains.
+    """
+    if labels is not None:
+        return sorted({str(c).strip() for c in labels if str(c).strip()})
+    codes = {str(c).strip() for c in (class_map or {}) if str(c).strip()}
     for seg in segmentations.values():
         masks = seg.get('masks') if isinstance(seg, dict) else None
         if not isinstance(masks, list):
@@ -248,16 +255,17 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         reviewer: initials of the session reviewer; stamped onto every
                   accepted mask that has no 'reviewer' yet and carried into
                   the registry rows (blank leaves masks untouched)
-        labels: the session's target label codes; with the class map and
-                the labels of this batch's accepted masks they make the
-                export's label set (_export_labels)
+        labels: the session's target label codes, the export's label set
+                (_export_labels); None falls back to the class map and the
+                labels of this batch's accepted masks
 
     A frame with no mask to export is written as a negative (picture plus an
     empty label file) only when _reefreview.negatives.export_status calls it
     a confirmed negative: a person reviewed it and recorded every label of
     the export's label set absent with initials and a time. A frame with an
-    outline is left out as pending while a mask nobody decided is, or could
-    be, one of those labels. Every other frame without a mask to export is
+    outline is left out while a mask nobody decided is, or could be, one of
+    those labels, or a mask waits for an expert ID. Every other frame without
+    a mask to export is
     left out and counted by reason; its record is never rewritten here.
 
     Returns:
@@ -337,10 +345,11 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
             accepted = [m for m in accepted if (m.get('species', '') or '') != '']
 
         # An outline beside a mask nobody decided, of an export label or of
-        # none yet: writing the outline alone would make the undecided region
-        # background for that label, so the frame waits in the queue.
-        if accepted and status == NEG.PENDING:
-            left_out[filename] = NEG.PENDING
+        # none yet, or beside a mask waiting for an expert ID: writing the
+        # outline alone would make the open region background for that
+        # label, so the frame waits in the queue.
+        if accepted and status in (NEG.PENDING, NEG.EXPERT_BESIDE_OUTLINE):
+            left_out[filename] = status
             continue
 
         if not accepted:

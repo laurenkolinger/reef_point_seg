@@ -199,6 +199,11 @@ with A.app.test_client() as c:
 
     # ── export: accepted mask lacking initials gets the session reviewer ──
     seg['masks'].append(_mask(7, "accepted", "PA", 60, 40))    # no reviewer yet
+    # An outline beside a mask nobody decided waits in the queue (A04-3), so
+    # the frame's one undecided mask is decided before the export.
+    for m in seg['masks']:
+        if m.get('status') == 'pending':
+            m['status'] = 'rejected'
     stats = EY.export_batch({FN: seg}, _EXPORT, {}, symlink=False, reviewer=A._current_reviewer())
     check(stats.get('exported_masks', 0) >= 1, f"export wrote masks (got {stats})")
     m7 = seg['masks'][-1]

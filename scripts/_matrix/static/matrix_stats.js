@@ -1154,15 +1154,16 @@
           fmtN(j.n_images) + ' images, ' + fmtN(j.n_masks) + ' masks, '));
         el.compResult.appendChild(mk('span', {
           'class': 'term', tabindex: '0',
-          title: 'Negatives are images a person reviewed and recorded every label of the set absent, signed and dated. The model learns from them what the labels do not look like.'
+          title: 'Negatives are images on which a person recorded every label of the set absent, signed and dated. The model learns from them what the labels do not look like.'
         }, fmtN(j.n_negatives) + (j.n_negatives === 1 ? ' negative' : ' negatives')));
-        // Images left out of the set, by reason: they stay in their
-        // annotator's queue until someone answers them.
+        // Images left out of the set, by reason, each with the step that
+        // settles it, then where they wait.
         if (j.left_out_heading) {
           var left = mk('div', { 'class': 'mx-cell-dim left-out' }, j.left_out_heading);
           (j.left_out_lines || []).forEach(function (line) {
             left.appendChild(mk('div', null, line));
           });
+          if (j.left_out_where) left.appendChild(mk('div', null, j.left_out_where));
           el.compResult.appendChild(left);
         }
         var act = mk('span', { 'class': 'result-act' });

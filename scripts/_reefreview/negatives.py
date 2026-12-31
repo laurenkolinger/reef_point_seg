@@ -39,12 +39,15 @@ UNLABELLED = 'unlabelled'
 UNANSWERED = 'unanswered'
 CONFLICTING = 'conflicting'
 UNSIGNED = 'unsigned'
-LEFT_OUT_REASONS = (UNANSWERED, PENDING, AWAITING_EXPERT, UNLABELLED,
-                    UNSIGNED, CONFLICTING, UNREADABLE)
+EXPERT_BESIDE_OUTLINE = 'expert_beside_outline'
+LEFT_OUT_REASONS = (UNANSWERED, PENDING, EXPERT_BESIDE_OUTLINE, AWAITING_EXPERT,
+                    UNLABELLED, UNSIGNED, CONFLICTING, UNREADABLE)
 
 REASON_TEXT = {
     UNANSWERED: "Nobody reviewed the frame, or nobody recorded the label absent on it.",
     PENDING: "A mask on the frame is still waiting to be accepted or rejected.",
+    EXPERT_BESIDE_OUTLINE: ("An accepted outline is on the frame beside a mask waiting for an "
+                            "expert ID, and that mask may be one of the export's labels."),
     AWAITING_EXPERT: "A mask on the frame is waiting for an expert ID.",
     UNLABELLED: "An accepted mask on the frame has no label.",
     UNSIGNED: "The absent answer on record has no reviewer initials or no time.",
@@ -56,13 +59,27 @@ REASON_TEXT = {
 # phrase holds a comma, so the one-line sentence splits cleanly on its
 # semicolons.
 REASON_SHORT = {
-    UNANSWERED: "never reviewed or with no absent answer",
+    UNANSWERED: "with no absent answer saved",
     PENDING: "with a mask not yet accepted or rejected",
+    EXPERT_BESIDE_OUTLINE: "with an outline beside a mask waiting for an expert ID",
     AWAITING_EXPERT: "with a mask waiting for an expert ID",
     UNLABELLED: "with an accepted mask that has no label",
     UNSIGNED: "with an absent answer missing initials or time",
     CONFLICTING: "whose record disagrees with its masks",
     UNREADABLE: "whose record cannot be read",
+}
+
+# What a person does to settle each reason, shown after its short words. No
+# phrase holds a comma, for the same reason as REASON_SHORT.
+REASON_ACTION = {
+    UNANSWERED: "open each and save it",
+    PENDING: "accept or reject it",
+    EXPERT_BESIDE_OUTLINE: "export again once the expert names the mask",
+    AWAITING_EXPERT: "it is exported once the expert names the mask",
+    UNLABELLED: "open each and give the mask a label",
+    UNSIGNED: "open each and save it again with your initials",
+    CONFLICTING: "open each and make the record and the masks agree",
+    UNREADABLE: "email Lauren to repair the record",
 }
 
 ABSENT_OUTCOME = 'not_found'
@@ -253,6 +270,19 @@ def labels_confirmed_absent(seg, labels):
     return True
 
 
+def outline_beside_expert_flag(seg):
+    """True when a frame exports an outline while a mask on it waits for an
+    expert ID: the flagged mask may be any label, so the frame is no
+    negative for the other labels until the expert names it.
+
+    Args:
+        seg: one frame record from segmentations.json.
+    """
+    if not isinstance(seg, dict) or negative_status(seg) != POSITIVE:
+        return False
+    return any(_is_review(m) for m in _masks(seg) if m.get('status') != REJECTED)
+
+
 def export_status(seg, labels):
     """Name the state of one frame for an export that trains on `labels`.
 
@@ -261,9 +291,11 @@ def export_status(seg, labels):
     of these labels here", so this narrows it in two ways:
     a frame is a confirmed negative only when every label of the export
     carries a signed absent answer (labels_confirmed_absent), and a frame
-    with an outline is held back as pending while a mask nobody decided is,
-    or could be, one of the export's labels (its outline would teach the
-    model that the undecided region is background).
+    with an outline is held back while a mask nobody decided is, or could
+    be, one of the export's labels, or a mask waits for an expert ID (its
+    outline would teach the model that the open region is background). Only
+    the export's own labels take part: a label outside them never makes a
+    signed negative unanswered.
 
     Args:
         seg: one frame record from segmentations.json.
@@ -271,8 +303,9 @@ def export_status(seg, labels):
 
     Returns:
         POSITIVE, CONFIRMED_NEGATIVE, SCRAPPED, or a reason in
-        LEFT_OUT_REASONS; UNANSWERED for a would-be negative when some label
-        of the export has no signed absent answer, or labels is empty.
+        LEFT_OUT_REASONS: PENDING or EXPERT_BESIDE_OUTLINE for an outline
+        beside an open mask; UNANSWERED for a would-be negative when some
+        label of the export has no signed absent answer, or labels is empty.
 
     Raises:
         TypeError: when seg is not a dict.
@@ -283,6 +316,8 @@ def export_status(seg, labels):
         open_masks = [m for m in _masks(seg) if m.get('status') != REJECTED and _undecided(m)]
         if any(_species(m) in codes | {''} for m in open_masks):
             return PENDING
+        if outline_beside_expert_flag(seg):
+            return EXPERT_BESIDE_OUTLINE
         return POSITIVE
     if status == CONFIRMED_NEGATIVE and not labels_confirmed_absent(seg, sorted(codes)):
         return UNANSWERED
@@ -323,14 +358,38 @@ def left_out_heading(counts, noun='frame'):
 
 
 def left_out_lines(counts):
-    """One line per reason for the summary on screen, the count first, e.g.
-    ["132 never reviewed or with no absent answer"]; [] when nothing was
-    left out.
+    """One line per reason for the summary on screen, the count first and
+    the step that settles it last, e.g.
+    ["132 with no absent answer saved: open each and save it"]; [] when
+    nothing was left out.
 
     Args:
         counts: {reason: count} as count_left_out() returns.
     """
-    return [f"{n} {REASON_SHORT.get(r, r)}" for r, n in counts.items() if n]
+    lines = []
+    for reason, n in counts.items():
+        if not n:
+            continue
+        action = REASON_ACTION.get(reason)
+        short = REASON_SHORT.get(reason, reason)
+        lines.append(f"{n} {short}: {action}" if action else f"{n} {short}")
+    return lines
+
+
+def left_out_where(counts, noun='frame'):
+    """One sentence saying where the left-out frames or images wait, or ''
+    when nothing was left out.
+
+    Args:
+        counts: {reason: count} as count_left_out() returns.
+        noun: the singular of the thing counted, as in left_out_heading().
+    """
+    if not sum(counts.values()):
+        return ''
+    if counts.get(AWAITING_EXPERT):
+        return (f"{noun.capitalize()}s waiting for an expert ID go to the expert; "
+                "the others wait in their annotator's queue.")
+    return "They wait in their annotator's queue."
 
 
 def left_out_sentence(counts, noun='frame'):
@@ -343,8 +402,9 @@ def left_out_sentence(counts, noun='frame'):
 
     Returns:
         '' when nothing was left out, else e.g. "133 frames left out, not
-        exported as negatives: 132 never reviewed or with no absent answer;
-        1 with a mask not yet accepted or rejected."
+        exported as negatives: 132 with no absent answer saved: open each
+        and save it; 1 with a mask not yet accepted or rejected: accept or
+        reject it."
     """
     heading = left_out_heading(counts, noun)
     if not heading:
