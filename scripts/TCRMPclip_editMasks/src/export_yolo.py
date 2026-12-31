@@ -239,7 +239,9 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     Returns:
         dict with export stats; 'left_out' is {reason: count} in the fixed
         reason order, 'left_out_total' their sum and 'left_out_text' one
-        plain sentence ('' when nothing was left out); 'left_out_frames' is
+        plain sentence ('' when nothing was left out), 'left_out_heading'
+        and 'left_out_lines' the same split for the summary on screen;
+        'left_out_frames' is
         {filename: reason} for the caller's own bookkeeping.
     """
     reviewer = str(reviewer or '').strip().upper()[:8]
@@ -394,6 +396,8 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'left_out': left_counts,
         'left_out_total': left_total,
         'left_out_text': NEG.left_out_sentence(left_counts),
+        'left_out_heading': NEG.left_out_heading(left_counts),
+        'left_out_lines': NEG.left_out_lines(left_counts),
         'left_out_frames': left_out,
     }
     log.info("Export complete: %s", stats)

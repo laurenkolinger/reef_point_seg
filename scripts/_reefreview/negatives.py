@@ -52,15 +52,17 @@ REASON_TEXT = {
     UNREADABLE: "The frame's record cannot be read.",
 }
 
-# Short words for the one-line export summary, one per reason.
+# Short words that follow a count in the export summary, one per reason. No
+# phrase holds a comma, so the one-line sentence splits cleanly on its
+# semicolons.
 REASON_SHORT = {
-    UNANSWERED: "not reviewed or no absent answer",
-    PENDING: "a mask not yet accepted or rejected",
-    AWAITING_EXPERT: "a mask waiting for an expert ID",
-    UNLABELLED: "an accepted mask with no label",
-    UNSIGNED: "an absent answer with no initials or time",
-    CONFLICTING: "a record that disagrees with the masks",
-    UNREADABLE: "a record that cannot be read",
+    UNANSWERED: "never reviewed or with no absent answer",
+    PENDING: "with a mask not yet accepted or rejected",
+    AWAITING_EXPERT: "with a mask waiting for an expert ID",
+    UNLABELLED: "with an accepted mask that has no label",
+    UNSIGNED: "with an absent answer missing initials or time",
+    CONFLICTING: "whose record disagrees with its masks",
+    UNREADABLE: "whose record cannot be read",
 }
 
 ABSENT_OUTCOME = 'not_found'
@@ -268,20 +270,44 @@ def count_left_out(statuses):
     return {r: seen[r] for r in LEFT_OUT_REASONS if r in seen}
 
 
+def left_out_heading(counts):
+    """The heading of the left-out summary, e.g. "133 frames left out, not
+    exported as negatives:", or '' when nothing was left out.
+
+    Args:
+        counts: {reason: count} as count_left_out() returns.
+    """
+    total = sum(counts.values())
+    if not total:
+        return ''
+    noun = 'frame' if total == 1 else 'frames'
+    return f"{total} {noun} left out, not exported as negatives:"
+
+
+def left_out_lines(counts):
+    """One line per reason for the summary on screen, the count first, e.g.
+    ["132 never reviewed or with no absent answer"]; [] when nothing was
+    left out.
+
+    Args:
+        counts: {reason: count} as count_left_out() returns.
+    """
+    return [f"{n} {REASON_SHORT.get(r, r)}" for r, n in counts.items() if n]
+
+
 def left_out_sentence(counts):
-    """One plain sentence naming how many frames were left out and why.
+    """One plain sentence naming how many frames were left out and why, for
+    the export log, the EML description and the composite README.
 
     Args:
         counts: {reason: count} as count_left_out() returns.
 
     Returns:
         '' when nothing was left out, else e.g. "133 frames left out, not
-        exported as negatives: 132 not reviewed or no absent answer, 1 a mask
-        not yet accepted or rejected."
+        exported as negatives: 132 never reviewed or with no absent answer;
+        1 with a mask not yet accepted or rejected."
     """
-    total = sum(counts.values())
-    if not total:
+    heading = left_out_heading(counts)
+    if not heading:
         return ''
-    parts = [f"{n} {REASON_SHORT.get(r, r)}" for r, n in counts.items()]
-    noun = 'frame' if total == 1 else 'frames'
-    return f"{total} {noun} left out, not exported as negatives: {', '.join(parts)}."
+    return f"{heading} {'; '.join(left_out_lines(counts))}."
