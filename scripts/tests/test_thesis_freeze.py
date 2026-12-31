@@ -758,6 +758,23 @@ def test_an_older_freeze_made_from_a_folder_says_so_plainly():
           and not any('changed' in p for p in problems), f"said plainly, never a false change: {problems}")
 
 
+def test_a_freeze_refused_over_a_kept_name_leaves_no_copy_of_its_own():
+    """G3: a freeze refused because site_tables/ holds the reader's name with other bytes
+    leaves that file as it is and no kept zip of its own, and writes no freeze file."""
+    root, (pa, mc) = two_releases('a07_g3_', pa_frames=MERI)
+    d = QT.tmpdir('a07_g3_out_')
+    kept = os.path.join(d, 'site_tables')
+    os.makedirs(kept)
+    other = os.path.join(kept, 'TCRMP_site_metadata_v0.1.0.reader.py')
+    with open(other, 'w') as fh:
+        fh.write('# another reader\n')
+    out = os.path.join(d, 'freeze.json')
+    msg = refused(lambda: make([pa, mc], out), [other, 'other bytes', 'Nothing was frozen'])
+    check('the the' not in msg, f"no doubled word: {msg}")
+    check(sorted(os.listdir(d)) == ['site_tables'] and os.listdir(kept) == [os.path.basename(other)],
+          f"only the other file is left: {os.listdir(d)} {os.listdir(kept)}")
+
+
 def test_an_image_name_with_no_site_code_refuses_the_freeze():
     """N12: an image whose name carries no site code cannot be shown to sit in one split."""
     frames = dict(PA_FRAMES)

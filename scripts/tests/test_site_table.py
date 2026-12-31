@@ -294,6 +294,44 @@ def test_keep_and_load_kept():
     check(table is None and any('missing' in p for p in problems), f"a missing kept zip: {problems}")
 
 
+def _held_by_other_bytes(folder, rel, text):
+    """A file under folder at rel (a kept name) that holds other bytes; returns its path."""
+    path = os.path.join(folder, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as fh:
+        fh.write(text)
+    return path
+
+
+def test_a_refused_keep_takes_back_what_it_wrote():
+    """G3: when one kept name is held by other bytes, keep refuses, leaves that file as it is
+    and takes back the copy it had just written; a copy an earlier freeze kept stays."""
+    t = ST.load(PINNED, settings())
+    names = ST.kept_names(t)
+    d = tmpdir('st_g3_reader_')
+    other = _held_by_other_bytes(d, names['reader'], '# another reader\n')
+    msg = refused(lambda: ST.keep(t, d), [other, 'other bytes', 'reader', '0.1.0', 'left as it is'])
+    check('the the' not in msg, f"no doubled word: {msg}")
+    check(os.listdir(os.path.join(d, ST.KEPT_FOLDER)) == [os.path.basename(other)],
+          f"the zip this call wrote was taken back: {os.listdir(os.path.join(d, ST.KEPT_FOLDER))}")
+    with open(other) as fh:
+        check(fh.read() == '# another reader\n', "the file of other bytes is left as it is")
+    d2 = tmpdir('st_g3_zip_')
+    other_zip = _held_by_other_bytes(d2, names['zip'], 'not the release')
+    msg = refused(lambda: ST.keep(t, d2), [other_zip, 'other bytes', 'zip', '0.1.0'])
+    check('the the' not in msg, f"no doubled word: {msg}")
+    check(os.listdir(os.path.join(d2, ST.KEPT_FOLDER)) == [os.path.basename(other_zip)],
+          f"no reader was written beside the other zip: {os.listdir(os.path.join(d2, ST.KEPT_FOLDER))}")
+    d3 = tmpdir('st_g3_reused_')
+    ST.keep(t, d3)
+    zp, rp = os.path.join(d3, names['zip']), os.path.join(d3, names['reader'])
+    os.chmod(rp, 0o644)
+    os.unlink(rp)
+    _held_by_other_bytes(d3, names['reader'], '# another reader\n')
+    refused(lambda: ST.keep(t, d3), ['other bytes', 'reader'])
+    check(os.path.isfile(zp) and sha(zp) == t.sha256, "a copy an earlier freeze kept is not taken back")
+
+
 def test_codes_resolve_with_their_aliases_and_carry_names():
     t = ST.load(PINNED, settings())
     check(t.resolve('MSR') == 'MRS' and t.resolve('MRS') == 'MRS' and t.resolve('CRB') == 'CRB',
