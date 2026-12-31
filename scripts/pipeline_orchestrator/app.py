@@ -6667,6 +6667,40 @@ def create_app():
         except Exception as e:
             _route_set(phase="error", error=str(e))
 
+    # The button that opens each annotator, named in a label set refusal.
+    _OPEN_BUTTON = {"step4test": "Open Annotator", "step4loop": "Seed + Open Review",
+                    "editmasks": "Open Edit Masks"}
+
+    def _label_codes(text):
+        """The codes of a comma-separated label set, in order: 'PA, OA' gives
+        ['PA', 'OA']. Order counts, as it does in the annotator's label bar
+        and in its frame revisions."""
+        return [code.strip() for code in str(text or "").split(",") if code.strip()]
+
+    def _label_set_refusal(state_dict, runner_key):
+        """The sentence that refuses handing out the running annotator of
+        state_dict, or '' when it may be handed out.
+
+        VEGA records the label set it starts each annotator with
+        (_launch_step4test_ui). An annotator started with a label set other
+        than the project's now shows the old label bar and has every save
+        refused (its frame revisions carry its label set), so it is never
+        handed out: the sentence names both label sets and the one safe
+        action, Stop Service (which saves its work, then stops it) and the
+        open button again. An annotator with no recorded label set, started
+        before VEGA recorded them, is handed out as before.
+        """
+        started = state_dict.get("label_set")
+        if started is None:
+            return ""
+        now = _get_target_species_str()
+        if _label_codes(started) == _label_codes(now):
+            return ""
+        return (f"The open annotator was started with the labels {started or 'none'}, and this "
+                f"project's labels are now {now or 'none'}. Press Stop Service, which saves its "
+                f"work and stops it, then {_OPEN_BUTTON.get(runner_key, 'Open')} to start it on "
+                f"the new labels.")
+
     def _annotator_reusable(routed_dir):
         """True if a combined annotator is already running, healthy, and bound to
         the CURRENT project + routed_dir, so we can open its existing window
@@ -6759,6 +6793,9 @@ def create_app():
                 # silently blocked (the "Open does nothing" bug). Reuse keeps the
                 # open instant, so the popup fires inside the click's activation.
                 if _annotator_reusable(routed_dir):
+                    refusal = _label_set_refusal(step4test_state, "step4test")
+                    if refusal:
+                        return {"error": refusal, "label_set_changed": True}
                     reuse_port = runner.ports.get("step4test") or step4test_state.get("port")
                     _push_reviewer_after_health(reuse_port, _reviewer_initials(), runner.health_check)
                     _route_set(phase="ui_ready", ui_port=reuse_port,
@@ -7192,7 +7229,8 @@ def create_app():
         state_dict.update(running=True, port=port,
                           started_at=datetime.now().isoformat(), out_dir=out_dir,
                           project_id=(current_project.get("id") if current_project else None),
-                          input_dir=input_dir)
+                          input_dir=input_dir,
+                          label_set=env_extra.get("TCRMP_TARGET_SPECIES", ""))
         ready_message = "Edit Masks ready." if mode == "editmasks" else "Combined annotator ready."
         # Stamp which process owns this ui_ready: route_status is shared by all
         # three launch modes and the liveness check must poll the right one.
@@ -9779,6 +9817,9 @@ def create_app():
         """
         try:
             result = _run_step4test(force_reroute=False)
+            if isinstance(result, dict) and result.get("label_set_changed"):
+                return jsonify({"success": False, "error": result["error"],
+                                "label_set_changed": True}), 409
             if isinstance(result, dict) and "error" in result:
                 # run_flask_stage reports "Step <key> is already running", and the
                 # ANNOTATOR and the ROUTING sub-app are different keys:
@@ -9801,6 +9842,10 @@ def create_app():
                     # (run_flask_stage only raises it when poll() is None), so this
                     # port belongs to a running process - no health gate needed, and
                     # a mid-SAM3-load annotator still gets waited on by the UI.
+                    refusal = _label_set_refusal(step4test_state, "step4test")
+                    if refusal:
+                        return jsonify({"success": False, "error": refusal,
+                                        "label_set_changed": True}), 409
                     port = runner.ports.get("step4test") or step4test_state.get("port")
                     if port:
                         _push_reviewer_after_health(port, _reviewer_initials(), runner.health_check)
@@ -10235,6 +10280,10 @@ def create_app():
                             "traceback": traceback.format_exc()}), 500
         if isinstance(result, dict) and result.get("error"):
             if "already running" in str(result.get("error", "")).lower():
+                refusal = _label_set_refusal(step4loop_state, "step4loop")
+                if refusal:
+                    return jsonify({"success": False, "error": refusal, "seeded": summary,
+                                    "label_set_changed": True}), 409
                 port = runner.ports.get("step4loop") or step4loop_state.get("port")
                 _push_reviewer_after_health(port, _reviewer_initials(), runner.health_check)
                 return jsonify({"success": True, "seeded": summary, "already_running": True,
@@ -10468,6 +10517,10 @@ def create_app():
                             "traceback": traceback.format_exc()}), 500
         if isinstance(result, dict) and result.get("error"):
             if "already running" in str(result.get("error", "")).lower():
+                refusal = _label_set_refusal(editmasks_state, "editmasks")
+                if refusal:
+                    return jsonify({"success": False, "error": refusal,
+                                    "label_set_changed": True}), 409
                 port = runner.ports.get("editmasks") or editmasks_state.get("port")
                 _push_reviewer_after_health(port, _reviewer_initials(), runner.health_check)
                 return jsonify({"success": True, "already_running": True,
