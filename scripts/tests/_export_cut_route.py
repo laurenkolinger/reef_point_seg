@@ -644,3 +644,44 @@ def run_edit_mode_edited_case(A, check, prefix):
     finally:
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "edited: fixture removed")
+
+
+def run_edit_mode_left_out_case(A, check, prefix):
+    """Edit Masks' edit mode: 21 exported frames given a mask nobody decided
+    are left out of the next exports, and they never keep their place ahead
+    of a frame edited after its export, so its edit still reaches the release."""
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _seed(A, d, {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)})
+        for _ in range(2):
+            client.post('/api/export_batch')
+        check(len(_release(d)['images']) == 25, f"left out: all 25 released first: {len(_release(d)['images'])}")
+        for i in range(1, 22):
+            fn = f'P{i:02d}.jpg'
+            A.session['segmentations'][fn]['masks'].append(
+                {'id': 2, 'status': 'pending', 'species': 'PA', 'polygon_norm': [[0.6, 0.6, 0.9, 0.6, 0.9, 0.9]]})
+            A._mark_dirty(filename=fn)
+        A.session['segmentations']['P23.jpg']['masks'][0]['polygon_norm'] = [[0.5, 0.5, 0.8, 0.5, 0.8, 0.8]]
+        A._mark_dirty(filename='P23.jpg')
+        for _ in range(2):
+            client.post('/api/export_batch')
+        rel = _release(d)
+        with open(os.path.join(_gen(d), 'all_labels', 'P23.txt'), encoding='utf-8') as fh:
+            p23 = fh.read()
+        check(p23.startswith('0 0.500000 0.500000 0.800000'),
+              f"left out: the edit of P23 reaches the release within two exports: {p23[:40]!r}")
+        check(not any(f'P{i:02d}.jpg' in rel['images'] for i in range(1, 22)),
+              f"left out: the 21 frames with an undecided mask are out of the release: {sorted(rel['images'])[:5]}")
+        check(not any(A._edited_since_export(f'P{i:02d}.jpg', A.session['segmentations'][f'P{i:02d}.jpg'])
+                      for i in range(1, 22)),
+              "left out: a frame the export leaves out, with no label file published, is not edited")
+        A.session['segmentations']['P05.jpg']['masks'][1]['status'] = 'accepted'
+        A._mark_dirty(filename='P05.jpg')
+        check(A._edited_since_export('P05.jpg', A.session['segmentations']['P05.jpg']),
+              "left out: once its mask is decided the frame is edited again and goes ahead")
+        client.post('/api/export_batch')
+        check('P05.jpg' in _release(d)['images'], "left out: and the next export puts it back in the release")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "left out: fixture removed")

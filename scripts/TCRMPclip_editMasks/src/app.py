@@ -1337,10 +1337,9 @@ def _build_review_list():
     # Edit mode keeps exported frames in the list and every export takes its
     # first batch, so a frame not marked exported (one whose file came back
     # after an export left it out, or one never exported) goes ahead of the
-    # exported ones, behind the frames sent back, or it might never be in a
-    # batch again.
-    # An exported frame edited since its export comes next, so the next
-    # export carries the edit into the release.
+    # exported ones, behind the frames sent back, and an exported frame
+    # edited since its export comes next; otherwise either might never be in
+    # a batch again.
     if edit_mode:
         rest = [fn for fn in unexported if fn not in sent_back]
         edited = {fn for fn in rest if segs[fn].get('exported', False) and _edited_since_export(fn, segs[fn])}
@@ -1352,42 +1351,63 @@ def _build_review_list():
     session['review_offset'] = 0
 
 
-def _label_text_now(seg, class_map):
-    """The label text an export would write for this frame's outlines now,
-    or None when one of its labels has no class yet (export_batch's filter
-    and line format: accepted, labelled, not waiting for an expert, one
-    line per mask with its parts joined)."""
+# What _export_text_now returns for a frame whose label has no class yet:
+# the export would make the class, so its label file is new either way.
+_NEW_CLASS = object()
+
+
+def _export_text_now(seg, labels, class_map):
+    """What an export would write for this frame now, mirroring
+    export_batch's rules: its label text ('' for a confirmed negative),
+    None when the export would leave it out (unreadable, scrapped, an
+    outline beside a mask nobody decided or one waiting for an expert, only
+    expert flags, a negative nobody recorded, or outlines with no shape),
+    or _NEW_CLASS when one of its labels has no class yet."""
+    if not isinstance(seg, dict) or seg.get('scrapped'):
+        return None
+    status = NEG.export_status(seg, labels)
+    if status == NEG.UNREADABLE:
+        return None
+    masks = [m for m in seg.get('masks') or [] if isinstance(m, dict)]
+    accepted = [m for m in masks if m.get('status') == 'accepted' and not m.get('review')
+                and m.get('species') not in (None, '', 'REVIEW')]
+    if not accepted:
+        has_review = any(m.get('review') or m.get('species') == 'REVIEW' for m in masks)
+        return '' if status == NEG.CONFIRMED_NEGATIVE and not has_review else None
+    if status in (NEG.PENDING, NEG.EXPERT_BESIDE_OUTLINE):
+        return None
     lines = []
-    for m in seg.get('masks') or []:
-        if not isinstance(m, dict) or m.get('status') != 'accepted' or m.get('review'):
-            continue
-        code = m.get('species') or ''
-        if not code or code == 'REVIEW':
-            continue
-        cid = (class_map or {}).get(code)
+    for m in accepted:
+        cid = (class_map or {}).get(m['species'])
         if cid is None:
-            return None
+            return _NEW_CLASS
         joined = join_polygons(m.get('polygon_norm', []))
         if len(joined) >= 6:
             lines.append(mask_to_yolo_line(joined, cid))
-    return '\n'.join(lines) + '\n' if lines else ''
+    return '\n'.join(lines) + '\n' if lines else None
 
 
 def _edited_since_export(filename, seg):
-    """True when an exported frame's saved outlines no longer give the label
-    file in the published export: it was edited after its export. A label
-    file that cannot be read counts as edited, so the frame is exported again."""
+    """True when the next export would change this exported frame's file in
+    the published export: write a label file that differs or is not there,
+    or take out one the frame no longer earns. A frame the export would
+    leave out and that holds no label file there is not edited, so it never
+    keeps its place ahead of the others. A label file that cannot be read
+    counts as edited."""
     export_dir = session.get('export_dir')
     if not export_dir:
         return False
     path = os.path.join(export_dir, 'all_labels', os.path.splitext(filename)[0] + '.txt')
+    now = _export_text_now(seg, _target_species(), session.get('class_map'))
+    if not os.path.isfile(path):
+        return now is not None
+    if now is None or now is _NEW_CLASS:
+        return True
     try:
         with open(path, encoding='utf-8') as fh:
-            on_disk = fh.read()
+            return fh.read() != now
     except (OSError, UnicodeDecodeError):
         return True
-    now = _label_text_now(seg, session.get('class_map'))
-    return now is None or now != on_disk
 
 
 def _find_segmentation(filename):
