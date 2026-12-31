@@ -2985,19 +2985,33 @@ async function pictureShownFor(filename) {
   }
 }
 
+// What identifies a mask beyond its id, which the server reuses (a merge
+// keeps the lower id and a new mask takes the next free one): its label, its
+// label code and the point it was created from.
+function maskIdentity(mask) {
+  return JSON.stringify([mask.label || '', mask.species || '', mask.source_x ?? null, mask.source_y ?? null]);
+}
+
 // Why one kept edit cannot be sent to its frame as it is now, or '' when it
-// can. `name` is its KEPT_EDIT_NAMES entry.
+// can: a drawn edit whose mask is gone, or whose id now names a mask with
+// another identity. `name` is its KEPT_EDIT_NAMES entry. The edit stays kept,
+// so nothing is lost before the person presses Drop.
 function keptEditBlocked(edit, name) {
-  if (edit.kind !== 'draw_edit' || currentData.masks.some(m => m.id === edit.maskId)) return '';
-  return `Mask ${edit.maskLabel} is no longer on ${edit.filename}, so its kept ${name} was not sent: `
-         + 'draw it again on the mask you want.';
+  if (edit.kind !== 'draw_edit') return '';
+  const now = currentData.masks.find(m => m.id === edit.maskId);
+  const redo = `, so its kept ${name} was not sent: press Drop, then draw it again on the mask you want.`;
+  if (!now) return `Mask ${edit.maskLabel} is no longer on ${edit.filename}` + redo;
+  if (edit.maskIdentity && maskIdentity(now) !== edit.maskIdentity) {
+    return `Mask ${now.label || ('#' + now.id)} on ${edit.filename} is no longer the mask your stroke was drawn on` + redo;
+  }
+  return '';
 }
 
 // Send again: reopen each kept edit's frame and send the edit to it as it is
 // now, oldest first, with what was armed when it was made. A frame that left
-// the batch, or a drawn edit whose mask is gone, drops that edit with a line
-// saying what to make again; a picture that does not show in time, or a new
-// refusal, keeps it and stops, so a later press carries on.
+// the batch drops that edit with a line saying what to make again; a drawn
+// edit whose mask is gone or is now another mask, a picture that does not
+// show in time, or a new refusal keeps it and stops, with a line saying why.
 async function sendKeptEdits() {
   let reopened = '';
   while (keptEdits.length) {
@@ -3021,8 +3035,8 @@ async function sendKeptEdits() {
       return;
     }
     const blocked = keptEditBlocked(edit, name);
-    keptEdits.shift(); refreshKeptLine();
     if (blocked) { setConflictStatus(blocked); return; }
+    keptEdits.shift(); refreshKeptLine();
     const before = keptEdits.length;
     if (edit.kind === 'add') await addMaskAt(edit.x, edit.y, edit);
     else if (edit.kind === 'add_box') await doBoxAdd(edit.box, edit);
@@ -6553,7 +6567,8 @@ async function submitDrawEdit(path, kept) {
   if (selectedMask < 0) return;
   const mask = currentData.masks[selectedMask];
   const filename = loadedFrameName();
-  const edit = {kind: 'draw_edit', filename, maskId: mask.id, maskLabel: mask.label || ('#' + mask.id), path};
+  const edit = {kind: 'draw_edit', filename, maskId: mask.id, maskLabel: mask.label || ('#' + mask.id),
+                maskIdentity: maskIdentity(mask), path};
 
   setStatus(`Applying draw edit (${path.length} pts)...`);
   const request = beginFrameRequest(filename);
