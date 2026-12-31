@@ -159,6 +159,7 @@
 
   function decisionCell(rec) {
     const td = document.createElement('td');
+    td.className = 'rel-decision-col';
     const kind = S.data.kinds[rec.kind];
     const now = current(rec);
     const sel = document.createElement('select');
@@ -188,6 +189,7 @@
       edit(rec, { decision: sel.value, relabel_to: sel.value === 'relabel' && target ? target.value : '' });
       td.parentElement.classList.toggle('is-undecided', !sel.value);
     });
+    td.append(noteInput(rec));
     if (rec.decided_by && !S.edits.has(rec.key)) {
       const who = document.createElement('div');
       who.className = 'rel-signed';
@@ -202,8 +204,8 @@
     return c ? c.words : value;
   }
 
-  function noteCell(rec) {
-    const td = document.createElement('td');
+  /** The note typed beside a decision; it sits in the decision cell, under the choice. */
+  function noteInput(rec) {
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'rel-note';
@@ -211,9 +213,9 @@
     input.value = current(rec).note || '';
     input.setAttribute('aria-label', 'Note for ' + (rec.image || rec.scope));
     input.title = 'Type why, in a few words. VEGA keeps the note beside the decision in the saved file.';
+    input.placeholder = 'Note';
     input.addEventListener('change', () => edit(rec, { note: input.value.trim() }));
-    td.append(input);
-    return td;
+    return input;
   }
 
   function textCell(text, cls, tip) {
@@ -246,7 +248,7 @@
     why.textContent = rec.reason;
     why.title = rec.reason;
     prop.append(word, why);
-    tr.append(prop, decisionCell(rec), noteCell(rec));
+    tr.append(prop, decisionCell(rec));
     return tr;
   }
 
