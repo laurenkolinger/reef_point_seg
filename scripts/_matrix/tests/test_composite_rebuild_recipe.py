@@ -107,6 +107,11 @@ def view(d):
     return out
 
 
+def meta_hash(d):
+    with open(os.path.join(d, "composite.json"), "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
 def meta(d):
     with open(os.path.join(d, "composite.json")) as fh:
         return json.load(fh)
@@ -144,6 +149,28 @@ def rebuild_keeps_the_recipe_and_drops_what_today_leaves_out():
         v = R.training_view(d)
         check(v.source == "release" and sorted(v.names) == sorted([N[101], N[102], N[104]]),
               f"Train reads the rebuilt set by its release: {sorted(v.names)}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def the_preview_says_what_a_rebuild_would_do_and_writes_nothing():
+    from _matrix.composite import build_composite, composite_root, preview_rebuild
+    root = fresh_root()
+    try:
+        build_composite(root, "set_p", ["PA"], by="LO")
+        d = os.path.join(composite_root(root), "set_p")
+        unfinish(root, N[103])
+        before = view(d)
+        pv = preview_rebuild(root, "set_p")
+        check(view(d) == before, "a preview leaves the set exactly as it was")
+        check(not os.path.exists(os.path.join(composite_root(root), "_superseded")), "and moves nothing aside")
+        check(pv.get("n_negatives_before") == 2 and pv.get("n_kept") == 1, f"it keeps 1 of 2: {pv}")
+        check(pv.get("left_out") == {"unanswered": 1}, f"and names why the other leaves: {pv.get('left_out')}")
+        note = pv.get("preview_sentence") or ""
+        check("keeps 1 of its 2 negatives" in note and note.endswith(".") and note.count(". ") == 0,
+              f"in one sentence: {note!r}")
+        check(pv.get("left_out_lines") and "open each and save it" in pv["left_out_lines"][0],
+              f"with the step that settles each reason: {pv.get('left_out_lines')}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -199,6 +226,15 @@ def refusals_change_nothing():
             except ValueError as e:
                 check("initials" in str(e), f"initials {by!r} are refused: {e}")
         check(view(d) == before, "and none of them touched the set")
+        names = sorted(os.listdir(os.path.join(d, "all_images"))), view(d)["composite.json"]
+        shutil.rmtree(os.path.join(root, RUN))
+        try:
+            rebuild_from_recipe(root, "set_x", "AL")
+            check(False, "a set whose project is gone is refused")
+        except ValueError as e:
+            check("no longer in the projects folder" in str(e), f"a set whose project is gone is refused: {e}")
+        check((sorted(os.listdir(os.path.join(d, "all_images"))), meta_hash(d)) == names,
+              "and the set is as it was")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -222,6 +258,15 @@ def the_route_and_the_page():
         check(r.status_code == 404, f"an unknown set -> 404: {r.status_code}")
         r = c.post("/matrix/api/composite/..%2Fescape/rebuild", json={"by": "AL"})
         check(r.status_code in (400, 404), f"a name that leaves the set folder is refused: {r.status_code}")
+        shot = view(os.path.join(root, "_composite", "set_w"))
+        r = c.post("/matrix/api/composite/set_w/rebuild", json={"preview": True})
+        body = r.get_json() or {}
+        check(r.status_code == 200 and "keeps 1 of its 2 negatives" in body.get("preview_sentence", ""),
+              f"a preview needs no initials and says what would change: {r.status_code} {body.get('preview_sentence')}")
+        check(view(os.path.join(root, "_composite", "set_w")) == shot, "and the preview wrote nothing")
+        r = c.post("/matrix/api/composite/set_w/rebuild", json={"preview": "yes", "by": "AL"})
+        check(r.status_code == 400 and "preview" in (r.get_json() or {}).get("error", ""),
+              f"a preview that is not true or false -> 400: {r.status_code}")
         r = c.post("/matrix/api/composite/set_w/rebuild", json={"by": "al"})
         body = r.get_json() or {}
         check(r.status_code == 200 and body.get("negatives_dropped") == [STEM[102]],
@@ -237,12 +282,16 @@ def the_route_and_the_page():
         check(tip > 0 and js[tip:i].count("Press this to rebuild") == 1,
               "and carries a tooltip that opens with what to press and what it does")
         check("rebuild_sentence" in js, "the row shows the rebuild's sentence")
+        check("preview: true" in js and "preview_sentence" in js,
+              "the first press asks for the preview and shows its sentence")
+        check('"Rebuild now"' in js, "and only a second press, on Rebuild now, replaces the set")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
 
 def main():
     for fn in (rebuild_keeps_the_recipe_and_drops_what_today_leaves_out,
+               the_preview_says_what_a_rebuild_would_do_and_writes_nothing,
                a_set_built_from_every_project_keeps_its_projects, refusals_change_nothing,
                the_route_and_the_page):
         print(f"\n== {fn.__name__}")
