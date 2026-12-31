@@ -108,6 +108,10 @@ class FakeVega:
         self.configs: dict[str, dict] = {"6": {}, "7": {}}
         self.proc: dict[int, dict] = {}
         self.starts = {6: 0, 7: 0}
+        # Like VEGA: a revision that moves with every settings save, and is
+        # required on every save and Start.
+        self.revision = 0
+        self.stale_refusals = 0
 
     def __call__(self, request, timeout=None):
         method = request.get_method()
@@ -127,15 +131,22 @@ class FakeVega:
             (run / "project.json").write_text("{}")
             return 200, {"ok": True, "run_dir": str(run)}
         if path == "/api/project/state":
-            return 200, ({"loaded": True, "state": {"project_dir": self.open_dir}}
+            return 200, ({"loaded": True, "state": {"project_dir": self.open_dir,
+                                                    "config_revision": f"rev-{self.revision}"}}
                          if self.open_dir else {"loaded": False})
         if path == "/api/project/open":
             self.opened.append(body["project_dir"])
             self.open_dir = body["project_dir"]
             return 200, {"success": True, "state": {"project_dir": self.open_dir}}
+        if path.startswith("/api/project/config/") or path.endswith("/run"):
+            body = dict(body)
+            if body.pop("_revision", None) != f"rev-{self.revision}":
+                self.stale_refusals += 1
+                return 409, {"error": "Project or settings changed. Reopen this project before saving."}
         if path.startswith("/api/project/config/"):
             self.configs[path.rsplit("/", 1)[1]].update(body)
-            return 200, {"success": True}
+            self.revision += 1
+            return 200, {"success": True, "config_revision": f"rev-{self.revision}"}
         if path.endswith("/run"):
             step = int(path.split("/")[3])
             self.starts[step] += 1
@@ -328,6 +339,7 @@ try:
     run_name = row["run_name"]
     check(run_name.startswith("TRAIN_coral_intel_t2aug_A0_replicate_"), "a unique run name")
     check(fake.configs["6"]["run_name"] == run_name, "the run name is saved before Start")
+    check(fake.stale_refusals == 0, "every save and Start carried the revision VEGA holds")
     check(fake.configs["6"]["model"] == "yolov8x.pt" and fake.configs["6"]["seed"] == 32,
           "the full config is saved for step 6")
     check(all(fake.configs["6"][k] == v for k, v in arms[0]["config"].items()),

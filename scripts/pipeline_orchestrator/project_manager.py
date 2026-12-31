@@ -434,7 +434,16 @@ def _replacement_mode(path: str | os.PathLike[str]) -> int:
 
 
 def _write_json_atomic(path: str, text: str) -> None:
-    """Replace a file's whole content with text, atomically.
+    """Replace a file's whole content with text (UTF-8), atomically.
+
+    path: the file to replace. text: its complete new content.
+    Returns: None. Raises as _write_bytes_atomic does.
+    """
+    _write_bytes_atomic(path, text.encode("utf-8"))
+
+
+def _write_bytes_atomic(path: str, data: bytes) -> None:
+    """Replace a file's whole content with data, atomically.
 
     Writes a uniquely named temporary file in the SAME directory (so the rename
     cannot cross a filesystem), flushes and fsyncs it, moves it onto path with
@@ -442,11 +451,14 @@ def _write_json_atomic(path: str, text: str) -> None:
     one. A process killed at any point leaves the old file untouched and at
     worst a temporary file, which _sweep_stale_temp_files clears later.
 
-    path: the file to replace. text: its complete new content.
+    path: the file to replace. data: its complete new content, as bytes.
     Returns: None.
-    Raises OSError naming path when the write fails; the temporary file is
-    removed first, so a failure leaves nothing behind.
+    Raises TypeError when data is not bytes, and OSError naming path when the
+    write fails; the temporary file is removed first, so a failure leaves
+    nothing behind.
     """
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError(f"_write_bytes_atomic needs bytes for {path}, got {type(data).__name__}")
     directory = str(Path(os.path.abspath(path)).parent)
     try:
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=TEMP_PREFIX,
@@ -457,8 +469,8 @@ def _write_json_atomic(path: str, text: str) -> None:
             f"{directory} ({exc.strerror or exc}). The project directory must "
             f"be writable.") from exc
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, _replacement_mode(path))
@@ -1050,6 +1062,87 @@ def update_project_file(project_dir: str | os.PathLike[str],
         _write_json_atomic(path, _serialize_state(state, path))
         _sweep_stale_temp_files(directory)
     return state
+
+
+# What roll_back_project_file answers: the exact earlier bytes went back, or
+# another writer's change was kept and only the refused request's part undone.
+ROLLBACK_RESTORED = "restored"
+ROLLBACK_MERGED = "merged"
+# Top-level keys a refused step request may have rewritten besides its step.
+_ROLLBACK_TOP_KEYS = ("updated_at", "name")
+
+
+def read_project_bytes(project_dir: str | os.PathLike[str]) -> bytes:
+    """The exact bytes of a project's project.json, read under the lock.
+
+    project_dir: the project folder.
+    Returns: the file's bytes.
+    Raises FileNotFoundError when there is no project.json and OSError naming
+    the file when it cannot be read.
+    """
+    directory = str(_abs_dir(project_dir))
+    path = project_file_path(directory)
+    with exclusive_project_lock(directory):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            raise FileNotFoundError(f"No {PROJECT_FILE_NAME} in {directory}") from None
+        except OSError as exc:
+            raise OSError(f"Cannot read {path}: {exc.strerror or exc}") from exc
+
+
+def roll_back_project_file(project_dir: str | os.PathLike[str], previous: bytes,
+                           step_key: str) -> str:
+    """Undo a refused step request's writes to project.json, under the lock.
+
+    A Start press that carries new settings saves them before the step's own
+    checks run, so the step is checked and launched with exactly what the page
+    showed. When the step is refused, this puts the file back. It rebuilds the
+    file as it is now with the refused step's entry and the top-level
+    updated_at and name taken from previous; when that equals previous (no
+    other writer touched the file meanwhile, the normal case) the exact earlier
+    bytes are written back, so the file is byte for byte what it was. When
+    another writer changed something else in the meantime (the launcher's
+    access stamp, an import record), that change is kept and only the refused
+    request's part is undone.
+
+    project_dir: the project folder. previous: the bytes of project.json read
+    before the request wrote anything. step_key: the steps key of the refused
+    step, such as "3".
+    Returns: ROLLBACK_RESTORED or ROLLBACK_MERGED.
+    Raises TypeError for bytes that are not bytes, ValueError when previous is
+    not a project state or has no such step, and OSError naming the file when
+    the write fails (the file then holds whatever the last good write left).
+    """
+    if not isinstance(previous, (bytes, bytearray)):
+        raise TypeError(f"roll_back_project_file needs bytes, got {type(previous).__name__}")
+    try:
+        before = json.loads(bytes(previous).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"The saved copy of {PROJECT_FILE_NAME} is not valid JSON: {exc}") from exc
+    if not isinstance(before, dict) or step_key not in (before.get("steps") or {}):
+        raise ValueError(f"The saved copy of {PROJECT_FILE_NAME} has no step {step_key!r}.")
+    directory = str(_abs_dir(project_dir))
+    path = project_file_path(directory)
+    with exclusive_project_lock(directory):
+        try:
+            now = read_project_file(directory)
+        except (OSError, ValueError):
+            now = None  # missing or corrupt now: the earlier bytes are the only good copy
+        if isinstance(now, dict) and isinstance(now.get("steps"), dict):
+            merged = copy.deepcopy(now)
+            merged["steps"][step_key] = copy.deepcopy(before["steps"][step_key])
+            for key in _ROLLBACK_TOP_KEYS:
+                if key in before:
+                    merged[key] = before[key]
+                else:
+                    merged.pop(key, None)
+            if merged != before:
+                _write_json_atomic(path, _serialize_state(merged, path))
+                return ROLLBACK_MERGED
+        _write_bytes_atomic(path, bytes(previous))
+    return ROLLBACK_RESTORED
 
 
 def _step_files(step_dir: str, pattern: str) -> list[str]:

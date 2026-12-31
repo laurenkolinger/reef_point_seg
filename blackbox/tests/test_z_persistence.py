@@ -61,3 +61,27 @@ def test_refuse_empty_or_ambiguous_selection(project, step, data):
     before = path.read_bytes()
     assert http.put(f'/api/project/config/{step}', json=dict(data,_revision=rev)).status_code == 400
     assert path.read_bytes() == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('labels', ['PA', 'MC, PA', 'mc'])
+def test_label_set_fixed_once_class_ids_exist(project, labels):
+    path, rev, http = project
+    export = path.parent / 'step4test_combinedAnnotate'
+    export.mkdir(parents=True, exist_ok=True)
+    (export / 'class_map.json').write_text('{"MC": 0}')
+    before = path.read_bytes()
+    res = http.put('/api/project/config/3', json={'_revision': rev, 'target_species': labels})
+    assert res.status_code == 409, res.text
+    assert 'MC = 0' in res.json()['error']
+    assert path.read_bytes() == before and (export / 'class_map.json').read_text() == '{"MC": 0}'
+    assert http.get('/api/project/state').json()['state']['steps']['3']['config']['target_species'] == 'MC'
+
+
+@pytest.mark.integration
+def test_oversized_settings_refused_unread(project):
+    path, rev, http = project
+    before = path.read_bytes()
+    res = http.put('/api/project/config/4', json={'_revision': rev, 'notes': 'x' * (2 * 1024 * 1024)})
+    assert res.status_code == 413, res.text
+    assert path.read_bytes() == before

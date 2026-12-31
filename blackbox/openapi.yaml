@@ -76,7 +76,8 @@ paths:
       responses:
         '200': {description: Configuration saved with new config_revision.}
         '400': {description: Invalid configuration.}
-        '409': {description: Stale revision or protected annotations.}
+        '409': {description: Stale revision, protected annotations, target labels fixed by the export's class ids, or a failed write; nothing is written.}
+        '413': {description: Body larger than 256 KB; nothing is read or written.}
   /api/project/open:
     post:
       operationId: open_project

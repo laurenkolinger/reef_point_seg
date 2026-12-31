@@ -933,10 +933,11 @@ def test_auto_project_name_js_wiring():
     check("renderProjectName()" in poll,
           "startPolling() completion branch reloads state but never calls renderProjectName()")
 
-    # runStep reads the refreshed name off the config PUT response.
+    # runStep reads the refreshed name off the Start answer, which saves the
+    # settings and runs in one request.
     run_body = _js_function_body(js, "runStep")
-    check("state.name = saved.name" in run_body,
-          "runStep() must copy the config PUT response's name into state.name")
+    check("state.name = data.name" in run_body,
+          "runStep() must copy the Start answer's name into state.name")
 
     # Picker paths that change the selection trigger the preview.
     for fn in ("selectAllStep3Labels", "removeStep3Chip", "renderStep3Labels"):

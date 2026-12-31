@@ -1675,6 +1675,21 @@ function parseProgressFromLog(step, lines) {
 
 // ── Run a step ──────────────────────────────────────────────────────────────
 
+/**
+ * Show what the project has saved for a step, never what a refused press
+ * asked for. For Choose Images this puts the label picker back on the saved
+ * target labels and rewrites the "Saved labels" line from the saved state.
+ * @param {number} step the chain step whose saved settings to show.
+ */
+function showSavedSettings(step) {
+    if (step !== 3 || !state?.steps?.['3']) return;
+    const saved = (state.steps['3'].config.target_species || '').trim();
+    setVal('s3-species', saved);
+    const labels = document.getElementById('saved-labels');
+    if (labels) labels.textContent = saved ? 'Saved labels · ' + saved : 'No labels selected';
+    renderStep3Labels();
+}
+
 async function runStep(step) {
     if (!state) return;
 
@@ -1689,38 +1704,45 @@ async function runStep(step) {
         return alert('Select at least one training class.');
     }
     const owner = state;
-    let saved;
+    // One request saves the panel settings and starts the step. The server
+    // checks the whole press first and, when the step is refused, puts the
+    // saved settings back byte for byte, so a refused press never changes
+    // what is saved. The page changes its own copy only after a success.
+    let data;
     try {
-        saved = await put(`/api/project/config/${step}`, { ...cfg, _revision: owner.config_revision });
+        data = await post(`/api/step/${step}/run`, { config: cfg, _revision: owner.config_revision });
     } catch (e) {
-        return alert('Save could not be verified. Check the connection and reopen this project.');
+        return alert('Start could not be verified. Check the connection and reopen this project.');
     }
-    if (owner !== state || !saved || !saved.success || !saved.config_revision) {
-        return alert(saved?.error || 'The project changed. Reopen the intended project.');
+    if (state !== owner) return;
+    if (!data || data._locked || data.error || !data.config_revision) {
+        if (data?._locked) {
+            return alert(data.message ||
+                'Under development. Please come back later. Email Lauren for questions.');
+        }
+        const why = data?.error || 'The project changed. Reopen the intended project.';
+        // The server kept the settings only when the step's process started
+        // before the error; the page then cannot tell what is saved.
+        if (data?.settings_saved === true) {
+            return alert('Error: ' + why + ' Reopen this project to see its saved settings.');
+        }
+        showSavedSettings(step);
+        return alert('Settings not saved. ' + why);
     }
-    state.config_revision = saved.config_revision;
+    state.config_revision = data.config_revision;
     Object.assign(state.steps[step].config, cfg);
-    const labels = document.getElementById('saved-labels');
-    if (step === 3 && labels) labels.textContent = 'Saved labels · ' + cfg.target_species;
-    // The config PUT returns the project's current name (auto names are rebuilt
-    // on every save), so the topbar tracks the rename right away.
-    if (saved && typeof saved.name === 'string' && saved.name) {
-        state.name = saved.name;
+    showSavedSettings(step);
+    // The run answer carries the project's current name (auto names are
+    // rebuilt on every save), so the topbar tracks the rename right away.
+    if (typeof data.name === 'string' && data.name) {
+        state.name = data.name;
         renderProjectName();
     }
-
     renderStepWarnings(step, []);
     // A state line about the last run (a restart VEGA could not account for, a
     // result that belonged to another project) is about that run and not this
     // one, so the new launch takes it off the screen.
     showStepStatusNote(step, 'warning', []);
-    const data = await post(`/api/step/${step}/run`, { _revision: saved.config_revision });
-    if (state !== owner) return;
-    if (data._locked) {
-        return alert(data.message ||
-            'Under development. Please come back later. Email Lauren for questions.');
-    }
-    if (data.error) return alert('Error: ' + data.error);
     // The run went ahead; anything the route wants read alongside it (an
     // auto-filled image size, a size mismatch) shows under the result line.
     renderStepWarnings(step, data.warnings);

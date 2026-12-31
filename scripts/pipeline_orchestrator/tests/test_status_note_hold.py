@@ -93,7 +93,8 @@ stopBtn.title = %s;
 
 def _server(stop_status, stop_body, status_body):
     """A fetch stub answering Stop, the status poll, its log read, and every
-    other route (the config PUT and run POST that Run makes) with success.
+    other route (the run POST that Run makes, which saves the settings too)
+    with success and a new config_revision.
 
     Parameters:
         stop_status: HTTP status for POST /api/step/6/stop.
@@ -114,7 +115,7 @@ fetch = (url, opts) => {
   if (url.indexOf('/status') >= 0) return answer(200, statusBody);
   if (url.indexOf('/log') >= 0) return answer(200, { lines: [], offset: 0, dropped: 0 });
   if (url.indexOf('/reset') >= 0) return answer(200, { success: true, state: state });
-  return answer(200, { success: true, warnings: [] });
+  return answer(200, { success: true, warnings: [], config_revision: 'rev-after-start' });
 };
 let tickFn = null;
 const tick = async () => {

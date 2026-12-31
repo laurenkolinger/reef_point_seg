@@ -1567,7 +1567,7 @@ def test_a_new_launch_takes_the_old_state_line_off_the_screen():
     """A state line is about the run that produced it. Pressing Run again
     clears it before the new run starts, so a sentence about a restart never
     sits over a live run."""
-    out = _drive(_HONEST_STATE + _stop_server(200, "{ success: true, warnings: [] }")
+    out = _drive(_HONEST_STATE + _stop_server(200, "{ success: true, warnings: [], config_revision: 'r2' }")
                  + "showStepStatusNote(6, 'warning', 'a sentence about the last run');"
                  + "(async () => { const before = panelRead(6).note;"
                  + "  await runStep(6); await settle();"

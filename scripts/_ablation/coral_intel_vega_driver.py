@@ -331,13 +331,29 @@ class VegaClient:
         doc = self.require("GET", "/api/project/state")
         return str((doc.get("state") or {}).get("project_dir") or "") if doc.get("loaded") else ""
 
+    def config_revision(self) -> str:
+        """The open project's config_revision, which every save and Start must send.
+
+        VEGA refuses a settings save or a Start whose revision is not the one
+        it holds, so a stale client can never overwrite another window's
+        settings. Raises VegaError when no project is open or VEGA gives none.
+        """
+        doc = self.require("GET", "/api/project/state")
+        revision = (doc.get("state") or {}).get("config_revision") if doc.get("loaded") else None
+        if not isinstance(revision, str) or not revision:
+            raise VegaError("VEGA answered no config_revision for the open project; "
+                            "open the project before saving or starting a step.")
+        return revision
+
     def put_config(self, step: int, config: Mapping[str, Any]) -> None:
         """Save a step's panel settings into the open project."""
-        self.require("PUT", f"/api/project/config/{step}", dict(config))
+        body = dict(config)
+        body["_revision"] = self.config_revision()
+        self.require("PUT", f"/api/project/config/{step}", body)
 
     def start(self, step: int) -> tuple[int, dict[str, Any]]:
         """Press Start on a step; returns VEGA's status code and answer."""
-        return self.call("POST", f"/api/step/{step}/run", {})
+        return self.call("POST", f"/api/step/{step}/run", {"_revision": self.config_revision()})
 
     def status(self, step: int) -> dict[str, Any]:
         """Poll a step's process; this poll is also what records completion."""
