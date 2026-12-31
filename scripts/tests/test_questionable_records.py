@@ -595,6 +595,45 @@ def test_a_label_recorded_absent_changes_only_that_label():
         check(fh.read() == PA + '\n' + SS + '\n', "K2, with no record, is unchanged")
 
 
+def test_a_release_is_never_written_where_vega_reads_projects_or_sets():
+    """D3: a release folder inside any person's project, the training sets
+    folder or the projects folder itself is refused; the next list reads no
+    release as a source; with no folder named, the release goes under the
+    module's folder of the data home."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_where_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    d = tmpdir('a06_where_out_')
+    path = _write(decide_to_build(listed(root)), d)
+    for out in (os.path.join(root, 'run_26-09-16_LO', 'thesis_release'),
+                os.path.join(root, '_composite', 'thesis_release'),
+                os.path.join(root, 'thesis_release')):
+        _refused(path, src, out, ['projects folder', root])
+    scopes = sorted({r['scope'] for r in listed(root)})
+    Q.apply_decisions(path, src, os.path.join(d, 'release'))
+    check(sorted({r['scope'] for r in listed(root)}) == scopes, "the next list reads the same sources, no release")
+    home = tmpdir('a06_where_home_')
+    settings = os.path.join(home, 'pipeline.yaml')
+    with open(settings, 'w') as fh:
+        fh.write("version: 1\npaths:\n  vicarius_root: /mnt/rip/vicarius_drive/vicarius\n"
+                 "  run_snapshots_dir: ''\nvicarius:\n  module_name: reef_point_seg\n")
+    saved = {k: os.environ.get(k) for k in ('VICARIUS_DATA_HOME', 'VICARIUS_MACHINE_FILE', 'TCRMP_CONFIG_PATH')}
+    os.environ.update({'VICARIUS_DATA_HOME': os.path.join(home, 'data'), 'TCRMP_CONFIG_PATH': settings,
+                       'VICARIUS_MACHINE_FILE': os.path.join(home, 'no_machine.json')})
+    try:
+        os.mkdir(os.path.join(home, 'data'))
+        summary = Q.apply_decisions(path, src, None)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    where = os.path.join(home, 'data', 'reef_point_seg', 'releases')
+    check(os.path.dirname(summary['out']) == where and os.path.basename(summary['out']).startswith('26-10-04_AT_release_'),
+          f"with no folder named, the release goes under the module's data folder: {summary['out']}")
+    check(sorted(R.read_release(summary['out'])['images']) == sorted(R.read_release(os.path.join(d, 'release'))['images']),
+          "and holds what the named folder holds")
+
+
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
     root, proj = stand_in('a06_hostile_')
     src = os.path.join(proj, 'step4test_combinedAnnotate')
