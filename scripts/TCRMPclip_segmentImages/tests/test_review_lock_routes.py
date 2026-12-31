@@ -318,24 +318,20 @@ def test_add_refuses_a_category_only_payload():
 
 
 def test_relabel_refuses_adding_a_tag():
-    # PUT /masks on this app carries statuses only: there is no relabel field,
-    # so a relabel body is inert and cannot write either arm of the tag. The
-    # status half of the same call must keep working.
-    source = inspect.getsource(A.update_masks)
-    body = source.replace(A.update_masks.__doc__ or '', '')
-    check('relabel' not in body,
-          'PUT /masks reads no relabel field, so it cannot write a species or '
-          'a review flag; a relabel field added here needs the same refusal '
-          'POST /add carries')
+    # PUT /masks takes the category popup's label in its relabel field, so it
+    # carries the same refusal POST /add does: a relabel asking for either arm
+    # of the tag, in any spelling, is refused whole with the shared 409 and
+    # writes nothing, the status in the same body included.
     before = copy.deepcopy(_by_id(0))
     for fragment, why in REVIEW_SPELLINGS:
         r = _CLIENT.put(f'/api/image/{FRAME}/masks',
-                        json={'relabel': {'0': dict(fragment)}})
-        check(r.status_code == 200,
-              f'relabel body with {why}: route still answers, got {r.status_code}')
+                        json={'updates': {'0': 'accepted'}, 'relabel': {'0': dict(fragment)}})
+        body = r.get_json(silent=True) or {}
+        check(r.status_code == 409 and body.get('review_locked') is True,
+              f'relabel body with {why}: refused with the shared 409, got {r.status_code} {body}')
         after = _by_id(0)
-        check(after['species'] == before['species'],
-              f'relabel body with {why}: species unchanged, got {after["species"]!r}')
+        check(after['species'] == before['species'] and after.get('status') == before.get('status'),
+              f'relabel body with {why}: species and status unchanged, got {after}')
         check(A._is_review(after) is False,
               f'relabel body with {why}: no tag was written, got {after}')
 
