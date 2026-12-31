@@ -98,15 +98,21 @@ def test_rebuild_preview_writes_nothing(client, new_project, projects_dir):
     set_dir = Path(projects_dir) / "_composite" / "bb_rebuild_set"
     (set_dir / "all_images").mkdir(parents=True)
     (set_dir / "all_labels").mkdir()
+    stem = "TCRMP20161003_clip_BPT_T101"
+    (set_dir / "all_images" / f"{stem}.jpg").write_bytes(b"x")
+    (set_dir / "all_labels" / f"{stem}.txt").write_text("")
+    (set_dir / "release.json").write_text(json.dumps({"schema_version": 1, "images": {f"{stem}.jpg": f"{stem}.txt"}}))
     (set_dir / "composite.json").write_text(json.dumps({
         "name": "bb_rebuild_set", "labels": ["PA"], "source_types": None,
-        "projects": [project_id], "negatives": ["TCRMP20161003_clip_BPT_T101"]}))
+        "projects": [project_id], "negatives": [stem]}))
     before = _tree(Path(projects_dir))
     http = client.get_httpx_client()
     reply = http.post("/matrix/api/composite/bb_rebuild_set/rebuild", json={"preview": True})
     assert reply.status_code == 200, reply.text
     body = reply.json()
-    assert body["account"]["negatives_before"] == 1 and body["account_lines"], body
+    # The set holds one negative; the fresh project holds no record of it, so a rebuild drops it.
+    assert body["account"]["pictures_before"] == 1 and body["account"]["negatives_before"] == 1, body
+    assert body["account"]["negatives_dropped"] == {"no_record": 1} and len(body["account_lines"]) == 3, body
     assert _tree(Path(projects_dir)) == before
     missing = http.post("/matrix/api/composite/bb_no_such_set/rebuild", json={"preview": True})
     assert missing.status_code == 404, missing.text
