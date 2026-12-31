@@ -2303,9 +2303,10 @@ window.addEventListener('beforeunload', warnBeforeClose);
 // revision): the server's sentence goes in the lasting line, as a refused
 // accept's does, and true comes back so the caller adds nothing. False for
 // any other answer, which the caller reports as before.
-function bindingRefused(data) {
+function bindingRefused(data, filename) {
   if (!data || !data.binding || !data.error) return false;
-  setConflictStatus(data.error);
+  const elsewhere = filename && filename !== loadedFrameName();
+  setConflictStatus(elsewhere ? `Frame ${filename}: ${data.error}` : data.error);
   return true;
 }
 
@@ -3316,7 +3317,7 @@ async function scanReviewAccept() {
       body: JSON.stringify({mask: c}),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, fn); return; }
     if (data.ok && data.mask) {
       currentData.masks.push(data.mask);
       renderMaskList();
@@ -3701,7 +3702,7 @@ async function doRefine(clickX, clickY, clickLabel) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       // Update mask in place
       Object.assign(mask, data.mask);
@@ -3745,7 +3746,7 @@ async function doBoxRedraw(imgBox) {
       body: JSON.stringify({ mask_id: mask.id, box: imgBox, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return false;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return false; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -3828,7 +3829,7 @@ async function rerunPrompt(m) {
       body: JSON.stringify({ mask_id: m.id, rerun: true, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return false;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return false; }
     if (data.ok && data.mask) {
       Object.assign(m, data.mask);
       applyAffected(data.affected);
@@ -3882,7 +3883,7 @@ async function mergeCheckedMasks() {
       body: JSON.stringify({ mask_ids: ids, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (!data.ok) { bindingRefused(data) || setStatus('Merge failed: ' + (data.error || 'unknown')); return; }
     // The survivor is whichever mask the backend kept (lowest id); everything in
     // removed_ids is gone. Adopt by id, never by position.
@@ -3922,7 +3923,7 @@ async function doMerge(idxA, idxB) {
       body: JSON.stringify({ mask_id_a: maskA.id, mask_id_b: maskB.id }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // The survivor is the LOWER id, which may be maskB. Adopt the response
       // onto whichever local mask carries the returned id; never assume maskA.
@@ -3963,7 +3964,7 @@ async function mergeSameId() {
       headers: {'Content-Type': 'application/json'},
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // Preserve the selected mask's identity across the rebuild if possible.
       const selId = (selectedMask >= 0 && currentData.masks[selectedMask])
@@ -4023,7 +4024,7 @@ async function reloadSegmentations() {
       body: JSON.stringify({ filename }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // The server merged fields onto its own in-memory masks; pull the fresh
       // copy so the canvas + list reflect the imported IDs. Keep the current
@@ -4129,7 +4130,7 @@ async function doExemplarScan(mode) {
       body: JSON.stringify(body),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // Candidates are EPHEMERAL (Task 12): hold them client-side in
       // scanCandidates[] and show them in the second panel. They are NOT pushed
@@ -4300,7 +4301,7 @@ async function addMaskAt(imgX, imgY) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added: refine now, Enter to accept`);
@@ -4340,7 +4341,7 @@ async function doBoxAdd(imgBox) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added from box: refine now, Enter to accept`);
@@ -4827,7 +4828,7 @@ async function undoRefine() {
       body: JSON.stringify({ mask_id: mask.id, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       setStatus(`Undo (${data.remaining_undos} edits left)`);
@@ -5258,7 +5259,7 @@ async function submitDrawEdit(path) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
