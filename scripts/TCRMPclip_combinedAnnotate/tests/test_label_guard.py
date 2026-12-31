@@ -224,12 +224,13 @@ check(stats.get('blocked_unlabeled') == 1,
 check(stats.get('exported_masks', 0) == 0,
       f"no mask lines exported for the blocked mask (got {stats.get('exported_masks')})")
 
+# An accepted mask with no label means something was outlined there, so the
+# frame is never written as a negative (A04): it is left out and counted.
 label_path = os.path.join(export_dir2, "all_labels", "BLOCKED.txt")
-if os.path.exists(label_path):
-    label_content = open(label_path).read().strip()
-    check(label_content == "", "blocked mask excluded from the label file (empty label, treated as negative)")
-else:
-    check(False, "label file should exist (frame exported as a negative once its only mask is blocked)")
+check(not os.path.exists(label_path),
+      "no label file for a frame whose only mask is accepted with no label (never a negative)")
+check(stats.get('left_out') == {'unlabelled': 1},
+      f"the frame is counted as left out, unlabelled (got {stats.get('left_out')})")
 
 print("PASS" if _fail == 0 else f"{_fail} FAILED")
 sys.exit(1 if _fail else 0)
