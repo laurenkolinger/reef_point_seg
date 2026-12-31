@@ -68,7 +68,27 @@ def _blocked_popen(*_a, **_k):
     raise RuntimeError('subprocess.Popen blocked in tests')
 
 
-subprocess.run = lambda *a, **k: _FakeCompleted()
+_REAL_POPEN = subprocess.Popen
+
+
+def _is_reader_read(argv):
+    """True for the one command let through: git reading the site package's reader at a tag (read only)."""
+    return (isinstance(argv, list) and len(argv) == 5 and argv[0] == '/usr/bin/git' and argv[1] == '-C'
+            and argv[3] == 'show' and argv[4].endswith(':tcrmp_site_metadata/reader.py'))
+
+
+def _run(*a, **k):
+    """Every command is stubbed except the read-only git show of the site table's reader."""
+    argv = a[0] if a else k.get('args')
+    if not _is_reader_read(argv):
+        return _FakeCompleted()
+    with _REAL_POPEN(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                     env=k.get('env')) as p:
+        out, err = p.communicate(timeout=k.get('timeout'))
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+subprocess.run = _run
 subprocess.Popen = _blocked_popen
 
 import test_questionable_records as QT  # noqa: E402
@@ -262,6 +282,13 @@ def test_save_refuses_in_words():
 
 
 # ---------------------------------------------------------------- build, freeze, verify
+# A project whose frames carry TCRMP names, so each frame's site and transect can be read.
+TCRMP_FRAMES = {'TCRMP20141208_clip_CRB_T108.jpeg': FT._pos('PA'), 'TCRMP20141208_clip_CRB_T512.jpeg': FT._pos('PA'),
+                'TCRMP20160301_clip_MSR_T601.jpeg': FT._pos('PA'),
+                'TCRMP20151003_clip_CST_T201.jpeg': ({'masks': [], 'reviewed': True, 'label_outcomes': QT._absent()},
+                                                     '')}
+
+
 def test_build_freeze_and_verify():
     def body(w):
         recs = w.records()['records']
@@ -293,11 +320,22 @@ def test_build_freeze_and_verify():
               f"a release names its classes in full: {rel}")
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
                                     'by': 'at'}), 400, ['capital'])
+        refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
+                                    'by': 'AT'}), 400, ['no site code', 'nothing was frozen'])
+        check(w.files('freezes') == [], "N12: frames whose names carry no site code freeze nothing")
+        QT.make_project(w.root, 'run_26-12-01_AT', TCRMP_FRAMES)
+        code, data = w.post('/decisions', {'owner': 'AT', 'by': 'AT', 'decisions': proposals(w.records()['records'])})
+        check(code == 200 and data['undecided'] == 0, f"the TCRMP-named project decided: {data}")
+        code, data = w.post('/build', {'owner': 'AT', 'scopes': ['26-12-01_AT']})
+        check(code == 200 and len(data['built']) == 1, f"its release built: {code} {data}")
+        built = data['built'][0]
         code, data = w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
                                         'by': 'AT'})
-        check(code == 200 and data['file'] == 'freeze_thesis-v1.json' and data['images'] > 0
+        check(code == 200 and data['file'] == 'freeze_thesis-v1.json' and data['images'] == len(TCRMP_FRAMES)
               and len(data['freeze_sha256']) == 64, f"frozen: {code} {data}")
-        check(w.files('freezes') == ['freeze_thesis-v1.json'], "the freeze is under the freezes folder")
+        check(w.files('freezes') == ['freeze_thesis-v1.json', 'site_tables']
+              and len(os.listdir(os.path.join(w.home, 'freezes', 'site_tables'))) == 2,
+              f"the freeze and its kept site table are under the freezes folder: {w.files('freezes')}")
         refusal(*w.post('/freeze', {'releases': [built['release']], 'classes': ['PA'], 'version': 'thesis-v1',
                                     'by': 'AT'}), 400, ['thesis-v1'])
         refusal(*w.post('/freeze', {'releases': ['../' + built['release']], 'classes': ['PA'],

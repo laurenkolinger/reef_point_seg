@@ -413,8 +413,10 @@ def test_three_makes_at_once_write_one_freeze():
     check(while_held == ([None, None, None], []), f"no make writes while the folder lock is held: {while_held}")
     codes = sorted(c for c, _e in results)
     check(codes == [0, 2, 2] and all('thesis-v1' in e for c, e in results if c), f"one make wins: {codes} {results}")
-    written = os.listdir(d)
-    check(len(written) == 1, f"one freeze and no temporary file beside it: {written}")
+    written = sorted(n for n in os.listdir(d) if n != 'site_tables')
+    kept = sorted(os.listdir(os.path.join(d, 'site_tables')))
+    check(len(written) == 1 and kept == ['TCRMP_site_metadata_v0.1.0.reader.py', 'TCRMP_site_metadata_v0.1.0.zip'],
+          f"one freeze, its kept site table, and no temporary file beside them: {written} {kept}")
     check(F.verify_freeze(os.path.join(d, written[0]))['problems'] == [], "the one written verifies")
 
 
@@ -481,7 +483,9 @@ def test_a_version_name_is_used_once():
     refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2'),
             ['replaces', 'freeze_a.json'])
     make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2', supersedes=v1)
-    check(sorted(os.listdir(d)) == ['freeze_a.json', 'freeze_b.json'], f"two freezes, two versions: {os.listdir(d)}")
+    check(sorted(os.listdir(d)) == ['freeze_a.json', 'freeze_b.json', 'site_tables']
+          and len(os.listdir(os.path.join(d, 'site_tables'))) == 2,
+          f"two freezes, two versions, one kept copy of their release: {os.listdir(d)}")
     e = QT.tmpdir('a07_ver1_race_')
     cmds = [[PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC', '--version',
              'thesis-v1', '--by', 'AT', '--out', os.path.join(e, f'freeze_{n}.json')] for n in range(3)]
@@ -490,7 +494,7 @@ def test_a_version_name_is_used_once():
     for p in procs:
         p.stdout.close()
         p.stderr.close()
-    check(codes == [0, 2, 2] and len(os.listdir(e)) == 1,
+    check(codes == [0, 2, 2] and len([n for n in os.listdir(e) if n.endswith('.json')]) == 1,
           f"three makes of one version at once into three files: one wins: {codes} {os.listdir(e)}")
 
 

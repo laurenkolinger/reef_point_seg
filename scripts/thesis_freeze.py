@@ -18,11 +18,14 @@ Inputs:  make    --release   a release folder from the decisions step (repeatabl
                  --out       the freeze file to write (never overwritten)
                  --split-manifest  a split_manifest.json whose pins win (optional)
                  --supersedes      the freeze this one replaces (optional)
-                 --site-table      the TCRMP site package to read site codes
-                                   through (optional; scripts/site_table.py
-                                   says where it is found otherwise)
+                 --site-table      a release zip of the TCRMP site package to
+                                   read site codes through (optional; the
+                                   newest release otherwise, as
+                                   scripts/site_table.py finds it)
          verify  --freeze    a freeze file
-Outputs: make writes the freeze file (JSON, read only) and prints its counts;
+Outputs: make writes the freeze file (JSON, read only) and, beside it in
+         site_tables/, read-only copies of the site table release and its
+         reader (shared by freezes of the same release), and prints its counts;
          verify prints one line per problem and the count. Exit 0 when made or
          verified, 1 when verify finds a problem, 2 when make refuses.
 
@@ -38,8 +41,12 @@ Every site code an image name carries is read through the TCRMP site table
 (scripts/site_table.py), its aliases first, so one site under two codes is
 one site: MSR and MRS are both Meri Shoal. The site counts and the rule
 against a transect in two splits go by the site read, each site is written
-with its name, a code the table cannot read refuses the freeze, and the
-freeze records the table's version and hash, which verify checks.
+with its name, and a code the table cannot read, or an image name with no
+site code, refuses the freeze. The table is read only from a release (a zip
+the package's release list holds); the freeze keeps the release zip and the
+reader of its tag beside it and records their hashes, and verify checks both
+and reads every site from them, so a freeze stays verifiable after the
+package moves on.
 
 An image whose project never asked a thesis class is recorded as not asked
 for it and is never one of its negatives; an image any release excluded is
@@ -75,7 +82,15 @@ FREEZE_KIND = 'vega_thesis_freeze'
 # 3 (2026-12-31): every image carries its site, read through the TCRMP site
 # table, and the freeze carries site_table (source, form, version, sha256,
 # reader and the codes read); the holdout names each site.
-SCHEMA_VERSION = 3
+# 4 (2026-12-31): the site table is read only from a release zip the
+# package's release list holds; site_table records zip_file, release_list and
+# kept (the zip and the reader of its tag, copied into site_tables/ beside the
+# freeze file), and verify reads every site from the kept copies; an image name
+# with no site code refuses the freeze, so holdout.images_without_site is gone.
+# Older freezes: a schema 3 freeze made from a release zip is checked against
+# that zip where it was; one made from a package folder is reported as not
+# re-verifiable against a release, never as changed.
+SCHEMA_VERSION = 4
 VALID_TRANSECTS, TEST_TRANSECTS = {5}, {6}
 CODE_RE = re.compile(r'^[A-Za-z0-9_]{1,16}$')
 VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -370,8 +385,7 @@ def read_sites(images, table):
     """Set each image's 'site' to the site its name's code means in the site table.
 
     Args:
-        images: the frozen images (dicts with 'name'); 'site' is set on each,
-            None for a name that carries no site code.
+        images: the frozen images (dicts with 'name'); 'site' is set on each.
         table: a site_table.SiteTable.
 
     Returns:
@@ -379,13 +393,15 @@ def read_sites(images, table):
 
     Raises:
         FreezeError: a code the table cannot read, named with an image that
-            carries it; nothing is frozen then.
+            carries it, or an image name with no site code; nothing is frozen
+            then.
     """
-    read, unread = {}, defaultdict(list)
+    read, unread, no_code = {}, defaultdict(list), []
     for i in images:
         code = ST.code_in_name(i['name'])
         i['site'] = None
         if code is None:
+            no_code.append(i['name'])
             continue
         if code not in read and code not in unread:
             try:
@@ -404,6 +420,11 @@ def read_sites(images, table):
         raise FreezeError(f"The site code {code} in {names[0]}{more} is not in the TCRMP site table version "
                           f"{table.version} ({table.source}){others}, so nothing was frozen: add the code to the "
                           "site table, or leave those images out of the releases, and make the freeze again.")
+    if no_code:
+        more = (f" and {len(no_code) - 1:,} more images" if len(no_code) > 1 else '')
+        raise FreezeError(f"{no_code[0]}{more} {'carry' if more else 'carries'} no site code in the name, so the "
+                          "freeze cannot show which transect of which site it belongs to, and nothing was frozen: "
+                          "leave such images out of the releases, and make the freeze again.")
     return dict(sorted(read.items()))
 
 
@@ -455,12 +476,9 @@ def holdout(images, split, table, codes_read):
         table: the site table the sites were read through.
         codes_read: {code as written: site} (read_sites).
     """
-    sites, without = defaultdict(set), 0
+    sites = defaultdict(set)
     for i in images:
-        if i.get('site'):
-            sites[i['split']].add(i['site'])
-        else:
-            without += 1
+        sites[i['split']].add(i['site'])
     held = sites['valid'] | sites['test']
     shared = sorted(held & sites['train'])
     pins = ''
@@ -474,14 +492,10 @@ def holdout(images, split, table, codes_read):
                  f"{' (' + ', '.join(table.named(c) for c in shared) + ')' if shared else ''}, so results on these "
                  f"splits {'cannot' if shared else 'alone do not'} establish generalization to reef sites the model "
                  f"has not seen. Sites are read through the TCRMP site table version {table.version}"
-                 f"{': ' + read_as if read_as else ''}."
-                 + (f" {without:,} {'image carries' if without == 1 else 'images carry'} no site code in "
-                    f"{'its name' if without == 1 else 'their names'} and {'counts' if without == 1 else 'count'} "
-                    "toward no site." if without else ''))
+                 f"{': ' + read_as if read_as else ''}.")
     every = sorted(set().union(*sites.values())) if sites else []
     return {'statement': statement, 'sites': {k: sorted(v) for k, v in sorted(sites.items())},
-            'site_names': {c: table.name(c) for c in every}, 'sites_in_train_and_holdout': shared,
-            'images_without_site': without}
+            'site_names': {c: table.name(c) for c in every}, 'sites_in_train_and_holdout': shared}
 
 
 def load_freeze(path):
@@ -577,6 +591,13 @@ def _write_read_only(path, freeze):
         os.unlink(tmp)
 
 
+def _take_back(paths):
+    """Remove files this run wrote (read only as written), when its freeze is refused."""
+    for p in paths:
+        os.chmod(p, READ_ONLY | stat.S_IWUSR)
+        os.unlink(p)
+
+
 def make_freeze(releases, out, classes, version, by, split_manifest=None, supersedes=None, site_table=None):
     """Freeze a thesis dataset from decided releases into a new freeze file.
 
@@ -588,8 +609,8 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
         by: the initials of the person freezing.
         split_manifest: a split_manifest.json whose pins win, or None.
         supersedes: the freeze file this one replaces, or None.
-        site_table: the TCRMP site package (a release zip or a folder), or
-            None for the one scripts/site_table.py finds.
+        site_table: a release zip of the TCRMP site package, or None for
+            the one scripts/site_table.py finds (the newest release).
 
     Returns:
         {'out', 'images', 'splits', 'exclusions', 'verified', HASH_FIELD}.
@@ -632,7 +653,7 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
               'split': {**split_record, 'counts': dict(sorted(Counter(i['split'] for i in images).items()))},
               'exclusions': exclusions_of(excluded, held),
               'asked': asked_record(images, list(classes)),
-              'site_table': {**table.record(), 'codes_read': codes_read},
+              'site_table': {**table.record(), 'kept': ST.kept_names(table), 'codes_read': codes_read},
               'supersedes': None}
     freeze['images'] = []
     for i in images:
@@ -644,16 +665,24 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
         freeze['supersedes'] = supersedes_record(supersedes, version, list(classes), [i['name'] for i in images])
     lock = R.LocalLock(os.path.dirname(out))
     lock.take()
+    made = []
     try:
         check_version(os.path.dirname(out), version, supersedes)
+        try:
+            _kept, made = ST.keep(table, os.path.dirname(out))
+        except ST.SiteTableError as e:
+            raise FreezeError(f"{e} Nothing was frozen.") from e
         freeze[HASH_FIELD] = content_sha(freeze)
-        _write_read_only(out, freeze)
+        try:
+            _write_read_only(out, freeze)
+        except FreezeError:
+            _take_back(made)
+            raise
     finally:
         lock.release()
     result = verify_freeze(out)
     if result['problems']:
-        os.chmod(out, READ_ONLY | stat.S_IWUSR)
-        os.unlink(out)  # this run's own file: it did not read back
+        _take_back([out] + made)  # this run's own files: the freeze did not read back
         raise FreezeError(f"The freeze file {out} did not verify on its second read, so it was taken back: "
                           + '; '.join(result['problems'][:5]))
     _print_step(3, f"freeze file written to {out} and verified by a second read")
@@ -710,6 +739,25 @@ def _verify_image(freeze, image, problems):
         problems.append(f"The frozen label text of {image['name']} cannot be made ({e}).")
 
 
+def _verify_site_table(freeze, folder, problems):
+    """Check the site table the freeze keeps, and read every code it recorded again from it."""
+    record = freeze.get('site_table') or {}
+    found, table = ST.verify_record(record, folder)
+    problems.extend(found)
+    if table is None:
+        return
+    for code, site in (record.get('codes_read') or {}).items():
+        try:
+            now = table.resolve(code)
+        except ST.SiteTableError as e:
+            problems.append(f"The site table the freeze keeps cannot read {code}, which the freeze records as "
+                            f"{site} ({e}).")
+            continue
+        if now != site:
+            problems.append(f"The freeze records {code} as {site}, but the site table it keeps reads {code} as "
+                            f"{table.named(now)}.")
+
+
 def verify_freeze(path, expect=None):
     """Read a freeze file again and check everything it names.
 
@@ -734,7 +782,7 @@ def verify_freeze(path, expect=None):
             _verify_release(rel, problems)
         for image in freeze['images']:
             _verify_image(freeze, image, problems)
-        problems.extend(ST.verify_record(freeze.get('site_table')))
+        _verify_site_table(freeze, os.path.dirname(os.path.abspath(path)), problems)
         manifest = (freeze.get('split') or {}).get('manifest')
         if manifest and (not os.path.isfile(manifest) or sha_file(manifest) != freeze['split']['manifest_sha256']):
             problems.append(f"The split manifest {manifest} is missing or changed since the freeze.")
@@ -756,7 +804,8 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--split-manifest')
     p.add_argument('--supersedes')
-    p.add_argument('--site-table', help='The TCRMP site package, a release zip or a folder (optional).')
+    p.add_argument('--site-table', help='A release zip of the TCRMP site package (optional; the newest release '
+                                        'otherwise).')
     p = sub.add_parser('verify', help='Check a freeze file and everything it names.')
     p.add_argument('--freeze', required=True)
     p.add_argument('--expect', help='The freeze_sha256 a thesis cites; verify fails when the file holds another.')

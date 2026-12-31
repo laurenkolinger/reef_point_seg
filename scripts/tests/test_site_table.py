@@ -225,8 +225,13 @@ def test_the_default_is_the_newest_release_built_by_the_package():
           and sha(built) == row['zip_sha256'], f"the newest release, built into the data folder: {t.record()}")
     check(git(clone, 'status', '--porcelain', '--ignored') == before, "nothing was written into the clone")
     stamp = os.stat(built).st_mtime_ns, os.stat(built).st_ino
-    ST._CACHE.clear()
-    ST.load(None, path)
+    main = os.path.join(clone, 'tcrmp_site_metadata', '__main__.py')
+    os.rename(main, main + '.away')  # the package's command cannot run now, so a second build would refuse
+    try:
+        ST._CACHE.clear()
+        ST.load(None, path)
+    finally:
+        os.rename(main + '.away', main)
     check((os.stat(built).st_mtime_ns, os.stat(built).st_ino) == stamp, "a release already there is not built again")
     os.chmod(built, 0o644)
     with open(built, 'ab') as fh:
