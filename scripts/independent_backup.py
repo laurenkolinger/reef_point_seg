@@ -440,7 +440,7 @@ def select_projects(roots: list, names: list) -> list:
 
 # ---------------------------------------------------------------- walking and links
 def walk_tree(folder: Path, prefix: str, images: bool) -> Iterator[tuple]:
-    """Yield (backup relative path, source path, 'file'|'link'|'other'|'unreadable') under folder.
+    """Yield (backup relative path, source path, 'dir'|'file'|'link'|'other'|'unreadable') under folder.
 
     Left out: folders named in EXCLUDED_DIRS, and folders named raw when images is False.
     A linked folder is yielded as a link and never entered.
@@ -449,6 +449,7 @@ def walk_tree(folder: Path, prefix: str, images: bool) -> Iterator[tuple]:
     for root, dirs, files in os.walk(folder, followlinks=False, onerror=errors.append):
         rel_root = os.path.relpath(root, folder)
         base = prefix if rel_root == '.' else f'{prefix}/{rel_root}'
+        yield base, Path(root), 'dir'
         keep = []
         for d in dirs:
             full = os.path.join(root, d)
@@ -539,6 +540,7 @@ class LinkItem:
 class Plan:
     """Everything one backup run will copy, link, skip and note."""
     roots: list
+    dirs: list = field(default_factory=list)
     files: list = field(default_factory=list)
     links: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
@@ -577,7 +579,9 @@ def build_plan(roots: list, external_roots: list) -> Plan:
     externals = {}
     for root in roots:
         for rel, src, kind in walk_tree(root.path, root.backup_prefix, root.images):
-            if kind == 'file':
+            if kind == 'dir':
+                plan.dirs.append(rel)
+            elif kind == 'file':
                 st = os.lstat(src)
                 plan.files.append(FileItem(rel, src, 'sqlite' if is_sqlite(src) else 'file', st.st_size, st.st_mtime_ns))
             elif kind == 'link':
@@ -911,9 +915,17 @@ def settle(files: list, partial: Path, max_rounds: int, log: Log) -> int:
 
 
 def write_links(plan: Plan, partial: Path) -> None:
-    """Write every link the backup keeps as a relative link inside it."""
+    """Write every link the backup keeps as a relative link inside it.
+
+    A link whose target did not make it into the backup (the target vanished
+    from the source during the copy) becomes a broken-link finding instead.
+    """
     for li in plan.links:
         if li.decision.status not in (LINK_INSIDE, LINK_EXTERNAL, LINK_RELINKED):
+            continue
+        if not os.path.lexists(partial / li.decision.backup_target):
+            li.decision = LinkDecision(LINK_BROKEN, 'its target vanished from the source during the copy',
+                                       li.decision.resolved, '')
             continue
         dest = partial / li.rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1127,6 +1139,14 @@ def write_backup(plan: Plan, places: Places, target: Path, previous, prev_rows, 
     partial.mkdir()
     log.open(partial / LOG_NAME)
     log.line(f'writing {partial}')
+    target_dev = device_of(partial)
+    for root in plan.roots:
+        if device_of(root.path) == target_dev:
+            raise Refused(f'The new folder {partial} is on the same device (id {target_dev}) as the live project '
+                          f'folder {root.path}; an independent backup needs another device. The .partial folder '
+                          'holds only its log.')
+    for rel in plan.dirs:
+        (partial / rel).mkdir(parents=True, exist_ok=True)
     for item in plan.files:
         try:
             place_file(item, partial / item.rel, previous, prev_rows, args.max_rounds)

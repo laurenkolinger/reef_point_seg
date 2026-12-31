@@ -645,6 +645,34 @@ def test_empty_and_unreadable_files():
         make_writable(bk)
 
 
+def test_empty_folders_and_folder_links_are_kept():
+    with fixture() as (tmp, inprocess, target):
+        exp = inprocess / 'run_A_AT' / 'step4test_combinedAnnotate'
+        (exp / 'empty_folder').mkdir()
+        os.symlink(str(exp / 'segmentations'), exp / 'seg_link')
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        check(code == B.EXIT_OK, f'a backup with an empty folder and a folder link finishes (exit {code})')
+        bk = only_backup(target)
+        bexp = bk / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate'
+        check((bexp / 'empty_folder').is_dir(), 'an empty folder is kept')
+        check((bexp / 'seg_link').is_symlink() and (bexp / 'seg_link' / 'segmentations.json').is_file(),
+              'a link to a folder inside the set is a relative link to its copy')
+        code, _ = run(['verify', str(bk)])
+        check(code == B.EXIT_OK, 'the backup verifies')
+        make_writable(bk)
+
+
+def test_device_rechecked_after_the_folder_is_made():
+    with fixture() as (tmp, inprocess, target):
+        before = B.device_of
+        B.device_of = lambda path: SOURCE_DEVICE if B.PARTIAL_SUFFIX in str(path) else before(path)
+        code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        check(code == B.EXIT_REFUSED and 'same device' in text,
+              f'a new folder that turns out to be on the live device is refused (exit {code})')
+        for p in target.iterdir():
+            make_writable(p)
+
+
 def test_concurrent_run_refused():
     with fixture() as (tmp, inprocess, target):
         target.mkdir(parents=True, exist_ok=True)
