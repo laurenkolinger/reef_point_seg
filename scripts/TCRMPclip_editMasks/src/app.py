@@ -1333,6 +1333,15 @@ def _build_review_list():
     if sent_back:
         unexported = ([fn for fn in unexported if fn in sent_back]
                       + [fn for fn in unexported if fn not in sent_back])
+    # Edit mode keeps exported frames in the list and every export takes its
+    # first batch, so a frame not marked exported (one whose file came back
+    # after an export left it out, or one never exported) goes ahead of the
+    # exported ones, behind the frames sent back, or it might never be in a
+    # batch again.
+    if edit_mode:
+        unexported = ([fn for fn in unexported if fn in sent_back]
+                      + [fn for fn in unexported if fn not in sent_back and not segs[fn].get('exported', False)]
+                      + [fn for fn in unexported if fn not in sent_back and segs[fn].get('exported', False)])
     session['review_files'] = unexported
     session['review_offset'] = 0
 

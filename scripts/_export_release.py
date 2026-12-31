@@ -832,6 +832,8 @@ class ExportAttempt:
         self.stamp = stamp_now()
         self._lock = LocalLock(self.export_dir)
         self._current = None
+        # The one folder _take_out may change: the generation __enter__ made.
+        self._made_gen = None
 
     # -- lock and the record of the attempt in it ---------------------------
     def _take_lock(self):
@@ -986,6 +988,7 @@ class ExportAttempt:
             os.makedirs(self.root, exist_ok=True)
             self.gen_dir = os.path.join(self.root, self._new_generation_name())
             os.makedirs(self.gen_dir)
+            self._made_gen = self.gen_dir
             rec = {'pid': os.getpid(), 'export_dir': self.export_dir, 'started_at': ast_iso(),
                    'generation': os.path.basename(self.gen_dir)}
             self._write_record(rec)
@@ -1062,7 +1065,8 @@ class ExportAttempt:
         manifest no longer counts.
 
         Only gen_dir/all_images/<image> and gen_dir/all_labels/<label> are
-        touched. A symbolic link is unlinked (no file content goes with it);
+        touched, and only while gen_dir is the generation this attempt made
+        and holds no release.json; any other folder is refused (ReleaseError). A symbolic link is unlinked (no file content goes with it);
         a label file another generation also names (a hard link) is
         unlinked, its content staying there; a file whose only name is here
         is moved to <export>/_superseded/<stamp>/, never deleted. The
@@ -1071,10 +1075,12 @@ class ExportAttempt:
         Returns:
             [(path, 'unlinked' | 'set aside')].
         """
-        if self.published or not self.gen_dir or os.path.realpath(self.gen_dir) == (
-                os.path.realpath(self._current) if self._current else None):
-            raise ReleaseError(f"VICARIUS takes entries out of a new, unpublished generation only, "
-                               f"not {self.gen_dir}")
+        own = self._made_gen
+        if (self.published or not self.gen_dir or not own
+                or os.path.realpath(self.gen_dir) != os.path.realpath(own)
+                or os.path.lexists(os.path.join(self.gen_dir, RELEASE_FILE))):
+            raise ReleaseError(f"VICARIUS takes entries out of the attempt's own new generation only, before "
+                               f"its release is written, so it leaves {self.gen_dir} as it is")
         done = []
         for name in gone:
             label = labels.get(name) or os.path.splitext(name)[0] + '.txt'

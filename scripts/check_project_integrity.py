@@ -969,14 +969,33 @@ def expected_counts(seg):
 
 
 def release_left_out(p):
-    """Stems the export's current release records under left_out
-    (release.json, written by scripts/_export_release.py): images an export
-    left out because the file an earlier export linked has gone, back in
-    their annotator's queue until they are exported again."""
+    """(left out, named): stems the export's current release records under
+    left_out (release.json, written by scripts/_export_release.py: images an
+    export left out because the file an earlier export linked has gone, back
+    in their annotator's queue until they are exported again) and stems it
+    names under images. Both empty when there is no readable release."""
     data, err = load_json(os.path.join(p.exp, RELEASE_POINTER, RELEASE_FILE_NAME))
-    if err or not isinstance(data, dict) or not isinstance(data.get('left_out'), dict):
-        return set()
-    return {stem_of(n) for n in data['left_out']}
+    if err or not isinstance(data, dict):
+        return set(), set()
+    left = data.get('left_out') if isinstance(data.get('left_out'), dict) else {}
+    named = data.get('images') if isinstance(data.get('images'), dict) else {}
+    return {stem_of(n) for n in left}, {stem_of(n) for n in named}
+
+
+def left_out_contradictions(left, named, exported, path):
+    """FAIL findings for left-out records that contradict the rest: a frame
+    still marked exported (it cannot return to the queue) or an image the
+    release also names."""
+    out = []
+    marked = sorted(left & exported)
+    if marked:
+        out.append((FAIL, path, f'{len(marked)} images the release records as left out because their files are gone '
+                                f'are still marked exported, so they cannot return to the queue: {_examples(marked)}.'))
+    both = sorted(left & named)
+    if both:
+        out.append((FAIL, path, f'{len(both)} images the release names are also recorded in it as left out: '
+                                f'{_examples(both)}.'))
+    return out
 
 
 def rule_r07(p):
@@ -1005,7 +1024,11 @@ def rule_r07(p):
     if dups:
         out.append((FAIL, path, f'{len(dups)} manifest basenames repeat: {_examples(dups)}.'))
     exported = p.exported_stems()
-    file_gone = release_left_out(p)
+    recorded_left, named = release_left_out(p)
+    out += left_out_contradictions(recorded_left, named, exported, path)
+    # A left-out record excuses its image_missing row only while its frame
+    # is not marked exported and the release does not also name it.
+    file_gone = recorded_left - exported - named
     left_out = {r.get('basename', '') for r in rows if r.get('outcome') in LEFT_OUT_OUTCOMES} | file_gone
     if p.segs[1] is None:
         only_m, only_f = sorted(set(stems) - exported - left_out), sorted(exported - set(stems))
