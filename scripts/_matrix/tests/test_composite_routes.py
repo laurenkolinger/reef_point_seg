@@ -101,8 +101,8 @@ def main():
               f"valid source_types recorded sorted in the response (got {r_manual.status_code} {body_manual})")
         check("OFAV" not in body_manual["by_label"],
               f"manual-only filter drops the accepted auto OFAV mask over the route (got {body_manual['by_label']})")
-        check(_stem(T2015) in body_manual["negatives"],
-              f"T2015's only PA candidate is auto, excluded, becomes a negative (got {body_manual['negatives']})")
+        check(_stem(T2015) not in body_manual["negatives"],
+              f"T2015's only PA candidate is auto and excluded, but PA is present there: no negative (got {body_manual['negatives']})")
 
         # ---- rebuild: 409 without it, 200 + history with it ----
         r_first = c.post("/matrix/api/composite", json={"name": "routes_rebuild", "by": "lo"})

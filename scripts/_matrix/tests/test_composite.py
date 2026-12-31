@@ -122,17 +122,19 @@ def main():
         for f in ("all_images", "all_labels", "data.yaml", "class_map.json", "composite_manifest.csv", "README.md"):
             check(os.path.exists(os.path.join(out, f)), f"composite holds {f}")
         check(res["success"] is True and res["by"] == "LO", "result success + by uppercased")
-        check(res["n_images"] == 4, f"n_images: T101, T2015, T403 (negative), T105 (negative) (got {res['n_images']})")
+        check(res["n_images"] == 3, f"n_images: T101, T2015, T403 (negative); T105, accepted without a label, is left out (got {res['n_images']})")
         check(res["n_masks"] == 3, f"n_masks: T101 PA, T101 OFAV, T2015 PA (got {res['n_masks']})")
-        check(res["n_negatives"] == 2 and sorted(res["negatives"]) == sorted([_stem(T403), _stem(T105)]),
-              f"negatives: reviewed with no exported mask, no pending review (got {res['negatives']})")
+        check(res["n_negatives"] == 1 and res["negatives"] == [_stem(T403)],
+              f"negatives: only T403, where LO recorded PA and OFAV absent (got {res['negatives']})")
+        check(res["left_out"] == {"unanswered": 1, "awaiting_expert": 1, "unlabelled": 1},
+              f"left out by reason: T404 unanswered, T102 awaiting an expert ID, T105 unlabelled (got {res['left_out']})")
         check(res["skipped_review_only"] == 1, f"review-only T102 skipped (got {res['skipped_review_only']})")
         check(res["skipped_unreviewed"] == 1, f"never reviewed T404 skipped (got {res['skipped_unreviewed']})")
         check(res["blocked_unlabeled"] == 1, f"accepted mask without a label never exports (got {res['blocked_unlabeled']})")
         check(res["by_label"] == {"OFAV": 1, "PA": 2}, f"by_label (got {res['by_label']})")
         check(res["source_types"] is None, f"no source_types filter -> null (got {res['source_types']})")
-        check(res["by_site"] == {"SCP": 2, "SSJ": 1, "BIT": 1},
-              f"L14 (Task 6): per-site image count (SCP: T101+T105, SSJ: T403, BIT: T2015) (got {res['by_site']})")
+        check(res["by_site"] == {"SCP": 1, "SSJ": 1, "BIT": 1},
+              f"L14 (Task 6): per-site image count (SCP: T101, SSJ: T403, BIT: T2015) (got {res['by_site']})")
         with open(os.path.join(out, "composite.json"), encoding="utf-8") as fh:
             meta_first = json.load(fh)
         check(meta_first.get("history") == [], f"a fresh build carries an empty history list (got {meta_first.get('history')})")
@@ -141,7 +143,7 @@ def main():
         check("Source filter: none, every source type is included." in readme_first,
               f"README states the (absent) source filter (got:\n{readme_first})")
         check("## Per-site image counts" in readme_first, "README gains a per-site table heading")
-        for site, n in (("SCP", 2), ("SSJ", 1), ("BIT", 1)):
+        for site, n in (("SCP", 1), ("SSJ", 1), ("BIT", 1)):
             check(f"| {site} | {n} |" in readme_first,
                   f"README per-site table lists {site}: {n} (got:\n{readme_first})")
         check(_label_lines(out, _stem(T102)) is None and _label_lines(out, _stem(T404)) is None,
@@ -228,7 +230,7 @@ def main():
         except CompositeExists:
             check(True, "rebuilding an existing name raises CompositeExists")
         listing = list_composites(root)
-        check(len(listing) == 1 and listing[0]["name"] == "first" and listing[0]["n_images"] == 4
+        check(len(listing) == 1 and listing[0]["name"] == "first" and listing[0]["n_images"] == 3
               and listing[0]["n_masks"] == 3 and listing[0]["labels"] == ["OFAV", "PA"]
               and listing[0]["path"] == out and listing[0]["created_at"],
               f"list_composites entry shape (got {listing})")
@@ -309,17 +311,17 @@ def main():
         # ---- Task 6: source_types filter excludes an accepted auto mask ----
         # T101 OFAV is auto in both projA and projB; T2015 PA (projB, its
         # only candidate) is also auto. A manual-only filter drops OFAV
-        # entirely (zero manual candidates anywhere) and flips T2015 from a
-        # positive into a negative (reviewed, no manual PA candidate left).
+        # entirely (zero manual candidates anywhere) and leaves T2015 out: its PA
+        # mask is accepted, so PA is present and the image is no negative.
         res_manual = build_composite(root, "manual_only", None, by="lo",
                                       source_types=["manual_click", "manual_box"])
         check(res_manual["by_label"] == {"PA": 1},
               f"manual-only filter excludes the accepted auto OFAV + T2015 PA masks (got {res_manual['by_label']})")
-        check(res_manual["n_masks"] == 1 and res_manual["n_images"] == 4 and res_manual["n_negatives"] == 3,
-              f"filtered-out T2015 becomes a negative (got n_masks={res_manual['n_masks']} "
+        check(res_manual["n_masks"] == 1 and res_manual["n_images"] == 2 and res_manual["n_negatives"] == 1,
+              f"filtered-out T2015 holds an accepted PA mask, so it is left out, not a negative (got n_masks={res_manual['n_masks']} "
               f"n_images={res_manual['n_images']} n_negatives={res_manual['n_negatives']})")
-        check(_stem(T2015) in res_manual["negatives"],
-              f"T2015's only PA candidate is auto-sourced, excluded, image becomes a negative (got {res_manual['negatives']})")
+        check(_stem(T2015) not in res_manual["negatives"],
+              f"T2015's only PA candidate is auto-sourced and excluded, but PA is present there: no negative (got {res_manual['negatives']})")
         check(res_manual["source_types"] == ["manual_box", "manual_click"],
               f"composite.json records the normalized, sorted source_types list (got {res_manual['source_types']})")
         with open(os.path.join(res_manual["out_dir"], "README.md"), encoding="utf-8") as fh:

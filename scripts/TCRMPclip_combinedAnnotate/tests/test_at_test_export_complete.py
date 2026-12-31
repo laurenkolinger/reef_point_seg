@@ -95,10 +95,14 @@ segs = {
     "EMP1.jpg": {
         "image_path_abs": emp1, "image_width": 64, "image_height": 48,
         "masks": [],
+        # a person reviewed it and recorded PA absent (A04)
+        "reviewed": True, "label_outcomes": {"PA": {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "LO", "at": "2026-12-31T06:00:00-04:00"}},
     },
     "EMP2.jpg": {
         "image_path_abs": emp2, "image_width": 64, "image_height": 48,
         "masks": [],
+        # a person reviewed it and recorded PA absent (A04)
+        "reviewed": True, "label_outcomes": {"PA": {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "LO", "at": "2026-12-31T06:00:00-04:00"}},
     },
     "REV1.jpg": {
         "image_path_abs": rev1, "image_width": 64, "image_height": 48,

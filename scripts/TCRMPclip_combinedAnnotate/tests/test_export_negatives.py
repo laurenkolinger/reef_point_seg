@@ -34,7 +34,9 @@ img_rev = _img(d, "REV.jpg")
 img_pos = _img(d, "POS.jpg")
 export_dir = os.path.join(d, "out")
 segs = {
-    "EMPTY.jpg": {"image_path_abs": img_empty, "image_width": 64, "image_height": 48, "masks": []},
+    "EMPTY.jpg": {"image_path_abs": img_empty, "image_width": 64, "image_height": 48, "masks": [],
+                  # a person reviewed it and recorded PA absent (A04)
+                  "reviewed": True, "label_outcomes": {"PA": {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "LO", "at": "2026-12-31T06:00:00-04:00"}}},
     "REV.jpg": {"image_path_abs": img_rev, "image_width": 64, "image_height": 48,
                 "masks": [{"status": "accepted", "review": True, "species": "REVIEW",
                            "polygon_norm": [[0.1,0.1,0.2,0.1,0.2,0.2]]}]},

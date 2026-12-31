@@ -279,6 +279,7 @@ def exercise_prior_screening(A, label):
         check("F1" in loaded and "PA" in loaded["F1"]["screened"],
               f"{label}: loader reads the project's prior_screening.json")
         seg = _seg(os.path.join(d, "F1.jpg"), [])
+        seg["reviewed"] = True  # a person reviewed F1, so an absent answer may be recorded
         _open_session(A, export_dir, {"F1.jpg": seg})
         A.session["prior_screening"] = loaded
         A._stamp_provenance(seg, "F1.jpg")
