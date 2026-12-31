@@ -5109,8 +5109,9 @@ function onStep6TaskChange() {
     applyStep6TaskToModelPicker(task);
     if (sel) {
         const sibling = step6SiblingWeights(sel.value, task);
-        // Carry the chosen SIZE across the task change; a YOLO26 pick has no
-        // sibling and falls through to the catalog fallback below.
+        // Carry the chosen generation and SIZE across the task change: every
+        // YOLO11 and YOLO26 weight has a sibling of the other task in the
+        // picker. A value with no sibling falls through to the fallback below.
         if (sibling && Array.from(sel.options).some(o => o.value === sibling)) {
             sel.value = sibling;
         }

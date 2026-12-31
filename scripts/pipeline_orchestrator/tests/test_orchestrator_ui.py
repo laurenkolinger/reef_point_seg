@@ -806,7 +806,7 @@ def test_step6_preset_reconciliation_behavioral():
     m = re.search(r"\nconst STEP6_PRESET_APPLIERS = \{[\s\S]*?\n};\n", "\n" + src + "\n")
     check(m is not None, "could not extract STEP6_PRESET_APPLIERS from orchestrator.js")
     wanted.append(m.group(0))
-    for name in ("STEP6_SEG_OPTGROUPS", "STEP6_DETECT_OPTGROUP"):
+    for name in ("STEP6_SEG_OPTGROUPS", "STEP6_DETECT_OPTGROUPS"):
         m = re.search(r"\nconst %s = .*;\n" % re.escape(name), "\n" + src + "\n")
         check(m is not None, f"could not extract const {name} from orchestrator.js")
         wanted.append(m.group(0))
