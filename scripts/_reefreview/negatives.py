@@ -64,7 +64,7 @@ REASON_SHORT = {
     EXPERT_BESIDE_OUTLINE: "with an outline beside a mask waiting for an expert ID",
     AWAITING_EXPERT: "with a mask waiting for an expert ID",
     UNLABELLED: "with an accepted mask that has no label",
-    UNSIGNED: "with an absent answer missing initials or time",
+    UNSIGNED: "with an unsigned absent answer",
     CONFLICTING: "whose record disagrees with its masks",
     UNREADABLE: "whose record cannot be read",
 }
@@ -74,12 +74,12 @@ REASON_SHORT = {
 REASON_ACTION = {
     UNANSWERED: "open each and save it",
     PENDING: "accept or reject it",
-    EXPERT_BESIDE_OUTLINE: "export again once the expert names the mask",
-    AWAITING_EXPERT: "it is exported once the expert names the mask",
-    UNLABELLED: "open each and give the mask a label",
-    UNSIGNED: "open each and save it again with your initials",
-    CONFLICTING: "open each and make the record and the masks agree",
-    UNREADABLE: "email Lauren to repair the record",
+    EXPERT_BESIDE_OUTLINE: "export again after the ID",
+    AWAITING_EXPERT: "the expert's ID settles it",
+    UNLABELLED: "open each and label the mask",
+    UNSIGNED: "open each and save it again",
+    CONFLICTING: "open each and check its masks",
+    UNREADABLE: "email Lauren to repair it",
 }
 
 ABSENT_OUTCOME = 'not_found'
