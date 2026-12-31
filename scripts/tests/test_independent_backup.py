@@ -1187,6 +1187,182 @@ def test_clean_partial_sizes_and_restore_keeps_project_json():
         make_writable(bk)
 
 
+def night_name(i):
+    """The stamp of night i (03:45 AST), counted from 2026-12-31."""
+    import datetime as _dt
+    day = _dt.date(2026, 12, 31) + _dt.timedelta(days=i)
+    return f'{day:%Y%m%d}-034500'
+
+
+def test_keep_rule_picks_the_monthly_copy_among_full_backups():
+    entries = [B.BackupInfo('20261231-060417', frozenset({'inprocess/run_A_AT'}), False),
+               B.BackupInfo('20261231-063657', frozenset({'inprocess/run_A_AT', 'inprocess/run_B_AT'}), True)]
+    entries += [B.BackupInfo(night_name(i), frozenset({'inprocess/run_A_AT', 'inprocess/run_B_AT'}), True)
+                for i in range(1, 16)]
+    decision = B.decide_prune(entries, 14, 12, lambda name: True)
+    check('20261231-063657' not in decision.remove, 'the whole December backup is kept as the month\'s copy')
+    check('20261231-060417' in decision.remove, 'the partial December backup, covered by newer whole ones, may go')
+    legacy = [{'name': 'a', 'roots': ['x', 'y']}, {'name': 'b', 'roots': ['x']}]
+    full = B.infer_legacy_full(legacy)
+    check(full == {'a': True, 'b': False}, f'a backup without a recorded scope is full when it holds every root of '
+                                           f'every other such backup ({full})')
+
+
+def test_no_prune_sequence_leaves_a_project_without_a_verified_copy():
+    import random
+    rng = random.Random(20261231)
+    for trial in range(300):
+        pool = [f'inprocess/run_{c}' for c in 'ABCDEFG']
+        live = set(rng.sample(pool, 3))
+        present, made, fails = [], {}, set()
+        ever_verified = set()
+        for night in range(rng.randint(5, 60)):
+            if rng.random() < 0.15:
+                live.add(rng.choice(pool))
+            if rng.random() < 0.10 and len(live) > 1:
+                live.discard(rng.choice(sorted(live)))
+            full = rng.random() < 0.8
+            roots = frozenset(live | {'inprocess/_mask_registry'}) if full else frozenset(
+                rng.sample(sorted(live), 1) + ['inprocess/_mask_registry'])
+            name = night_name(night)
+            made[name] = B.BackupInfo(name, roots, full)
+            present.append(name)
+            if rng.random() < 0.08:
+                fails.add(name)
+            else:
+                ever_verified |= roots
+            decision = B.decide_prune([made[n] for n in present], rng.randint(1, 3), rng.randint(0, 2),
+                                      lambda n: n not in fails)
+            check_quiet = set(decision.remove).isdisjoint(fails)
+            present = [n for n in present if n not in decision.remove]
+            covered = set().union(*(made[n].roots for n in present if n not in fails)) if present else set()
+            lost = ever_verified - covered
+            if lost or not check_quiet:
+                check(False, f'trial {trial} night {night}: {sorted(lost)} lost its last verified copy '
+                             f'or a failing backup was removed')
+                return
+            ok = [n for n in present if n not in fails]
+            newest_ok = max((n for n in made if n not in fails), default=None)
+            if newest_ok and newest_ok not in present:
+                check(False, f'trial {trial}: the newest verified backup {newest_ok} was removed')
+                return
+    check(True, 'over 300 random sequences of up to 60 nights, every project and store that ever had a verified '
+                'copy keeps one, no failing backup is removed and the newest verified one stays')
+
+
+def test_checker_fixture_of_sixteen_backups():
+    with fixture() as (tmp, inprocess, target):
+        names = ['20261231-060417', '20261231-063657'] + [night_name(i) for i in range(1, 15)]
+        for i, name in enumerate(names):
+            extra = ['--project', 'run_A_AT'] if i == 0 else []
+            code, text = run(['backup', *place_args(inprocess, tmp), '--target', str(target), '--run', *extra])
+            assert code in (B.EXIT_OK, B.EXIT_FINDINGS), text[-300:]
+            newest = sorted(p for p in target.iterdir() if B.STAMP_PATTERN.fullmatch(p.name))[-1]
+            os.rename(newest, target / name)
+        code, text = run(['prune', '--target', str(target)])
+        check(f'would remove: {target / "20261231-063657"}' not in text,
+              f'prune never lists the only whole December backup: {text[-400:]}')
+        check(f'would remove: {target / "20261231-060417"}' in text,
+              'the partial December backup is listed, its projects held by newer verified backups')
+        meta = json.loads((target / names[0] / 'BACKUP.json').read_text())
+        check(meta['scope'] == 'selected' and meta['selected_projects'] == ['run_A_AT'],
+              'BACKUP.json records a backup made with --project as selected')
+        check(json.loads((target / names[1] / 'BACKUP.json').read_text())['scope'] == 'all',
+              'BACKUP.json records a default backup as all')
+        for b in names:
+            make_writable(target / b)
+
+
+def test_prune_run_writes_its_status():
+    with fixture() as (tmp, inprocess, target):
+        backups = make_backups(tmp, inprocess, target, ['20261101-000000', '20261102-000000'])
+        os.chmod(backups[1], 0o755)
+        (backups[1] / 'stray.txt').write_text('x')
+        code, text = run(['prune', '--target', str(target), '--run'])
+        st = json.loads((tmp / 'state' / B.PRUNE_STATUS_NAME).read_text())
+        check(st['command'] == 'prune' and st['state'] == 'findings' and 'does not verify' in st['message']
+              and st['last_good_backup'] == str(backups[0]),
+              f'prune --run writes its own status with the finding and the newest verified backup ({st})')
+        holder = open(target / B.LOCK_NAME, 'a')
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            run(['prune', '--target', str(target), '--run'])
+        finally:
+            holder.close()
+        st = json.loads((tmp / 'state' / B.PRUNE_STATUS_NAME).read_text())
+        check(st['state'] == 'refused', 'a prune refused by the lock says so in its status')
+        for b in backups:
+            make_writable(b)
+
+
+def test_status_details():
+    with fixture() as (tmp, inprocess, target):
+        run(backup_args(inprocess, target, tmp, '--run'))
+        good = only_backup(target)
+        saved = B.locate_target
+        B.locate_target = lambda: (target, '')
+        try:
+            run(['backup', *place_args(inprocess, tmp), '--run', '--margin-gib', '5'])
+        finally:
+            B.locate_target = saved
+        st = status_of(tmp)
+        check(st['state'] == 'refused' and st['last_good_backup'] == str(good) and st['target'] == str(target),
+              f'a refused command line keeps the target and the last good backup ({st["last_good_backup"]!r})')
+        fake = target / '20991231-000000'
+        fake.mkdir()
+        (fake / 'BACKUP.json').write_text(json.dumps({'tool': B.TOOL_PATH}))
+        (fake / 'SHA256SUMS').write_text('')
+        B.free_bytes = lambda path: 0
+        run(backup_args(inprocess, target, tmp, '--run'))
+        check(status_of(tmp)['last_good_backup'] == str(good), 'a backup that does not verify is never the last good one')
+        B.free_bytes = lambda path: PLENTY
+        path = tmp / 'state' / B.STATUS_NAME
+        for damaged in ('{not json', '[1, 2]'):
+            path.write_text(damaged)
+            code, text = run(['status'])
+            check(code == B.EXIT_FINDINGS and 'damaged' in text and 'Traceback' not in text,
+                  f'status says a damaged status file ({damaged}) is damaged (exit {code})')
+        partial = target / '20261231-235959.partial'
+        partial.mkdir()
+        (partial / B.PARTIAL_MARKER).write_text(B.PARTIAL_MARKER_TEXT)
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        B.write_status('running', -1, 'writing', 'then', str(target))
+        st = json.loads(path.read_text())
+        st['pid'] = dead.pid
+        path.write_text(json.dumps(st))
+        code, text = run(['status'])
+        check(str(partial) in status_of(tmp)['message'] and str(partial) in text, 'the stale message names the unfinished folder')
+        make_writable(good)
+
+
+def test_second_run_leaves_a_running_status_alone():
+    with fixture() as (tmp, inprocess, target):
+        target.mkdir(parents=True)
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            B.write_status('running', -1, 'writing', 'then', str(target))
+            path = tmp / 'state' / B.STATUS_NAME
+            st = json.loads(path.read_text())
+            st['pid'] = other.pid
+            path.write_text(json.dumps(st))
+            holder = open(target / B.LOCK_NAME, 'a')
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                code, text = run(backup_args(inprocess, target, tmp, '--run'))
+            finally:
+                holder.close()
+            st = json.loads(path.read_text())
+            check(code == B.EXIT_REFUSED and st['state'] == 'running' and st['pid'] == other.pid
+                  and 'lock' in text.lower() and 'left as it is' in text,
+                  f'a second run is refused by the lock and leaves the first run\'s status as it is (exit {code})')
+        finally:
+            other.kill()
+            other.wait()
+        code, text = run(backup_args(inprocess, target, tmp, '--ru'))
+        check(code == 2 and not B.finished_backups(target), 'an abbreviated --run is refused, not taken as --run')
+
+
 def test_concurrent_run_refused():
     with fixture() as (tmp, inprocess, target):
         target.mkdir(parents=True, exist_ok=True)
