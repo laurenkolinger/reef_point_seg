@@ -99,12 +99,12 @@ def release_of(root, proj, out_name, keep_all=True):
     return out
 
 
-def two_releases(prefix, shared_same=True):
+def two_releases(prefix, shared_same=True, pa_frames=None, decide=None):
     """A PA project and an MC project (each class 0) sharing one picture name, both released
-    from one decisions file."""
+    from one decisions file; decide(rows) may change the decisions before they are written."""
     Q = QT._qr()
     root = QT.tmpdir(prefix)
-    pa = QT.make_project(root, 'run_26-09-18_AT', PA_FRAMES, class_map={'PA': 0})
+    pa = QT.make_project(root, 'run_26-09-18_AT', pa_frames or PA_FRAMES, class_map={'PA': 0})
     mc = QT.make_project(root, 'run_26-11-10_AT', MC_FRAMES, labels=('MC',), class_map={'MC': 0})
     shared = 'TCRMP20141208_clip_CRB_T108.jpeg'
     a, b = os.path.join(pa, 'pictures', shared), os.path.join(mc, 'pictures', shared)
@@ -116,6 +116,8 @@ def two_releases(prefix, shared_same=True):
     rows = QT.decide_all(QT.listed(root))
     for r in rows:
         r['decision'] = 'record_as_negative' if r['kind'] == 'unrecorded_negative' else 'keep'
+    if decide:
+        decide(rows)
     d = QT.tmpdir(prefix + 'dec_')
     path = QT._write(rows, d)
     outs = []
@@ -362,6 +364,141 @@ def test_three_makes_at_once_write_one_freeze():
     check(codes == [0, 2, 2] and all('already' in e for c, e in results if c), f"one make wins: {codes} {results}")
     check(_tf().verify_freeze(out)['problems'] == [], "the one written verifies")
     check(os.listdir(d) == ['freeze.json'], f"no temporary file is left beside it: {os.listdir(d)}")
+
+
+def _load(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+# ---------------------------------------------------------------- the round of the A07 check
+def test_a_class_a_project_never_asked_is_never_frozen_as_absent():
+    """F1: an image whose project never asked a thesis class is recorded as not
+    asked for it, left out of that class's negatives, and counted in the statement."""
+    root, (pa, mc) = two_releases('a07_asked_')
+    out = os.path.join(QT.tmpdir('a07_asked_out_'), 'freeze.json')
+    summary = make([pa, mc], out)
+    fz = _load(out)
+    by = {i['name']: i for i in fz['images']}
+    check(by['TCRMP20141208_clip_CRB_T512.jpeg']['not_asked'] == ['MC']
+          and by['TCRMP20201207_clip_GKT_T413.jpeg']['not_asked'] == ['PA']
+          and by['TCRMP20141208_clip_CRB_T108.jpeg']['not_asked'] == [],
+          f"each image names the thesis classes its project never asked: {[(n, by[n].get('not_asked')) for n in by]}")
+    asked = fz.get('asked') or {}
+    check(asked.get('not_asked') == {'MC': 3, 'PA': 2} and asked.get('negatives') == {'MC': 0, 'PA': 1},
+          f"the counts per class: {asked}")
+    st = asked.get('statement', '')
+    check('3 images' in st and 'MC (Montastraea cavernosa)' in st and '2 images' in st
+          and 'PA (Porites astreoides)' in st and 'never' in st and 'negative' in st,
+          f"the statement says how many images were never asked each class: {st!r}")
+    check(summary.get('not_asked') == {'MC': 3, 'PA': 2}, f"make reports the counts: {summary}")
+
+
+def test_an_image_one_release_excluded_never_returns_through_another():
+    """F2: exclusions apply by image identity across every release of the freeze."""
+    pending = dict(PA_FRAMES)
+    pending['TCRMP20141208_clip_CRB_T108.jpeg'] = (
+        {'masks': [QT._mask('PA'), {**QT._mask('PA', status='pending'), 'id': 99}], 'reviewed': True}, LINE + '\n')
+
+    def decide(rows):
+        for r in rows:
+            if r['kind'] == 'pending_mask' and r['image'] == 'TCRMP20141208_clip_CRB_T108.jpeg':
+                r['decision'] = 'exclude'
+    root, (pa, mc) = two_releases('a07_excl_', pa_frames=pending, decide=decide)
+    out = os.path.join(QT.tmpdir('a07_excl_out_'), 'freeze.json')
+    make([pa, mc], out)
+    fz = _load(out)
+    names = {i['name'] for i in fz['images']}
+    ex = [e for e in fz['exclusions'] if e['name'] == 'TCRMP20141208_clip_CRB_T108.jpeg']
+    check('TCRMP20141208_clip_CRB_T108.jpeg' not in names,
+          "the picture the PA release excluded is not frozen from the MC release")
+    check(ex and ex[0]['scope'] == '26-09-18_AT' and '26-11-10_AT' in (ex[0].get('also_left_out_of') or []),
+          f"its exclusion says it was also left out of the MC release: {ex}")
+
+
+def test_a_version_name_is_used_once():
+    """F3: a version name already used by a freeze in the folder is refused, and a
+    second freeze in a folder must name the one it replaces."""
+    root, (pa, mc) = two_releases('a07_ver1_')
+    d = QT.tmpdir('a07_ver1_out_')
+    v1 = os.path.join(d, 'freeze_a.json')
+    make([pa, mc], v1)
+    refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA']), ['thesis-v1', 'already'])
+    refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], supersedes=v1),
+            ['thesis-v1', 'new version'])
+    refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2'),
+            ['replaces', 'freeze_a.json'])
+    make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2', supersedes=v1)
+    check(sorted(os.listdir(d)) == ['freeze_a.json', 'freeze_b.json'], f"two freezes, two versions: {os.listdir(d)}")
+    e = QT.tmpdir('a07_ver1_race_')
+    cmds = [[PY, '-B', SCRIPT, 'make', '--release', pa, '--release', mc, '--classes', 'PA,MC', '--version',
+             'thesis-v1', '--by', 'AT', '--out', os.path.join(e, f'freeze_{n}.json')] for n in range(3)]
+    procs = [subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for c in cmds]
+    codes = sorted(p.wait(timeout=300) for p in procs)
+    for p in procs:
+        p.stdout.close()
+        p.stderr.close()
+    check(codes == [0, 2, 2] and len(os.listdir(e)) == 1,
+          f"three makes of one version at once into three files: one wins: {codes} {os.listdir(e)}")
+
+
+def test_only_a_split_by_transect_is_frozen():
+    """F4: a random-mode or degraded manifest is refused, so is an image pinned
+    twice or a pin that splits a transect; pins naming no frozen image are listed."""
+    F = _tf()
+    extra = dict(PA_FRAMES)
+    extra['TCRMP20141208_clip_CRB_T514.jpeg'] = _pos('PA')
+    root, (pa, mc) = two_releases('a07_split_', pa_frames=extra)
+    d = QT.tmpdir('a07_split_m_')
+    out = os.path.join(QT.tmpdir('a07_split_out_'), 'freeze.json')
+
+    def manifest(name, text):
+        path = os.path.join(d, name)
+        with open(path, 'w') as fh:
+            fh.write(text)
+        return path
+    for mode in ('pinned-random', 'adopted-random', 'transect-degraded'):
+        m = manifest(mode + '.json', json.dumps({'holdout_mode': mode, 'pinned': {}}))
+        refused(lambda m=m: make([pa, mc], out, split_manifest=m), ['transect', mode])
+    twice = manifest('twice.json', '{"holdout_mode": "transect", "pinned": {"TCRMP20141208_clip_CRB_T512.jpeg": '
+                                   '"valid", "TCRMP20141208_clip_CRB_T512.jpeg": "train"}}')
+    refused(lambda: make([pa, mc], out, split_manifest=twice), ['twice', 'TCRMP20141208_clip_CRB_T512.jpeg'])
+    split = manifest('split.json', json.dumps({'holdout_mode': 'transect',
+                                               'pinned': {'TCRMP20141208_clip_CRB_T512.jpeg': 'train'}}))
+    refused(lambda: make([pa, mc], out, split_manifest=split), ['CRB', 'transect 5', 'train', 'valid'])
+    check(not os.path.exists(out), "nothing was written")
+    stray = manifest('stray.json', json.dumps({'holdout_mode': 'transect', 'pinned': {'TCRMP20990101_clip_XXX_T101.jpeg': 'train'}}))
+    make([pa, mc], out, split_manifest=stray)
+    fz = _load(out)
+    check(fz['split'].get('pins_not_frozen') == ['TCRMP20990101_clip_XXX_T101.jpeg']
+          and fz['split'].get('mode') == 'transect' and '1 pin' in fz['holdout']['statement'],
+          f"a pin naming no frozen image is listed and counted: {fz['split']} {fz['holdout']['statement']!r}")
+    with open(stray, 'a') as fh:
+        fh.write(' ')
+    check(any('split manifest' in p for p in F.verify_freeze(out)['problems']), "verify names a changed manifest")
+
+
+def test_names_beside_codes_capital_initials_and_a_safe_version():
+    """F6 and the notes: codes carry their names, initials are capitals, the
+    version is a plain name, the freeze is never written in the projects
+    folder, and verify takes the hash the thesis cites."""
+    F = _tf()
+    root, (pa, mc) = two_releases('a07_names_')
+    d = QT.tmpdir('a07_names_out_')
+    out = os.path.join(d, 'freeze.json')
+    msg = refused(lambda: make([pa, mc], out, classes=['PA']), ['MC (Montastraea cavernosa)', 'PA (Porites astreoides)'])
+    check('questionable_records.py' not in msg and '--' not in msg, f"no command in the refusal: {msg}")
+    refused(lambda: make([pa, mc], out, by='at'), ['capital'])
+    for bad in ('a/b', 'v1\nv2', ' ', '../up'):
+        refused(lambda bad=bad: make([pa, mc], out, version=bad), ['version'])
+    refused(lambda: make([pa, mc], os.path.join(root, 'freeze.json')), ['projects folder'])
+    summary = make([pa, mc], out)
+    fz = _load(out)
+    check([c.get('name') for c in fz['classes']] == ['Porites astreoides', 'Montastraea cavernosa'],
+          f"each class carries its name: {fz['classes']}")
+    check('cannot' in fz['holdout']['statement'], "a holdout sharing sites with training says it cannot show generalization")
+    check(F.verify_freeze(out, expect=summary['freeze_sha256'])['problems'] == []
+          and F.verify_freeze(out, expect='0' * 64)['problems'], "verify checks the hash the thesis cites")
 
 
 if __name__ == "__main__":
