@@ -224,10 +224,11 @@ def test_export_route():
     check(data.get('left_out') == want, f"the answer counts the left-out frames by reason: {data.get('left_out')}")
     check('left out' in (data.get('left_out_text') or ''), "the answer carries the plain sentence")
     exported = sorted(fn for fn, s in app.session['segmentations'].items() if s.get('exported'))
-    check(exported == ['CONF.jpg', 'POS.jpg'], f"only CONF and POS are marked exported: {exported}")
+    check(exported == ['CONF.jpg', 'POS.jpg', 'REV.jpg'],
+          f"only CONF, POS and the review-only REV (as before) are marked exported: {exported}")
     queue = sorted(app.session['review_files'])
     check(queue == sorted(['OCT.jpg', 'OLD.jpg', 'PEND.jpg', 'UNLAB.jpg', 'UNSIGNED.jpg',
-                           'CONFL.jpg', 'REV.jpg']),
+                           'CONFL.jpg']),
           f"every left-out frame stays in the review queue: {queue}")
     with open(os.path.join(d, 'export_manifest.csv'), newline='') as fh:
         rows = {row['basename']: row for row in csv.DictReader(fh)}

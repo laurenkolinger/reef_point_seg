@@ -23,8 +23,13 @@ Outcome rules (computed from a finished image's masks):
                    (excluding the synthetic 'overlap' reviewer), or the
                    literal 'REVIEW' when there is none. Never overrides a
                    found_* outcome for the same code; beats not_found only.
-  not_found      : the image is reviewed and a TARGET species has no accepted
-                   mask. Only emitted for codes in target_species. Suppressed
+  not_found      : a person reviewed the image (its review flag is True) and a
+                   TARGET species has no accepted mask, and no mask on the
+                   image is, or could be, that species while undecided (a
+                   pending mask of the code, or an accepted or pending mask
+                   with no species): _reefreview.negatives.can_record_absent.
+                   An unreviewed, pending or unlabelled case gets no row and
+                   stays unanswered. Only emitted for codes in target_species. Suppressed
                    for a code in screened_elsewhere (VEGA annotator tidy-up,
                    2026-09-27): another reef_point_seg project already
                    recorded an outcome for that label on this same image, so
@@ -60,6 +65,7 @@ from _reefreview.ledger_io import (  # noqa: E402
     CSV_HEADER, LEDGER_FILE_MODE, frames_with_drift as frames_with_ledger_drift,
     ledger_lock, write_frames)
 from _reefreview.manual_sources import MANUAL_SOURCE_TYPES  # noqa: E402
+from _reefreview.negatives import can_record_absent  # noqa: E402
 
 # Atlantic Standard Time, fixed UTC-4, no daylight saving.
 AST = timezone(timedelta(hours=-4))
@@ -171,6 +177,10 @@ def compute_label_outcomes(seg_dict, target_species, source, reviewer='',
             if code in screened:
                 # Already screened for this label in another project, and
                 # nothing accepted here: no fresh not_found, no re-screening.
+                continue
+            if not can_record_absent(seg_dict, code):
+                # Nobody reviewed the frame, or a mask that is or could be
+                # this label is undecided: the label stays unanswered.
                 continue
             outcome = 'not_found'
         else:
