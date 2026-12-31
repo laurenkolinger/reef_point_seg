@@ -533,3 +533,81 @@ def run_put_back_cases(A, check, prefix, queue_mode=None):
         A.session['review_batch_size'] = 20
         shutil.rmtree(d, ignore_errors=True)
     check(not os.path.exists(d), "label link: fixture removed")
+
+
+def run_edit_mode_put_back_case(A, check, prefix):
+    """Edit Masks' edit mode keeps exported frames in its queue and always
+    exports the first batch of it. A released image past the first batch,
+    left out while its file was gone and then put back, is not marked
+    exported, so it is put ahead of the exported frames and is in the
+    release after the next export."""
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        segs = {f'P{i:02d}.jpg': _positive(d, f'P{i:02d}.jpg') for i in range(1, 26)}
+        _seed(A, d, segs)
+        for _ in range(2):
+            client.post('/api/export_batch')
+        check(len(_release(d)['images']) == 25, f"edit mode: all 25 images are released: {len(_release(d)['images'])}")
+        os.makedirs(os.path.join(d, 'moved_away'))
+        os.rename(os.path.join(d, 'pictures', 'P23.jpg'), os.path.join(d, 'moved_away', 'P23.jpg'))
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        check(A.session['review_files'].index('P23.jpg') >= 20, "edit mode: P23 sits past the first batch")
+        r = client.post('/api/export_batch')
+        check(r.status_code == 200 and 'P23.jpg' in (_release(d).get('left_out') or {}),
+              f"edit mode: the export leaves P23 out: {r.status_code} {(r.get_json() or {}).get('error')}")
+        os.rename(os.path.join(d, 'moved_away', 'P23.jpg'), os.path.join(d, 'pictures', 'P23.jpg'))
+        A.session['review_offset'] = 0
+        A._build_review_list()
+        check(A.session['review_files'].index('P23.jpg') < 20,
+              f"edit mode: with its file back it is ahead of the exported frames: {A.session['review_files'].index('P23.jpg')}")
+        r = client.post('/api/export_batch')
+        rel = _release(d)
+        check(r.status_code == 200 and 'P23.jpg' in rel['images'] and not rel.get('left_out'),
+              f"edit mode: P23 is in the release after the next export: {r.status_code} {(r.get_json() or {}).get('error')} {rel.get('left_out')}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "edit mode: fixture removed")
+
+
+def run_checker_contradiction_cases(A, check, prefix):
+    """The integrity checker excuses a left-out image only while its frame is
+    not marked exported and the release does not also name it."""
+    import check_project_integrity as cic
+    import _export_release as R
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        client = A.app.test_client()
+        _left_one_out(A, d, client)
+        client.post('/api/export_batch')
+        proj = cic.Project(d)
+        proj.exp, proj.seg_path = d, os.path.join(d, 'segmentations', 'segmentations.json')
+        warns = [f for f in (cic.rule_r07(proj) or []) if f[0] == cic.WARN and 'POS2' in f[2]]
+        check(not _integrity_fails(d) and warns and 'put the files back' in warns[0][2],
+              f"checker: the honest left-out state passes with its warning: {_integrity_fails(d)} {warns}")
+        seg_path = os.path.join(d, 'segmentations', 'segmentations.json')
+        with open(seg_path, encoding='utf-8') as fh:
+            original = fh.read()
+        data = json.loads(original)
+        segs = data.get('segmentations', data)
+        segs['POS2.jpg']['exported'] = True
+        with open(seg_path, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        fails = _integrity_fails(d)
+        check(any('POS2' in f[2] and 'marked exported' in f[2] and 'left out' in f[2] for f in fails),
+              f"checker: a left-out image still marked exported fails, naming it: {fails}")
+        with open(seg_path, 'w', encoding='utf-8') as fh:
+            fh.write(original)
+        rel_path = os.path.join(_gen(d), R.RELEASE_FILE)
+        with open(rel_path, encoding='utf-8') as fh:
+            rel = json.load(fh)
+        rel['images']['POS2.jpg'] = 'POS2.txt'
+        with open(rel_path, 'w', encoding='utf-8') as fh:
+            json.dump(rel, fh)
+        fails = _integrity_fails(d)
+        check(any('POS2' in f[2] and 'names' in f[2] and 'left out' in f[2] for f in fails),
+              f"checker: a left-out record naming an image the release also names fails, naming it: {fails}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    check(not os.path.exists(d), "checker: fixture removed")

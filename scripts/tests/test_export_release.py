@@ -782,6 +782,50 @@ def test_a_left_out_image_is_taken_out_of_the_new_generation_only():
     check(c_before <= _contents(d), "and still no file with content is removed")
 
 
+
+def test_the_take_out_refuses_a_folder_holding_a_release():
+    """The take-out step acts only on a new generation that holds no
+    release.json: one that does is refused and nothing in it is touched."""
+    R = _rel()
+    d, exp, pics = first_release('a05_guard_rel_', n=4)
+    with R.ExportAttempt(exp) as att:
+        write_batch(att.gen_dir, pics[4:5], [''])
+        os.unlink(pics[1])
+        R.write_release(att.gen_dir, {os.path.basename(pics[4]): os.path.splitext(frame_name(4))[0] + '.txt'})
+        before = _entries(att.gen_dir)
+        try:
+            att._take_out([frame_name(1)], {})
+            raise AssertionError("a folder holding release.json must be refused")
+        except R.ReleaseError as e:
+            check('release' in str(e), f"refused, saying why: {e}")
+        check(_entries(att.gen_dir) == before, "nothing in it is touched")
+
+
+def test_the_take_out_refuses_a_folder_other_than_its_own_new_generation():
+    """The take-out step acts only on the attempt's own new generation: the
+    published generation, or any other folder put in gen_dir's place, is
+    refused and nothing in it is touched."""
+    R = _rel()
+    d, exp, pics = first_release('a05_guard_own_', n=4)
+    old = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    other = os.path.join(d, 'elsewhere')
+    shutil.copytree(old, other, symlinks=True)
+    os.unlink(os.path.join(other, R.RELEASE_FILE))
+    with R.ExportAttempt(exp) as att:
+        write_batch(att.gen_dir, pics[4:5], [''])
+        own = att.gen_dir
+        for folder in (old, other):
+            before = _entries(folder)
+            att.gen_dir = folder
+            try:
+                att._take_out([frame_name(1)], {})
+                raise AssertionError(f"a folder other than the attempt's own new generation must be refused: {folder}")
+            except R.ReleaseError as e:
+                check('new generation' in str(e), f"refused, saying why: {e}")
+            check(_entries(folder) == before, f"nothing in {folder} is touched")
+        att.gen_dir = own
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

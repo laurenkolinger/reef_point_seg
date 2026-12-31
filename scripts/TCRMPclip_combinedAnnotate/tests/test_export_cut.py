@@ -46,6 +46,7 @@ def main():
         CASES.run_cases(A, check, 'a05_ca_')
         CASES.run_gone_cases(A, check, 'a05_ca_gone_')
         CASES.run_put_back_cases(A, check, 'a05_ca_back_')
+        CASES.run_checker_contradiction_cases(A, check, 'a05_ca_cic_')
     except Exception as e:  # noqa: BLE001
         check(False, f"the cases ran to the end: {e}\n{traceback.format_exc()}")
     print(f"\n{_pass} passed, {_fail} failed")
