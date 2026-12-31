@@ -1262,8 +1262,40 @@ def disk_frames(seg_path):
     return load(seg_path)
 
 
+def october_export_rule(seg, labels):
+    """The export rule of October 2026, before frames needed an answer to be written.
+
+    Every readable frame was written: its accepted, labelled masks as lines,
+    or an empty label file when it had none, pending outlines left out of the
+    file. AT's first pass in the fixture ran under it, which is how exported
+    frames came to hold the blank outlines this tool sends back; the
+    annotator's own rule (_reefreview.negatives.export_status) now leaves
+    such frames in the queue instead.
+
+    Args:
+        seg: one frame record from segmentations.json.
+        labels: the export's label codes (unused: October read none).
+
+    Returns:
+        POSITIVE when an accepted mask carries a label, else CONFIRMED_NEGATIVE.
+    """
+    from _reefreview import negatives
+    del labels
+    masks = seg.get('masks') or []
+    if any(m.get('status') == 'accepted' and str(m.get('species') or '').strip() for m in masks):
+        return negatives.POSITIVE
+    return negatives.CONFIRMED_NEGATIVE
+
+
 def scenario_export_all(app, client, spec):
-    """Open the project the way the page does and export every batch (AT's first pass)."""
+    """Open the project the way the page does and export every batch (AT's first pass).
+
+    spec['october_rule'] true runs the pass under october_export_rule, the
+    exporter AT's real first pass used.
+    """
+    if spec.get('october_rule'):
+        from _reefreview import negatives
+        negatives.export_status = october_export_rule
     out = {'configure': client.post('/api/configure', data='{}', content_type='application/json').status_code}
     exports = []
     for _ in range(spec.get('max_batches', 50)):
@@ -1565,7 +1597,7 @@ def test_annotator_roundtrip_fixture():
         registry = root / '_mask_registry'
         proj, exp, seg = roundtrip_project(root)
         env = step4test_env(exp, PID, registry)
-        first = run_child({'scenario': 'export_all', 'export_dir': str(exp)}, env, base)
+        first = run_child({'scenario': 'export_all', 'export_dir': str(exp), 'october_rule': True}, env, base)
         check('fixture: AT\'s first pass exports every frame', first['configure'] == 200
               and first['exports'] and all(c == 200 for c in first['exports']) and not first['queue_after'], first)
         rep = run_checker(checker_config(base, root))

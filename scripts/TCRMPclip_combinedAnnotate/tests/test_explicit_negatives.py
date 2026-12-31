@@ -362,6 +362,45 @@ def test_unasked_label_and_expert_flag_beside_outline():
           f"a later batch whose class map holds MC still writes the signed negative: {st2.get('left_out')}")
 
 
+def test_left_out_frame_withdraws_its_earlier_export():
+    """A frame exported before and left out on a later export (sent back for
+    review, then still undecided) leaves the training set: its earlier label
+    file and image move into the export's _superseded folder, unchanged, so
+    an old empty label file never trains as a negative and nothing is
+    deleted. A frame never exported before moves nothing."""
+    section("10. a frame exported before, left out on the next export")
+    d = tempfile.mkdtemp(prefix='a04_withdraw_')
+    out = os.path.join(d, 'out')
+    os.makedirs(os.path.join(out, 'all_labels'))
+    os.makedirs(os.path.join(out, 'all_images'))
+    old_label = os.path.join(out, 'all_labels', 'R.txt')
+    with open(old_label, 'w') as fh:
+        fh.write('')
+    old_image = os.path.join(out, 'all_images', 'R.jpg')
+    Image.new('RGB', (8, 8), (1, 2, 3)).save(old_image)
+    blank = {'id': 0, 'status': 'pending', 'species': '', 'reviewer': 'AT', 'polygon_norm': POLY}
+    pa = {'id': 1, 'status': 'accepted', 'species': 'PA', 'reviewer': 'AT', 'polygon_norm': POLY}
+    segs = {
+        'R.jpg': {'image_path': 'R.jpg', 'image_path_abs': img(d, 'R.jpg'), 'image_width': 64,
+                  'image_height': 48, 'masks': [blank, pa], 'reviewed': True},
+        'U.jpg': {'image_path': 'U.jpg', 'image_path_abs': img(d, 'U.jpg'), 'image_width': 64,
+                  'image_height': 48, 'masks': [], 'reviewed': True},
+    }
+    st = EY.export_batch(segs, out, {'PA': 0}, symlink=False, reviewer='AT', labels=['PA'])
+    check((st.get('left_out_frames') or {}) == {'R.jpg': NEG.PENDING, 'U.jpg': NEG.UNANSWERED},
+          f"R waits on its blank outline, U has no answer: {st.get('left_out_frames')}")
+    check(sorted(os.listdir(os.path.join(out, 'all_labels'))) == []
+          and sorted(os.listdir(os.path.join(out, 'all_images'))) == [],
+          f"R's earlier label file and image left the training set: "
+          f"{os.listdir(os.path.join(out, 'all_labels'))} {os.listdir(os.path.join(out, 'all_images'))}")
+    held = []
+    for root, _dirs, files in os.walk(os.path.join(out, '_superseded')):
+        held += [os.path.relpath(os.path.join(root, n), out).split(os.sep, 2)[2] for n in files]
+    check(sorted(held) == [os.path.join('all_images', 'R.jpg'), os.path.join('all_labels', 'R.txt')],
+          f"both moved into _superseded/<time>/, nothing for U: {sorted(held)}")
+    check(st.get('withdrawn') == 1, f"the stats count one withdrawn frame: {st.get('withdrawn')}")
+
+
 def test_summary_line_in_both_pages():
     """Both annotators' export summary shows the left-out sentence (markup
     only: the line is rendered by doExport from the route's answer)."""
@@ -379,7 +418,8 @@ def test_summary_line_in_both_pages():
 
 
 for fn in (test_export_batch, test_ledger_outcomes, test_export_route, test_export_labels_and_open_frames,
-           test_unasked_label_and_expert_flag_beside_outline, test_summary_line_in_both_pages):
+           test_unasked_label_and_expert_flag_beside_outline, test_left_out_frame_withdraws_its_earlier_export,
+           test_summary_line_in_both_pages):
     try:
         fn()
     except Exception:
