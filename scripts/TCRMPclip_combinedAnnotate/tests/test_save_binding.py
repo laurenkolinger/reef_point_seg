@@ -18,7 +18,8 @@ racing; a revision moved by a label set change and by a project reopen; an
 old client that sends nothing (refused, never guessed); a project made before
 this change (opens and saves, its file keeps its shape); the ledger marker a
 save clears does not make the page stale; the picture route refuses a
-picture whose identity moved; every frame write route is bound.
+picture whose identity moved; every frame write route is bound; a frame
+whose picture file is missing; and the same over a real socket.
 
 Inputs: none (made-up frames in a temporary folder). Outputs: PASS/FAIL
 lines; exit 1 on any failure. No pytest, no graphics card, no model.
@@ -404,6 +405,21 @@ with A.app.test_client() as c:
                    content_type='application/json')
         check(r.status_code == 428, "%s %s without a binding is refused 428 (got %d)" % (method, url, r.status_code))
         check(frame_state('F1.jpg') == before, "%s left the frame unchanged" % url)
+
+# ── 16. A frame whose picture file is missing ───────────────────────────────
+fresh_session()
+A.session['segmentations']['NOPIC.jpg'] = _frame(os.path.join(ROOT, 'missing.jpg'), 'NOPIC.jpg')
+with A.app.test_client() as c:
+    img_n, rev_n, _ = load(c, 'NOPIC.jpg')
+    img1, rev1, _ = load(c, 'F1.jpg')
+    check(bool(img_n) and img_n != img1, "a frame whose picture file is missing has an identity of its own")
+    check(c.get('/images/NOPIC.jpg?image=%s' % img_n).status_code == 404,
+          "its picture answers 404, so a browser never decodes it and the page never edits it")
+    before = frame_state('NOPIC.jpg')
+    r = put(c, 'NOPIC.jpg', {"0": "accepted"}, img1, rev_n)
+    check(r.status_code == 409 and frame_state('NOPIC.jpg') == before, "F1's picture cannot save to it")
+    check(put(c, 'NOPIC.jpg', {"0": "accepted"}, img_n, rev_n).status_code == 200,
+          "a change bound to its own identity and revision saves")
 
 # ── 15. End to end over a real socket on a port the system assigns ─────────
 # The headers travel through a real HTTP server and client, as from a browser.

@@ -669,22 +669,27 @@ def image_identity(filename):
     Built from the frame's name, the picture file's real path, its size and
     its modification time, so a picture replaced on disk gets a new identity.
     Stat only, no read of the pixels: the review batch lists one per frame.
+    A frame whose picture file is missing still gets an identity of its own
+    name, so a change can be bound to it; a browser never decodes such a
+    frame (its picture answers 404), so the page never edits it.
 
     Args:
         filename: the frame's file name (a key of session['segmentations']).
 
     Returns:
         A string of _BINDING_HEX_CHARS lowercase hex characters, or None when
-        the frame is unknown or its picture file is missing.
+        the frame is unknown.
     """
     seg = _find_segmentation(filename)
-    path = (seg or {}).get('image_path_abs') or ''
-    if not path:
+    if seg is None:
         return None
+    path = seg.get('image_path_abs') or ''
     try:
-        st = os.stat(path)
+        st = os.stat(path) if path else None
     except OSError:
-        return None
+        st = None
+    if st is None:
+        return _short_hash('%s\0no picture' % filename)
     real = os.path.realpath(path)
     return _short_hash('%s\0%s\0%d\0%d' % (filename, real, st.st_size, st.st_mtime_ns))
 
@@ -764,8 +769,9 @@ def _bound_to_loaded_frame(view):
     the revision the server holds for that frame now, then answer with the
     frame's next revision.
 
-    The check, the change and the next revision all run under
-    _store_write_lock (reentrant, so it nests inside _dirty_on_success), so
+    Stacked above @_dirty_on_success, so a refused change never marks the
+    store dirty. The check, the change and the next revision all run under
+    _store_write_lock (reentrant, so _dirty_on_success takes it again), so
     two changes sent from one revision can never both pass: the first moves
     the revision and the second is refused. A refusal gives no revision, so
     a stale window cannot retry blindly; it reloads the frame. An unknown
@@ -2711,8 +2717,8 @@ def _append_mask_status_log(export_dir, filename, mask_id, old_status, new_statu
 
 
 @app.route('/api/image/<path:filename>/masks', methods=['PUT'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def update_masks(filename):
     """Bulk update mask statuses (accept/reject).
 
@@ -2806,8 +2812,8 @@ def update_masks(filename):
 
 
 @app.route('/api/image/<path:filename>/accept_all', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def accept_all_masks(filename):
     """Accept all pending masks for an image.
 
@@ -2883,8 +2889,8 @@ def _commit_candidate_to_seg(seg, cand):
 
 
 @app.route('/api/image/<path:filename>/commit_mask', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def commit_mask(filename):
     """Keep a scan candidate: append it to seg['masks'] as an accepted mask.
 
@@ -2923,8 +2929,8 @@ def commit_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/refine', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def refine_mask(filename):
     """Refine a mask with an additional positive/negative click."""
     seg = _find_segmentation(filename)
@@ -3015,8 +3021,8 @@ def refine_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/rebox', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def rebox_mask(filename):
     """Redraw a mask from a bounding box prompt."""
     seg = _find_segmentation(filename)
@@ -3078,8 +3084,8 @@ def rebox_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/draw_edit', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def draw_edit(filename):
     """TagLab-style freehand edit on the selected mask.
 
@@ -3199,8 +3205,8 @@ def draw_edit(filename):
 
 
 @app.route('/api/image/<path:filename>/undo_refine', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def undo_refine(filename):
     """Undo the last refinement click on a mask."""
     seg = _find_segmentation(filename)
@@ -3272,8 +3278,8 @@ def undo_refine(filename):
 
 
 @app.route('/api/image/<path:filename>/reset_mask', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def reset_mask(filename):
     """Reset a mask to its original SAM3 segmentation (discard all refinements)."""
     seg = _find_segmentation(filename)
@@ -3533,8 +3539,8 @@ def _merge_ids(seg, ids):
 
 
 @app.route('/api/image/<path:filename>/merge', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def merge_masks(filename):
     """Merge two masks into one.
 
@@ -3565,8 +3571,8 @@ def merge_masks(filename):
 
 
 @app.route('/api/image/<path:filename>/merge_many', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def merge_many(filename):
     """Union 2+ masks into one (lowest id survives, every part kept)."""
     seg = _find_segmentation(filename)
@@ -3586,8 +3592,8 @@ def merge_many(filename):
 
 
 @app.route('/api/image/<path:filename>/merge_same_id', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def merge_same_id(filename):
     """Union OVERLAPPING masks that share the same species/label into one.
 
@@ -4255,8 +4261,8 @@ def _new_mask_from_binary(seg, binary, point_info, source_type, rejected_ids, sc
 
 
 @app.route('/api/image/<path:filename>/add', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def add_mask(filename):
     """Add a new mask at a click point (SAM3 point prompt).
 
@@ -4334,8 +4340,8 @@ def add_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/add_box', methods=['POST'])
-@_dirty_on_success
 @_bound_to_loaded_frame
+@_dirty_on_success
 def add_mask_box(filename):
     """Add a new mask from a box prompt (Box mode, B). Same clip and provenance
     rules as /add; source_type manual_box; the box is kept for later re-prompts."""
