@@ -5012,7 +5012,86 @@ def _undo_refused_launch(step, refusal, prior):
             st.pop(key, None)
         else:
             st[key] = prior[key]
-    pm.save_project(current_project)
+    _save_step_entry(step)
+
+
+def _save_step_entry(step):
+    """Write the open project's entry for one step to project.json, and nothing else.
+
+    A launch that fails writes its step's status back after the stage was
+    asked, and another process may have changed project.json meanwhile (a
+    rename, an access stamp): writing only this step keeps those changes.
+    A project with no project.json yet (made in memory) is saved whole.
+    step: the step key. Returns None. Raises OSError naming the file when
+    the write fails.
+    """
+    s = str(step)
+    entry = copy.deepcopy(current_project["steps"][s])
+
+    def put_entry(disk):
+        """Replace this step's entry on disk with the one in memory."""
+        disk.setdefault("steps", {})[s] = entry
+    try:
+        saved = pm.update_project_file(current_project["project_dir"], put_entry)
+    except FileNotFoundError:
+        pm.save_project(current_project)
+        return
+    current_project["updated_at"] = saved["updated_at"]
+
+
+def _folder_problem(path):
+    """Why a step folder can be neither found nor made, or "" when it can.
+
+    Checks without writing: the nearest existing folder on the path must be a
+    folder this process may write into. path: the step folder.
+    """
+    if not isinstance(path, str) or not path:
+        return "the step has no folder"
+    probe = os.path.abspath(path)
+    while not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not os.path.isdir(probe):
+        return f"{probe} is not a folder"
+    if not os.access(probe, os.W_OK | os.X_OK):
+        return f"{probe} cannot be written"
+    return ""
+
+
+def _missing_folders(path):
+    """The folders of path that do not exist yet, deepest first ([] when it exists)."""
+    missing = []
+    if not isinstance(path, str) or not path:
+        return missing
+    probe = os.path.abspath(path)
+    while not os.path.lexists(probe):
+        missing.append(probe)
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return missing
+
+
+def _remove_made_folders(folders):
+    """Remove the folders a refused Start made, with what the refused stage put in them.
+
+    folders: _missing_folders of the step folder taken before the Start, so
+    the last entry is the shallowest folder that did not exist then; every
+    file under it was written by this refused request (the stage's prepared
+    input), and nothing of the step's process exists, since it never
+    started. A failure is a note: the folder then stays.
+    """
+    if not folders:
+        return
+    top = folders[-1]
+    try:
+        if os.path.isdir(top) and not os.path.islink(top):
+            shutil.rmtree(top)
+    except OSError as exc:
+        vic.note(f"[orch] the folder a refused Start made could not be removed: {exc}")
 
 
 def _busy_refusal_for(step, result):
@@ -5864,18 +5943,20 @@ def create_app():
         settings = {k: v for k, v in data.items() if k != "_revision"}
         project_dir = current_project["project_dir"]
         memory = copy.deepcopy(current_project)
+        made_folders = _missing_folders(current_project["steps"][str(step)]["dir"])
         try:
             previous = pm.read_project_bytes(project_dir)
-            pm.begin_settings_change(project_dir, previous, str(step))
+            record = pm.begin_settings_change(project_dir, previous, str(step), settings)
         except (OSError, ValueError, TypeError) as exc:
             return jsonify(error=str(exc), settings_saved=False), HTTP_CONFLICT
+        refused = {"step": step, "project_dir": project_dir, "previous": previous,
+                   "record": record, "made_folders": made_folders, "written_name": None}
         try:
             _save_step_config(step, settings, supplied)
         except (OSError, ValueError, TypeError) as exc:
             _restore_memory(memory)
-            return _settle_refused_start(step, project_dir, previous, None,
-                                         {"error": str(exc)}, HTTP_CONFLICT)
-        written_name = current_project.get("name", "")
+            return _settle_refused_start(refused, {"error": str(exc)}, HTTP_CONFLICT)
+        refused["written_name"] = current_project.get("name", "")
         try:
             response = app.make_response(_launch_step(step))
         except Exception as exc:  # noqa: BLE001 - any launch error is answered and put back
@@ -5883,7 +5964,7 @@ def create_app():
             response = app.make_response((jsonify(error=f"Step {step} could not start: {exc}"),
                                           HTTP_SERVER_ERROR))
         if response.status_code < 300:
-            _end_change_quietly(project_dir)
+            _settle_accepted_start(record)
             body = response.get_json(silent=True)
             if not isinstance(body, dict):
                 return response
@@ -5896,14 +5977,13 @@ def create_app():
             # The step's process started in this request (the in-memory
             # checks refused a live one before any write) and the error came
             # after: keep the settings it runs with, the record of what it ran on.
-            _end_change_quietly(project_dir)
+            _settle_accepted_start(record)
             vic.note(f"[orch] step {step} answered {response.status_code} after its process "
                      f"started; its settings stay saved.")
             body["settings_saved"] = True
             return jsonify(body), response.status_code
         _restore_memory(memory)
-        return _settle_refused_start(step, project_dir, previous, written_name, body,
-                                     response.status_code)
+        return _settle_refused_start(refused, body, response.status_code)
 
     def _start_problem_in_memory(step, data):
         """Every reason to refuse a Start with settings that needs no write.
@@ -5923,43 +6003,51 @@ def create_app():
         st = current_project["steps"][str(step)]
         if st.get("status") == "locked":
             return {"error": f"Step {step} is locked"}, HTTP_BAD_REQUEST
-        try:
-            os.makedirs(st["dir"], exist_ok=True)
-        except (OSError, TypeError) as exc:
-            return {"error": f"The folder of {step_ref(step)} cannot be made: {exc}"}, HTTP_CONFLICT
+        folder_problem = _folder_problem(st["dir"])
+        if folder_problem:
+            return {"error": f"The folder of {step_ref(step)} cannot be made: {folder_problem}"}, HTTP_CONFLICT
         if runner.is_running(step):
             return _busy_refusal_for(step, busy_result(step, label=step_ref(step))), HTTP_CONFLICT
         return None
 
-    def _end_change_quietly(project_dir):
-        """Remove the rollback record of a settled Start; a failure is a note.
+    def _settle_accepted_start(record):
+        """Mark an accepted Start's rollback record accepted, then remove it.
 
-        A record left behind only makes the next load put the earlier
-        settings back, so a removal failure is logged rather than answered.
+        A failure of either is a note: an accepted record left behind is
+        removed on the next load without undoing anything, and one that
+        could not even be marked is remembered by this process.
         """
         try:
-            pm.end_settings_change(project_dir)
+            pm.end_settings_change(pm.accept_settings_change(record))
         except OSError as exc:
-            vic.note(f"[orch] {exc}")
+            vic.note(f"[orch] accepted Start: {exc}")
 
-    def _settle_refused_start(step, project_dir, previous, written_name, body, status):
+    def _settle_refused_start(refused, body, status):
         """Put project.json back after a refused Start and answer the refusal.
 
-        Parameters: the step, the project folder, the earlier bytes, the name
-        the Start wrote (None when it wrote nothing), the refusal body and its
-        HTTP status. Memory has already been restored. The rollback record is
-        removed once the file is back; when the file cannot be put back, the
-        record stays, so the next load puts it back, and the answer says so.
+        refused: the step, project folder, earlier bytes, rollback record,
+        the step folders this Start would make, and the name the Start wrote
+        (None when it wrote nothing). body and status: the refusal. Memory has
+        already been restored. Step folders the Start made are removed with
+        what the refused stage prepared in them. The record is removed once the file is back; when the file
+        cannot be put back, the record stays, so the next load puts it back,
+        and the answer says so.
         """
+        step = refused["step"]
+        _remove_made_folders(refused["made_folders"])
         try:
-            pm.roll_back_project_file(project_dir, previous, str(step), written_name)
+            pm.roll_back_project_file(refused["project_dir"], refused["previous"], str(step),
+                                      refused["written_name"])
         except (OSError, ValueError, TypeError) as exc:
             vic.note(f"[orch] step {step} refused, and its settings could not be put back yet: {exc}")
             body["error"] = (f"{body.get('error', 'Start refused.')} The new settings could not be "
                              f"put back yet ({exc}); they are put back when the project is next opened.")
             body["settings_saved"] = True
             return jsonify(body), status
-        _end_change_quietly(project_dir)
+        try:
+            pm.end_settings_change(refused["record"])
+        except OSError as exc:
+            vic.note(f"[orch] refused Start: {exc}")
         body["settings_saved"] = False
         return jsonify(body), status
 
@@ -6053,7 +6141,7 @@ def create_app():
                 st["status"] = "error"
                 _vic_end_step(step, "failed",
                               notes=str(result.get("error", ""))[:_VIC_NOTE_MAX_CHARS])
-                pm.save_project(current_project)
+                _save_step_entry(step)
                 http_status = int(result.pop("http_status", HTTP_SERVER_ERROR) or HTTP_SERVER_ERROR)
                 return jsonify(result), http_status
 
@@ -6074,7 +6162,7 @@ def create_app():
         except Exception as e:
             st["status"] = "error"
             _vic_end_step(step, "failed", notes=str(e)[:_VIC_NOTE_MAX_CHARS])
-            pm.save_project(current_project)
+            _save_step_entry(step)
             return jsonify({"error": str(e), "traceback": traceback.format_exc()}), HTTP_SERVER_ERROR
 
     # Add Expert IDs is mounted natively via the _expertids blueprint registered
@@ -9668,10 +9756,14 @@ def create_app():
         prior_cfg = step4test_cfg
         if isinstance(body.get("config"), dict):
             step4test_cfg = body["config"]
-        response = app.make_response(_step4test_launch())
-        if response.status_code >= 300:
-            step4test_cfg = prior_cfg
-        return response
+        accepted = False
+        try:
+            response = app.make_response(_step4test_launch())
+            accepted = response.status_code < 300
+            return response
+        finally:
+            if not accepted:
+                step4test_cfg = prior_cfg
 
     def _step4test_launch():
         """Route and open the combined annotator with step4test_cfg.
@@ -9975,10 +10067,14 @@ def create_app():
         # is accepted: a refused one leaves the previous settings in force.
         prior_cfg = step4loop_cfg
         step4loop_cfg = cfg
-        response = app.make_response(_step4loop_seed(cfg))
-        if response.status_code >= 300:
-            step4loop_cfg = prior_cfg
-        return response
+        accepted = False
+        try:
+            response = app.make_response(_step4loop_seed(cfg))
+            accepted = response.status_code < 300
+            return response
+        finally:
+            if not accepted:
+                step4loop_cfg = prior_cfg
 
     def _step4loop_seed(cfg):
         """Check the chosen inference run, seed its predictions and open the annotator.

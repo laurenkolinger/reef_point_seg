@@ -911,8 +911,12 @@ def load_project(project_dir):
     """
     project_dir = os.path.abspath(project_dir)
     # A Start that carried settings and was interrupted left its rollback
-    # record: put the earlier project.json back before reading it.
-    recover_settings_change(project_dir)
+    # record: undo that Start's own writes before reading. A failure is
+    # printed and the project still opens as it is on disk.
+    try:
+        recover_settings_change(project_dir)
+    except (OSError, ValueError) as exc:
+        print(f"[project_manager] interrupted Start in {project_dir} not undone: {exc}", file=sys.stderr)
     state = read_project_file(project_dir)
 
     state["project_dir"] = project_dir
@@ -1073,23 +1077,39 @@ def update_project_file(project_dir: str | os.PathLike[str],
 ROLLBACK_RESTORED = "restored"
 ROLLBACK_MERGED = "merged"
 # The rollback record a Start that carries settings leaves beside project.json
-# while the step is checked and launched. Its presence on the next load means
-# the orchestrator stopped in that window, and the earlier file is put back.
-ROLLBACK_RECORD_NAME = ".project.json.rollback"
-ROLLBACK_RECORD_VERSION = 1
+# while the step is checked and launched: one file per Start, named
+# <ROLLBACK_RECORD_PREFIX>.<nanoseconds>.<pid>, so a record that cannot be
+# removed never blocks a later Start. An accepted Start renames its record
+# with ROLLBACK_ACCEPTED_SUFFIX before removing it, so a stop between the two
+# never undoes an accepted Start. A pending record found on the next load
+# means the Start stopped before it was settled; its own writes are undone.
+ROLLBACK_RECORD_PREFIX = ".project.json.rollback"
+ROLLBACK_ACCEPTED_SUFFIX = ".accepted"
+ROLLBACK_RECORD_VERSION = 2
 # A record whose writer is still alive is left alone (the request may still be
 # in flight) unless it is older than this: a Start takes seconds, so an older
 # record with a live pid belongs to a reused pid, not to a running request.
 ROLLBACK_RECORD_STALE_SECONDS = 600
-# What recover_settings_change answers.
-RECOVERY_NONE = "none"
+# The step keys a launch stamps before it dispatches; recovery puts them back
+# only for a launch that never got past the stamp (still "running") or was
+# refused ("error").
+_LAUNCH_STAMP_KEYS = ("status", "started_at", "_vic_event_id")
+_UNFINISHED_LAUNCH_STATUSES = ("running", "error")
+# What recover_settings_change answers, most significant first when a folder
+# holds several records.
 RECOVERY_RESTORED = "restored"
-RECOVERY_IN_FLIGHT = "in flight"
 RECOVERY_UNREADABLE = "unreadable"
-# Project folders with a Start in flight in this process, so a load of the
-# same project in this process does not undo its own request.
+RECOVERY_IN_FLIGHT = "in flight"
+RECOVERY_KEPT = "kept"
+RECOVERY_NONE = "none"
+_RECOVERY_ORDER = (RECOVERY_RESTORED, RECOVERY_UNREADABLE, RECOVERY_IN_FLIGHT, RECOVERY_KEPT, RECOVERY_NONE)
+# Records of Starts in flight in this process, so a load of the same project
+# in this process does not undo its own request; and records of Starts this
+# process accepted but could not mark or remove.
 _ACTIVE_CHANGES: set[str] = set()
+_ACCEPTED_CHANGES: set[str] = set()
 _ACTIVE_CHANGES_LOCK = threading.Lock()
+_ABSENT_KEY = {"absent": True}  # marks a config key the step did not have
 
 
 def read_project_bytes(project_dir: str | os.PathLike[str]) -> bytes:
@@ -1167,70 +1187,116 @@ def roll_back_project_file(project_dir: str | os.PathLike[str], previous: bytes,
     return ROLLBACK_RESTORED
 
 
-def _rollback_record_path(directory: str) -> str:
-    """The rollback record's path inside one project folder."""
-    return os.path.join(directory, ROLLBACK_RECORD_NAME)
+def rollback_record_paths(project_dir: str | os.PathLike[str]) -> list[str]:
+    """Every rollback record in a project folder, pending and accepted, oldest first.
+
+    project_dir: the project folder. Returns a list of paths; empty when the
+    folder holds none or cannot be listed.
+    """
+    directory = str(_abs_dir(project_dir))
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return [os.path.join(directory, n) for n in sorted(names)
+            if n.startswith(ROLLBACK_RECORD_PREFIX + ".")]
 
 
 def begin_settings_change(project_dir: str | os.PathLike[str], previous: bytes,
-                          step_key: str) -> None:
-    """Write the rollback record before a Start writes its settings.
+                          step_key: str, settings: dict) -> str:
+    """Write a rollback record before a Start writes its settings.
 
-    The record holds the exact earlier bytes of project.json, the step, this
-    process's pid and the time. It is written atomically and fsynced before
-    anything else changes, so if the orchestrator stops at any later point of
-    the Start (killed, out of memory, restarted), the next load_project of
-    this folder puts the earlier file back (recover_settings_change).
+    The record holds the exact earlier bytes of project.json, the step, the
+    settings the Start is about to write, this process's pid and the time.
+    It is written atomically and fsynced before anything else changes, so if
+    the orchestrator stops before the Start is settled (killed, out of memory,
+    restarted), the next load_project undoes the Start's own writes
+    (recover_settings_change).
 
     project_dir: the project folder. previous: project.json's bytes now.
-    step_key: the steps key of the step being started.
-    Returns: None. Raises TypeError for bytes that are not bytes, ValueError
-    when a record is already there (an earlier stop not yet recovered: open
-    the project again first), and OSError naming the file when the write fails.
+    step_key: the steps key of the step being started. settings: the config
+    keys and values the Start writes.
+    Returns: the record's path, for accept_settings_change and
+    end_settings_change. Raises TypeError for previous that is not bytes or
+    settings that is not a dict, and OSError naming the file when the write fails.
     """
     if not isinstance(previous, (bytes, bytearray)):
         raise TypeError(f"begin_settings_change needs bytes, got {type(previous).__name__}")
+    if not isinstance(settings, dict):
+        raise TypeError(f"begin_settings_change needs a settings dict, got {type(settings).__name__}")
     directory = str(_abs_dir(project_dir))
-    record = _rollback_record_path(directory)
-    if os.path.lexists(record):
-        raise ValueError(f"{record} is still there from an interrupted Start. "
-                         f"Reopen the project so the earlier settings are put back.")
+    record = os.path.join(directory, f"{ROLLBACK_RECORD_PREFIX}.{time.time_ns()}.{os.getpid()}")
     body = json.dumps({
         "version": ROLLBACK_RECORD_VERSION, "step": str(step_key), "pid": os.getpid(),
-        "created_at": time.time(), "previous": base64.b64encode(bytes(previous)).decode("ascii"),
+        "created_at": time.time(), "written": settings,
+        "previous": base64.b64encode(bytes(previous)).decode("ascii"),
     })
     with _ACTIVE_CHANGES_LOCK:
-        _ACTIVE_CHANGES.add(directory)
+        _ACTIVE_CHANGES.add(record)
     try:
         with exclusive_project_lock(directory):
             _write_bytes_atomic(record, body.encode("utf-8"))
     except BaseException:
         with _ACTIVE_CHANGES_LOCK:
-            _ACTIVE_CHANGES.discard(directory)
+            _ACTIVE_CHANGES.discard(record)
         raise
+    return record
 
 
-def end_settings_change(project_dir: str | os.PathLike[str]) -> None:
-    """Remove the rollback record once the Start is settled (accepted or put back).
+def accept_settings_change(record: str) -> str:
+    """Mark a Start's record accepted, durably, before it is removed.
 
-    project_dir: the project folder. Returns: None. Raises OSError naming the
-    record when it cannot be removed; the record then stays and the next load
-    puts the earlier file back, which is the safe side for a refused Start.
+    Renames the record with ROLLBACK_ACCEPTED_SUFFIX and fsyncs the folder,
+    so a stop before the removal never undoes the accepted Start. When the
+    rename fails the record is removed instead; when that fails too, this
+    process remembers the acceptance (the next load in this process keeps
+    the Start) and the error is raised.
+
+    record: the path begin_settings_change returned.
+    Returns: the accepted record's path, or "" when the record was removed.
+    Raises OSError naming the record when it can be neither renamed nor removed.
     """
-    directory = str(_abs_dir(project_dir))
-    record = _rollback_record_path(directory)
+    accepted = record + ROLLBACK_ACCEPTED_SUFFIX
+    directory = os.path.dirname(record)
     try:
-        with exclusive_project_lock(directory):
-            try:
-                os.remove(record)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise OSError(f"Cannot remove {record}: {exc.strerror or exc}") from exc
+        os.replace(record, accepted)
+        _fsync_dir(directory)
+        return accepted
+    except OSError as rename_error:
+        try:
+            os.remove(record)
             _fsync_dir(directory)
+            return ""
+        except FileNotFoundError:
+            return ""
+        except OSError:
+            with _ACTIVE_CHANGES_LOCK:
+                _ACCEPTED_CHANGES.add(record)
+            raise OSError(f"Cannot mark {record} accepted: {rename_error.strerror or rename_error}") from rename_error
+
+
+def end_settings_change(record: str) -> None:
+    """Remove a settled Start's record, pending or accepted.
+
+    record: the path begin_settings_change or accept_settings_change
+    returned (an empty path is a no-op). Returns: None. Raises OSError naming
+    the record when it cannot be removed; an accepted record left behind is
+    harmless, and a pending one only undoes that Start's own writes, which a
+    refused Start has already undone.
+    """
+    try:
+        if not record:
+            return
+        try:
+            os.remove(record)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise OSError(f"Cannot remove {record}: {exc.strerror or exc}") from exc
+        _fsync_dir(os.path.dirname(record))
     finally:
         with _ACTIVE_CHANGES_LOCK:
-            _ACTIVE_CHANGES.discard(directory)
+            _ACTIVE_CHANGES.discard(record.removesuffix(ROLLBACK_ACCEPTED_SUFFIX))
 
 
 def _pid_alive(pid: Any) -> bool:
@@ -1246,46 +1312,127 @@ def _pid_alive(pid: Any) -> bool:
     return True
 
 
-def recover_settings_change(project_dir: str | os.PathLike[str]) -> str:
-    """Put project.json back when a Start that carried settings was interrupted.
+def _read_rollback_record(record: str) -> dict:
+    """Parse one pending record. Raises ValueError, KeyError, TypeError or OSError when unusable."""
+    with open(record, "rb") as fh:
+        meta = json.loads(fh.read().decode("utf-8"))
+    if not isinstance(meta, dict) or meta.get("version") != ROLLBACK_RECORD_VERSION:
+        raise ValueError(f"version {meta.get('version') if isinstance(meta, dict) else None!r}")
+    previous = base64.b64decode(meta["previous"], validate=True)
+    before = json.loads(previous.decode("utf-8"))
+    step_key = str(meta["step"])
+    if not isinstance(meta["written"], dict) or step_key not in (before.get("steps") or {}):
+        raise ValueError("no such step or no settings")
+    return {"previous": previous, "before": before, "step": step_key, "written": meta["written"],
+            "pid": meta.get("pid"), "created_at": float(meta["created_at"])}
 
-    Reads the rollback record beside project.json. Leaves it alone while its
-    request is in flight in this process, or while its writer is alive and the
-    record is younger than ROLLBACK_RECORD_STALE_SECONDS. Otherwise it puts
-    the earlier bytes back (roll_back_project_file, so another writer's change
-    made meanwhile is kept) and removes the record. A record that cannot be
-    read is left in place and named in the answer; it is never deleted.
 
-    project_dir: the project folder.
-    Returns: RECOVERY_NONE, RECOVERY_RESTORED, RECOVERY_IN_FLIGHT or
-    RECOVERY_UNREADABLE. Raises OSError naming the file when the restore or
-    the removal fails.
+def _undo_start_writes(now: dict, rec: dict) -> dict | None:
+    """The project state with one interrupted Start's own writes undone, or None to keep it.
+
+    now: project.json as it is. rec: the parsed record. A launch the Start
+    stamped that went on to finish (its status is no longer running or
+    error) was accepted: None, nothing is undone. Otherwise the config keys
+    the Start wrote are put back where they still hold what it wrote, the
+    launch stamp is put back when the Start made it, and an auto name is
+    rebuilt from the restored labels. Other keys and other steps stay.
     """
-    directory = str(_abs_dir(project_dir))
-    record = _rollback_record_path(directory)
-    if not os.path.lexists(record):
-        return RECOVERY_NONE
+    step_key, before_step = rec["step"], rec["before"]["steps"][rec["step"]]
+    now_step = (now.get("steps") or {}).get(step_key)
+    if not isinstance(now_step, dict):
+        return None
+    stamped = now_step.get("started_at") != before_step.get("started_at")
+    if stamped and now_step.get("status") not in _UNFINISHED_LAUNCH_STATUSES:
+        return None
+    out = copy.deepcopy(now)
+    step = out["steps"][step_key]
+    config = step.setdefault("config", {})
+    earlier = before_step.get("config") or {}
+    for key, value in rec["written"].items():
+        if config.get(key, _ABSENT_KEY) != value:
+            continue  # changed again since by someone else: theirs stays
+        if key in earlier:
+            config[key] = copy.deepcopy(earlier[key])
+        else:
+            config.pop(key, None)
+    if stamped:
+        for key in _LAUNCH_STAMP_KEYS:
+            if key in before_step:
+                step[key] = copy.deepcopy(before_step[key])
+            else:
+                step.pop(key, None)
+    refresh_auto_name(out)
+    return out
+
+
+def _recover_one(directory: str, record: str) -> str:
+    """Settle one record found on load. Returns a RECOVERY_* value."""
+    if record.endswith(ROLLBACK_ACCEPTED_SUFFIX):
+        _drop_settled_record(record)
+        return RECOVERY_KEPT
     with _ACTIVE_CHANGES_LOCK:
-        if directory in _ACTIVE_CHANGES:
+        if record in _ACTIVE_CHANGES:
             return RECOVERY_IN_FLIGHT
+        accepted_here = record in _ACCEPTED_CHANGES
+    if accepted_here:
+        _drop_settled_record(record)
+        return RECOVERY_KEPT
     try:
-        with open(record, "rb") as fh:
-            meta = json.loads(fh.read().decode("utf-8"))
-        previous = base64.b64decode(meta["previous"], validate=True)
-        step_key = str(meta["step"])
-        created = float(meta["created_at"])
-        if meta.get("version") != ROLLBACK_RECORD_VERSION:
-            raise ValueError(f"version {meta.get('version')!r}")
+        rec = _read_rollback_record(record)
     except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
         print(f"[project_manager] {record} cannot be read ({exc}); left in place.", file=sys.stderr)
         return RECOVERY_UNREADABLE
-    pid = meta.get("pid")
-    fresh = time.time() - created < ROLLBACK_RECORD_STALE_SECONDS
-    if pid != os.getpid() and _pid_alive(pid) and fresh:
+    fresh = time.time() - rec["created_at"] < ROLLBACK_RECORD_STALE_SECONDS
+    if rec["pid"] != os.getpid() and _pid_alive(rec["pid"]) and fresh:
         return RECOVERY_IN_FLIGHT
-    roll_back_project_file(directory, previous, step_key)
-    end_settings_change(directory)
-    return RECOVERY_RESTORED
+    path = project_file_path(directory)
+    outcome = RECOVERY_KEPT
+    with exclusive_project_lock(directory):
+        now = read_project_file(directory)
+        undone = _undo_start_writes(now, rec)
+        if undone is not None:
+            outcome = RECOVERY_RESTORED
+            if _without_updated_at(undone) == _without_updated_at(rec["before"]):
+                _write_bytes_atomic(path, rec["previous"])
+            elif undone != now:
+                undone["updated_at"] = now_ast_iso()
+                _write_json_atomic(path, _serialize_state(undone, path))
+    _drop_settled_record(record)
+    return outcome
+
+
+def _without_updated_at(state: dict) -> dict:
+    """state without its updated_at stamp, for comparing two versions."""
+    return {k: v for k, v in state.items() if k != "updated_at"}
+
+
+def _drop_settled_record(record: str) -> None:
+    """Remove a settled record; a failure is printed, never raised (it blocks nothing)."""
+    try:
+        end_settings_change(record)
+    except OSError as exc:
+        print(f"[project_manager] {exc}; it is settled and blocks nothing.", file=sys.stderr)
+
+
+def recover_settings_change(project_dir: str | os.PathLike[str]) -> str:
+    """Settle the rollback records an interrupted Start left beside project.json.
+
+    Oldest first. An accepted record is removed. A pending record is left
+    alone while its request is in flight in this process, or while its writer
+    is alive and the record is younger than ROLLBACK_RECORD_STALE_SECONDS.
+    Otherwise the Start's own writes are undone (_undo_start_writes: never a
+    finished run's status or outputs, never another writer's change) and the
+    record is removed. A record that cannot be read is left in place and
+    named; it is never deleted and blocks nothing.
+
+    project_dir: the project folder.
+    Returns: the most significant RECOVERY_* value over its records.
+    Raises OSError or ValueError naming project.json when it cannot be read
+    or written back.
+    """
+    directory = str(_abs_dir(project_dir))
+    outcomes = {_recover_one(directory, record) for record in rollback_record_paths(directory)}
+    return next((o for o in _RECOVERY_ORDER if o in outcomes), RECOVERY_NONE)
 
 
 def _step_files(step_dir: str, pattern: str) -> list[str]:

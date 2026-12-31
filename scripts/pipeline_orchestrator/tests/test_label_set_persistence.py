@@ -39,6 +39,14 @@ Covers:
   killed Start     - an orchestrator killed inside the launch leaves a
                      rollback record; the next open puts the earlier
                      project.json back byte for byte and removes the record.
+                     Killed after an accepted launch, or with a record that
+                     cannot be removed, the next open keeps the accepted
+                     labels and the finished run's status and outputs, and
+                     later Starts are not blocked. Recovery undoes only the
+                     Start's own keys.
+  side effects     - a rename made during a refused Start survives; a refused
+                     Start leaves no step folder it made; a Refine that
+                     raises keeps the earlier Refine settings.
   annotator        - a refused Place + Segment or Refine launch keeps the
                      annotator settings that were in force.
 """
@@ -712,7 +720,7 @@ def _check_refused_and_unchanged(client, project_dir, before, rev, r, what, stat
     body = r.get_json() or {}
     check(r.status_code == status, f"{what}: answers {status} (got {r.status_code} {body})")
     check(body.get("settings_saved") is False, f"{what}: says the settings were not saved ({body})")
-    check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)),
+    check(not pm.rollback_record_paths(project_dir),
           f"{what}: the rollback record is gone once the refusal is settled")
     assert_unchanged(client, project_dir, before, rev, what)
 
@@ -808,10 +816,17 @@ def test_lock_check_that_raises_inside_the_launch_puts_the_settings_back():
 
 KILL_CHILD_FLAG = "--killed-start"
 KILLED_EXIT_CODE = 137
+# How the child orchestrator dies: inside the launch, before anything is
+# accepted; after an accepted launch, where the record is removed; or after an
+# accepted launch whose acceptance could not be marked either.
+KILL_INSIDE_LAUNCH = "inside"
+KILL_AFTER_ACCEPT = "accepted"
+KILL_AFTER_UNMARKED_ACCEPT = "accepted-unmarked"
+ACCEPTED_PID = 4242
 
 
-def _killed_start(project_dir):
-    """Child process: hold the project open as saved, press Start with PA, die inside the launch.
+def _killed_start(project_dir, mode):
+    """Child process: hold the project open as saved, press Start with PA, die as mode says.
 
     The project is read as saved, not reconciled by load_project (which
     rewrites the file), so the bytes before the press are the parent's.
@@ -824,10 +839,41 @@ def _killed_start(project_dir):
     def die(*args, **kwargs):
         """Stop the orchestrator the way a kill does: no cleanup, no answer."""
         os._exit(KILLED_EXIT_CODE)
-    appmod.runner.run_cli_stage = die
-    appmod.runner.run_flask_stage = die
+
+    def accept(*args, **kwargs):
+        """Accept the launch the way run_cli_stage does."""
+        return {"pid": ACCEPTED_PID}
+    if mode == KILL_INSIDE_LAUNCH:
+        appmod.runner.run_cli_stage = die
+        appmod.runner.run_flask_stage = die
+    else:
+        appmod.runner.run_cli_stage = accept
+        pm.end_settings_change = die
+        if mode == KILL_AFTER_UNMARKED_ACCEPT:
+            pm.accept_settings_change = die
     _start_with_new_labels(client)
-    os._exit(1)  # the launch returned: the stub was never reached
+    os._exit(1)  # the press returned: the stub was never reached
+
+
+def _run_killed_child(project_dir, mode):
+    """Run _killed_start in a child process and check that it was killed."""
+    child_tmp = Path(_TMP_ROOT, "killed_child_tmp")
+    child_tmp.mkdir(exist_ok=True)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", TMPDIR=str(child_tmp))
+    subprocess.Popen = _REAL_POPEN
+    try:
+        done = _REAL_RUN([sys.executable, "-B", os.path.abspath(__file__), KILL_CHILD_FLAG, mode, project_dir],
+                         env=env, capture_output=True, timeout=300, text=True)
+    finally:
+        subprocess.Popen = _NO_POPEN
+    check(done.returncode == KILLED_EXIT_CODE,
+          f"the child was killed ({mode}; rc {done.returncode}, {done.stderr[-600:]!r})")
+
+
+def _finish_step3(project_dir):
+    """The accepted run of Step 3 finishes: its status and outputs are recorded."""
+    pm.update_project_file(project_dir, lambda st: st["steps"]["3"].update(
+        status="completed", outputs={"selected_frames": "selected_frames.csv"}))
 
 
 def test_killed_orchestrator_is_put_back_on_the_next_open():
@@ -836,29 +882,82 @@ def test_killed_orchestrator_is_put_back_on_the_next_open():
     try:
         path = Path(project_dir, "project.json")
         before_bytes = path.read_bytes()
-        child_tmp = Path(_TMP_ROOT, "killed_child_tmp")
-        child_tmp.mkdir(exist_ok=True)
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", TMPDIR=str(child_tmp))
-        subprocess.Popen = _REAL_POPEN
-        try:
-            done = _REAL_RUN([sys.executable, "-B", os.path.abspath(__file__), KILL_CHILD_FLAG, project_dir],
-                             env=env, capture_output=True, timeout=300, text=True)
-        finally:
-            subprocess.Popen = _NO_POPEN
-        check(done.returncode == KILLED_EXIT_CODE,
-              f"the child died inside the launch (rc {done.returncode}, {done.stderr[-600:]!r})")
+        _run_killed_child(project_dir, KILL_INSIDE_LAUNCH)
         on_disk = json.loads(path.read_text())
         check(on_disk["steps"]["3"]["config"]["target_species"] == REQUESTED_LABELS,
               "the killed Start had written PA (the case the record exists for)")
-        check(os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the rollback record survived the kill")
+        check(len(pm.rollback_record_paths(project_dir)) == 1, "the rollback record survived the kill")
         check(pm.recover_settings_change(project_dir) == pm.RECOVERY_RESTORED, "the next open restores")
         check(path.read_bytes() == before_bytes, "project.json is byte for byte the earlier file")
-        check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the record is removed")
+        check(not pm.rollback_record_paths(project_dir), "the record is removed")
         r = client.post("/api/project/open", json={"project_dir": project_dir})
         check(r.status_code == 200, f"the project opens (got {r.status_code} {r.get_json()})")
         check(served_labels(client) == SAVED_LABELS, f"the reopened project serves {served_labels(client)!r}")
     finally:
         _done(project_dir)
+
+
+def test_killed_after_an_accepted_start_keeps_the_finished_run():
+    """Killed after an accepted launch, before the record is removed: the next open keeps PA and the run."""
+    for mode in (KILL_AFTER_ACCEPT, KILL_AFTER_UNMARKED_ACCEPT):
+        client, project_dir = make_project()
+        try:
+            _run_killed_child(project_dir, mode)
+            check(pm.rollback_record_paths(project_dir), f"{mode}: a record is left by the kill")
+            _finish_step3(project_dir)
+            pm._ACTIVE_CHANGES.clear()
+            state = pm.load_project(project_dir)
+            s3 = state["steps"]["3"]
+            check(s3["config"]["target_species"] == REQUESTED_LABELS,
+                  f"{mode}: the accepted labels stay ({s3['config']['target_species']!r})")
+            check(s3["status"] == "completed" and s3["outputs"] == {"selected_frames": "selected_frames.csv"},
+                  f"{mode}: the finished run's status and outputs stay ({s3['status']!r}, {s3['outputs']})")
+            check(not pm.rollback_record_paths(project_dir), f"{mode}: the record is removed")
+        finally:
+            pm._ACTIVE_CHANGES.clear()
+            _done(project_dir)
+
+
+def test_accepted_start_whose_record_cannot_be_removed():
+    """Accepted, the record not removable: later Starts are not blocked and the reopen keeps PA."""
+    real_end, real_accept = pm.end_settings_change, pm.accept_settings_change
+
+    def read_only(*args, **kwargs):
+        """Fail as a folder remounted read only does."""
+        raise OSError(30, "Read-only file system")
+
+    def accept(*args, **kwargs):
+        """Accept the launch the way run_cli_stage does."""
+        return {"pid": ACCEPTED_PID}
+    for broken in (("end_settings_change",), ("end_settings_change", "accept_settings_change")):
+        what = " and ".join(broken)
+        client, project_dir = make_project()
+        try:
+            for name in broken:
+                setattr(pm, name, read_only)
+            try:
+                r = _with_runner(accept, lambda: _start_with_new_labels(client))
+            finally:
+                pm.end_settings_change, pm.accept_settings_change = real_end, real_accept
+            check(r.status_code == 200, f"{what}: the Start is accepted (got {r.status_code} {r.get_json()})")
+            check(pm.rollback_record_paths(project_dir), f"{what}: the record could not be removed")
+            appmod.runner.processes.pop(3, None)
+            r2 = _with_runner(_RefusingRunner(), lambda: client.post(
+                "/api/step/6/run", json={"_revision": revision(), "config": {"include_classes": [0]}}))
+            check(r2.status_code >= 400 and "interrupted" not in str(r2.get_json()),
+                  f"{what}: the next Start is judged on its own ({r2.status_code} {r2.get_json()})")
+            _finish_step3(project_dir)
+            r3 = client.post("/api/project/open", json={"project_dir": project_dir})
+            check(r3.status_code == 200, f"{what}: the project reopens ({r3.status_code})")
+            check(served_labels(client) == REQUESTED_LABELS, f"{what}: the reopen keeps PA ({served_labels(client)!r})")
+            check(appmod.current_project["steps"]["3"]["outputs"] == {"selected_frames": "selected_frames.csv"},
+                  f"{what}: the run's outputs stay")
+        finally:
+            pm.end_settings_change, pm.accept_settings_change = real_end, real_accept
+            appmod.runner.processes.pop(3, None)
+            pm._ACTIVE_CHANGES.clear()
+            pm._ACCEPTED_CHANGES.clear()
+            _done(project_dir)
 
 
 def test_open_restores_a_leftover_record_through_load_project():
@@ -867,25 +966,50 @@ def test_open_restores_a_leftover_record_through_load_project():
     try:
         path = Path(project_dir, "project.json")
         previous = path.read_bytes()
-        pm.begin_settings_change(project_dir, previous, "3")
+        pm.begin_settings_change(project_dir, previous, "3", {"target_species": REQUESTED_LABELS})
         pm.update_project_file(project_dir, lambda st: st["steps"]["3"]["config"].update(
             target_species=REQUESTED_LABELS))
         pm._ACTIVE_CHANGES.clear()  # as after a restart: no request in flight here
         state = pm.load_project(project_dir)
         check(state["steps"]["3"]["config"]["target_species"] == SAVED_LABELS, "load_project serves MC")
-        check(not os.path.lexists(Path(project_dir, pm.ROLLBACK_RECORD_NAME)), "the record is removed")
+        check(not pm.rollback_record_paths(project_dir), "the record is removed")
+    finally:
+        pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+def test_recovery_restores_only_what_the_start_wrote():
+    """Recovery puts back the Start's own keys; later changes by others stay."""
+    client, project_dir = make_project()
+    try:
+        previous = Path(project_dir, "project.json").read_bytes()
+        pm.begin_settings_change(project_dir, previous, "3", {"target_species": REQUESTED_LABELS})
+
+        def start_then_others(state):
+            """The Start's write, then another process's changes."""
+            state["steps"]["3"]["config"]["target_species"] = REQUESTED_LABELS
+            state["steps"]["3"]["config"]["target_instances"] = 500
+            state["steps"]["4"]["notes"] = "kept"
+            state["name"] = "renamed by hand"
+        pm.update_project_file(project_dir, start_then_others)
+        pm._ACTIVE_CHANGES.clear()
+        check(pm.recover_settings_change(project_dir) == pm.RECOVERY_RESTORED, "the record is applied")
+        on_disk = json.loads(Path(project_dir, "project.json").read_text())
+        check(on_disk["steps"]["3"]["config"]["target_species"] == SAVED_LABELS, "the labels are MC again")
+        check(on_disk["steps"]["3"]["config"]["target_instances"] == 500, "another key of the step stays")
+        check(on_disk["steps"]["4"].get("notes") == "kept", "another step stays")
+        check(on_disk["name"] == "renamed by hand", "a hand rename stays")
     finally:
         pm._ACTIVE_CHANGES.clear()
         _done(project_dir)
 
 
 def test_rollback_record_rules():
-    """In flight and unreadable records are left alone; a leftover record refuses a new Start."""
+    """In flight and unreadable records are left alone and never block a Start; bad input is refused."""
     client, project_dir = make_project()
-    record = Path(project_dir, pm.ROLLBACK_RECORD_NAME)
     try:
         previous = Path(project_dir, "project.json").read_bytes()
-        pm.begin_settings_change(project_dir, previous, "3")
+        record = Path(pm.begin_settings_change(project_dir, previous, "3", {"target_species": "SS"}))
         check(pm.recover_settings_change(project_dir) == pm.RECOVERY_IN_FLIGHT,
               "a request in flight in this process is not undone")
         pm._ACTIVE_CHANGES.clear()
@@ -894,22 +1018,92 @@ def test_rollback_record_rules():
         record.write_text(json.dumps(meta), encoding="utf-8")
         check(pm.recover_settings_change(project_dir) == pm.RECOVERY_IN_FLIGHT,
               "a fresh record of another live process is left for it")
-        before, rev = tree_digest(project_dir), revision()
-        r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
-        check(r.status_code == appmod.HTTP_CONFLICT and r.get_json().get("settings_saved") is False,
-              f"a Start over a leftover record is refused (got {r.status_code} {r.get_json()})")
-        check(tree_digest(project_dir) == before and revision() == rev, "and writes nothing")
         record.write_bytes(b"\x00 not json")
         check(pm.recover_settings_change(project_dir) == pm.RECOVERY_UNREADABLE, "an unreadable record is named")
         check(record.read_bytes() == b"\x00 not json", "and left in place, never deleted")
-        for bad in (None, "text", 5):
+        before, rev = tree_digest(project_dir), revision()
+        r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        check(r.status_code == 400 and r.get_json().get("settings_saved") is False,
+              f"a Start beside a leftover record is judged on its own (got {r.status_code} {r.get_json()})")
+        after = tree_digest(project_dir)
+        moved = sorted(k for k in set(before) | set(after)
+                       if before.get(k) != after.get(k) and k not in STAGE_PREPARED_FILES)
+        check(not moved and revision() == rev, f"and the refusal wrote nothing ({moved})")
+        for bad in ((None, {}), ("text", {}), (previous, "settings"), (previous, None)):
             try:
-                pm.begin_settings_change(project_dir, bad, "3")
+                pm.begin_settings_change(project_dir, bad[0], "3", bad[1])
             except TypeError:
                 continue
             raise AssertionError(f"begin_settings_change accepted {bad!r}")
     finally:
         pm._ACTIVE_CHANGES.clear()
+        _done(project_dir)
+
+
+def test_rename_during_a_refused_start_survives():
+    """Another writer renames the project during a refused Start: the rename stays, MC is back."""
+    client, project_dir = make_project()
+
+    def rename_then_refuse(*args, **kwargs):
+        """Another process renames the project, then the stage refuses."""
+        pm.update_project_file(project_dir, lambda st: st.__setitem__("name", "renamed elsewhere"))
+        return {"error": "refused", "http_status": 409}
+    try:
+        r = _with_runner(rename_then_refuse, lambda: _start_with_new_labels(client))
+        check(r.status_code == 409 and r.get_json().get("settings_saved") is False, f"refused ({r.status_code})")
+        on_disk = json.loads(Path(project_dir, "project.json").read_text())
+        check(on_disk["name"] == "renamed elsewhere", f"the rename survives ({on_disk['name']!r})")
+        check(on_disk["steps"]["3"]["config"]["target_species"] == SAVED_LABELS, "the labels are MC")
+        check(not pm.rollback_record_paths(project_dir), "no record is left")
+    finally:
+        _done(project_dir)
+
+
+def test_refused_start_leaves_no_new_step_folder():
+    """A refused Start on a step whose folder is missing leaves no empty folder behind."""
+    client, project_dir = make_project()
+    try:
+        step_dir = Path(appmod.current_project["steps"]["3"]["dir"])
+        shutil.rmtree(step_dir)
+        entries = sorted(os.listdir(project_dir))
+        r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
+        check(r.status_code == 400, f"refused ({r.status_code} {r.get_json()})")
+        check(sorted(os.listdir(project_dir)) == entries, f"no new entry: {sorted(os.listdir(project_dir))}")
+    finally:
+        _done(project_dir)
+
+
+def test_refine_exception_keeps_its_settings():
+    """Refine raises inside the seeding: the seeding settings stay as they were."""
+    client, project_dir = make_project()
+    prior = {"predictions_dir": "/earlier"}
+    appmod.step4loop_cfg = dict(prior)
+    real_makedirs = appmod.os.makedirs
+
+    def no_export(path, *args, **kwargs):
+        """Refuse to make the annotator's export folder."""
+        if "step4test" in str(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_makedirs(path, *args, **kwargs)
+    try:
+        run_dir = Path(appmod.current_project["steps"]["8"]["dir"], "run1")
+        run_dir.mkdir(parents=True)
+        (run_dir / "predictions.json").write_text("{}", encoding="utf-8")
+        split = Path(appmod.current_project["steps"]["6"]["dir"], "dataset")
+        split.mkdir(parents=True)
+        (split / "split_manifest.json").write_text("{}", encoding="utf-8")
+        appmod.os.makedirs = no_export
+        try:
+            try:
+                client.post("/api/step/step4loop/run", json={"config": {"predictions_dir": str(run_dir)}})
+            except PermissionError:
+                pass  # the test client re-raises a route exception; the settings are what matter
+        finally:
+            appmod.os.makedirs = real_makedirs
+        check(appmod.step4loop_cfg == prior, f"the seeding settings are unchanged ({appmod.step4loop_cfg})")
+    finally:
+        appmod.os.makedirs = real_makedirs
+        appmod.step4loop_cfg = {}
         _done(project_dir)
 
 
@@ -944,6 +1138,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == KILL_CHILD_FLAG:
-        _killed_start(sys.argv[2])
+    if len(sys.argv) == 4 and sys.argv[1] == KILL_CHILD_FLAG:
+        _killed_start(sys.argv[3], sys.argv[2])
     sys.exit(main())
