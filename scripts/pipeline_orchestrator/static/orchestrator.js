@@ -5399,7 +5399,7 @@ function updateStep6ClassesCount() {
 }
 
 // ── Step 6 training data summary (2026-09-21) ───────────────────────────────
-// The Pictures and Split lines under Training data: what /api/step/6/source_
+// The Images and Split lines under Training data: what /api/step/6/source_
 // summary answers for the controls on the form now, rendered exactly as the
 // server wrote it. The route is read-only and builds nothing itself, so this
 // is safe to call on every change to the controls it depends on.
@@ -5412,7 +5412,7 @@ const STEP6_DATA_SUMMARY_DEBOUNCE_MS = 300;
 const STEP6_DATA_SUMMARY_TRIGGER_IDS = ['s6-source', 's6-pin-split', 's6-outlines-only', 's6-valid', 's6-test', 's6-min-samples', 's6-task'];
 let _s6DataSummaryTimer = null;
 // Request token: a slow answer for an earlier query must never overwrite the
-// Pictures and Split lines a newer query already wrote.
+// Images and Split lines a newer query already wrote.
 let _s6DataSummaryReq = 0;
 
 /**
@@ -5516,17 +5516,6 @@ async function refreshStep6CardTags() {
 let _s6CardTagsReq = 0;
 
 /**
- * Re-read the training data sentences: how many pictures and labels the
- * source, classes and split controls describe now, and how the split divides
- * them. Both sentences come whole from the server and are written exactly as
- * it sent them; this formats nothing itself. On an error response (a source
- * outside the allowed roots, a missing folder, no project loaded), the
- * server's own error sentence goes into both lines instead. Guarded by a
- * request token so a slow answer for a query that is no longer current can
- * never overwrite what a newer one already wrote.
- * @returns {Promise<void>}
- */
-/**
  * Append text to el so that a path in it breaks only after a slash: each run
  * between slashes is kept whole and a break opportunity follows every slash;
  * words without a slash are plain text.
@@ -5544,6 +5533,18 @@ function appendPathText(el, text) {
     }
 }
 
+/**
+ * Re-read the training data sentences: how many images and labels the
+ * source, classes and split controls describe now, and how the split divides
+ * them. Both sentences come whole from the server and are written exactly as
+ * it sent them; this formats nothing itself. On an error response (a source
+ * outside the allowed roots, a missing folder, a record Train cannot read,
+ * no project loaded), the server's own error sentence goes on the image
+ * count row in the warning amber, and the split line is cleared. Guarded by a
+ * request token so a slow answer for a query that is no longer current can
+ * never overwrite what a newer one already wrote.
+ * @returns {Promise<void>}
+ */
 async function refreshStep6DataSummary() {
     const picEl = document.getElementById('s6-data-pictures');
     const splitEl = document.getElementById('s6-data-split');
@@ -5572,12 +5573,16 @@ async function refreshStep6DataSummary() {
             if (picEl) {
                 picEl.textContent = '';
                 appendPathText(picEl, data.error);
+                picEl.classList.add('is-refusal');
             }
             if (splitEl) splitEl.textContent = '';
             showNotes([]);
             return;
         }
-        if (picEl) picEl.textContent = (data && data.pictures_sentence) || '';
+        if (picEl) {
+            picEl.classList.remove('is-refusal');
+            picEl.textContent = (data && data.pictures_sentence) || '';
+        }
         showNotes((data && data.source_notes || []).concat(data && data.warnings || []));
         if (splitEl) splitEl.textContent = (data && data.split && data.split.sentence) || '';
     } catch (e) {

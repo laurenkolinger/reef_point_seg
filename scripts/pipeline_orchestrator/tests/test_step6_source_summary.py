@@ -509,8 +509,11 @@ def test_left_out_and_read_whole_lines_reach_the_panel():
     row = tpl[tpl.rfind('<div class="form-group">', 0, row_at):tpl.find('id="s6-data-notes"', row_at)]
     check('<span class="field-label">Images</span>' in row and 'q(t, "the image count")' in row,
           "the row is labelled Images and its tooltip glyph is about the image count")
-    check(not re.search(r"\bpictures?\b", row, re.IGNORECASE),
-          "the row says image, never picture, in its label, tooltip and comment")
+    # The element ids (s6-data-pictures) are code, kept so the script and the
+    # older tests still find the row; only the words a person reads change.
+    words = re.sub(r'id="s6-data-[a-z]+"', "", row)
+    check(not re.search(r"\bpictures?\b", words, re.IGNORECASE),
+          "the row says image, never picture, in its label and tooltip")
     sec_at = tpl.find('id="s6-section-data"')
     check("release is the list of images and label files" in tpl[sec_at:sec_at + 1200] and "release.json" in tpl[sec_at:sec_at + 1200],
           "the Training data heading's glyph says once what a release is")

@@ -98,7 +98,7 @@ import _superseded as _sup
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a05-source-refusal"
+ASSET_VERSION = "20261231-a05-images-row"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
@@ -4622,7 +4622,7 @@ def _step6_outline_split(all_basenames, counted_basenames, pin_split, valid_rati
 
     Parameters:
         all_basenames: every image in the source.
-        counted_basenames: the images the Pictures line counts.
+        counted_basenames: the images the Images line counts.
         pin_split: True for the panel's default (Holdout split ticked,
             TCRMP_STEP6_PIN_SPLIT=1: transect holdout), False for the legacy
             random split.
@@ -4779,7 +4779,7 @@ def _step6_bbox_split(src_dir, basenames, valid_ratio, test_ratio):
     return "random", n_train, n_valid, n_test, True, ""
 
 
-# The Pictures sentence's irregular plurals (label_noun already carries the
+# The Images line's irregular plurals (label_noun already carries the
 # source's own plural spelling, "outlines" or "boxes"; "box" is not "boxs").
 _STEP6_LABEL_SINGULAR = {"outlines": "outline", "boxes": "box"}
 
@@ -4792,7 +4792,7 @@ def _step6_count_word(n, singular, plural):
 
 def _step6_pictures_sentence(kind, n_images, n_labels, label_noun, n_classes, n_background,
                               outlines_only=True, n_no_outline=0):
-    """The Pictures line's sentence, numbers formatted with thousands
+    """The Images line's sentence, numbers formatted with thousands
     separators and each count singular or plural on its own (design section
     3.1): "1,036 images, 3,412 outlines, 2 classes", or "1 image, 1 outline,
     1 class". The "<n> with no box" clause (a box source only) appears only

@@ -1061,7 +1061,7 @@
                 </div>
 
                 <!-- ═══ Training data (2026-09-21) ═══ the images, labels and
-                     split this run trains and validates on: source, picture and
+                     split this run trains and validates on: source, image and
                      class counts, then the split. -->
                 <div class="section-head" id="s6-section-data">
                     <span class="field-label section-label">Training data</span>
@@ -1102,14 +1102,14 @@
                     background:var(--surface-light);border-radius:var(--radius-lg);font-size:13px"
                     title="This project trains on the folder named here, which holds pictures with a box already drawn round every organism. There is nothing to choose: the Train step keeps some pictures back to score the model on, and every kind of organism in the folder is learned."></div>
 
-                <!-- Pictures line (spec 2026-09-21): one sentence the server
+                <!-- Images line (spec 2026-09-21): one sentence the server
                      writes, rewritten whenever the source, the ticked classes or
                      the two fractions change. -->
                 <div class="form-group">
                     {%- set t = "VICARIUS counts the images that carry at least one ticked class. It also says how many files Train leaves out because the source's release does not name them, and when a source names no files, that Train reads it whole." -%}
                     <div class="field-head">
-                        <span class="field-label">Pictures</span>
-                        {{ q(t, "the picture count") }}
+                        <span class="field-label">Images</span>
+                        {{ q(t, "the image count") }}
                     </div>
                     <div id="s6-data-pictures" class="hint"></div>
                     <div id="s6-data-notes" class="hint s6-data-notes"></div>

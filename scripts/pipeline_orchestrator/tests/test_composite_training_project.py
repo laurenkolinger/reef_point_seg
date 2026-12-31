@@ -454,7 +454,7 @@ def test_ui_disabled_tiles_and_banner():
 
 
 def test_asset_version_bumped():
-    check(appmod.ASSET_VERSION == "20261231-a05-source-refusal",
+    check(appmod.ASSET_VERSION == "20261231-a05-images-row",
           f"ASSET_VERSION is {appmod.ASSET_VERSION}")
     sh = open(os.path.join(_SCRIPTS, "restart_reef_point_seg.sh")).read()
     check("orchestrator.js?v=20261231-yolo26-box-group" in sh,
