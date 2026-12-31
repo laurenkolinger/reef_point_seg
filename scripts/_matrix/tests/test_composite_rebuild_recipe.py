@@ -261,7 +261,8 @@ def the_whole_account_matches_the_build():
               and "1 beside a mask not yet accepted or rejected" in lines[1]
               and "1 now without an outline, so a negative" in lines[1],
               f"then the outlined pictures kept, dropped with reasons, and added: {lines[1:2]}")
-        check(lines[2] == "Negatives: 1 kept, 2 dropped (1 now with an outline), 1 added.",
+        check(lines[2] == ("Negatives: 1 kept, 2 dropped (1 where nobody recorded every label of the set as absent "
+                           "on the frame, 1 now with an outline), 1 added."),
               f"then the negatives: {lines[2:3]}")
         warns = pv.get("preview_warnings") or []
         check(len(warns) == 1 and warns[0].startswith("This rebuild drops 3 outlined pictures: ")
@@ -275,7 +276,7 @@ def the_whole_account_matches_the_build():
         check(res.get("account_lines") == lines, "and the result shows the same account")
         note = res.get("rebuild_sentence") or ""
         check("it holds 5 pictures where it held 7" in note
-              and "1 outlined pictures kept, 3 dropped and 2 added" in note
+              and "1 of its 4 outlined pictures kept, 3 dropped and 2 added" in note
               and "1 of its 3 negatives kept" in note, f"the result sentence names the same counts: {note!r}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -400,7 +401,8 @@ def the_route_and_the_page():
         i = js.find("Rebuild with current rules")
         check(i > 0, "the row's button reads Rebuild with current rules")
         tip1 = ("Press this to see what rebuilding this training set under the current rules would do. "
-                "VICARIUS reports how many of its negatives the rebuild keeps and changes nothing yet.")
+                "VICARIUS reports the pictures, outlined pictures and negatives the rebuild keeps, drops "
+                "and adds, and changes nothing yet.")
         tip2 = ("Press this to replace the training set with the rebuild. VICARIUS moves the old set, whole, "
                 "into the _composite/_superseded folder of the projects folder, deletes nothing, and records "
                 "your initials as the builder.")
@@ -413,10 +415,14 @@ def the_route_and_the_page():
         check("if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);" in js
               and "act3.appendChild(nowBtn)" not in js,
               "and joins the row only after the preview is shown")
-        w = js.find("j.preview_warnings")
-        check(w > 0 and "mx-rebuild-warn" in js[w:w + 400] and js.find("j.account_lines", w) > w
-              and js.find("j.preview_sentence", w) > js.find("j.account_lines", w),
-              "warning lines come first, then the account, then the nothing-changes sentence")
+        f = js.find("function drawRebuildNote(")
+        body = js[f:js.find("\n  }", f)]
+        check(f > 0 and 0 < body.find("mx-rebuild-warn") < body.find("mx-rebuild-line")
+              < body.find("createTextNode(sentence)"),
+              "a rebuild note draws its warning lines first, then one line per account line, then its sentence")
+        w = js.find("drawRebuildNote(note, j.preview_warnings")
+        check(w > 0 and w < js.find("j.account_lines", w) < js.find("j.preview_sentence", w),
+              "the preview passes its warnings, then the account, then the nothing-changes sentence")
         check(js.count("j.account_lines") == 2, "the preview and the result both draw the whole account")
         with open(os.path.join(_SCRIPTS, "_matrix", "static", "matrix.css"), encoding="utf-8") as fh:
             css = fh.read()

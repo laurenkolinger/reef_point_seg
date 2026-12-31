@@ -52,7 +52,7 @@ if _PKG_SCRIPTS not in sys.path:
     sys.path.insert(0, _PKG_SCRIPTS)
 
 from _reefreview import negatives as NEG  # noqa: E402
-from _export_release import LocalLock, exchange, names_on_disk, write_release  # noqa: E402
+from _export_release import LocalLock, exchange, names_on_disk, training_view, write_release  # noqa: E402
 from _superseded import SUPERSEDED_DIR_NAME, stamp_now, supersede  # noqa: E402
 from _reefreview.clock import now_ast  # noqa: E402
 from _reefreview.eml_writer import write_eml  # noqa: E402
@@ -478,6 +478,48 @@ def _stem_outcome(img, decisions, label_set, class_map, source_types):
     return "", lines, rows, chosen_path
 
 
+# The fate of one image in a build, as _classify_images reports it.
+FATE_LEFT_OUT = "left_out"      # a rule of the build leaves it out (the reason says which)
+FATE_MISSING = "missing"        # it would be written, but no project's picture is on disk
+FATE_OUTLINED = "outlined"      # written with at least one outline
+FATE_NEGATIVE = "negative"      # written with an empty label file
+MISSING_IMAGE = "missing_image"
+
+
+def _classify_images(images, by_stem, label_set, class_map, source_types):
+    """Judge every image the way a build does, in the build's order.
+
+    The one rule behind both a build and a rebuild preview, so the two
+    always count alike.
+
+    Parameters:
+        images: collect()'s {stem: image entry}, as resolve() returns it.
+        by_stem: {stem: [decision]} from resolve()'s decisions.
+        label_set, class_map, source_types: the build's, as _stem_outcome takes them.
+    Yields:
+        (stem, fate, reason, lines, rows, chosen_path) per stem, sorted: fate
+        is one of the FATE_* names, reason the left-out reason (or
+        MISSING_IMAGE, or '' for an image that is written), and chosen_path
+        the (filename, path) the build links, or None when nothing is written.
+    """
+    for stem in sorted(images):
+        img = images[stem]
+        reason, lines, rows, chosen_path = _stem_outcome(img, by_stem.get(stem, []), label_set,
+                                                         class_map, source_types)
+        if reason:
+            yield stem, FATE_LEFT_OUT, reason, lines, rows, None
+            continue
+        if chosen_path is None:
+            for _pid, filename, path, _w, _h in img["paths"]:
+                if path and os.path.exists(path):
+                    chosen_path = (filename, path)
+                    break
+        if chosen_path is None:
+            yield stem, FATE_MISSING, MISSING_IMAGE, lines, rows, None
+        else:
+            yield stem, (FATE_OUTLINED if lines else FATE_NEGATIVE), "", lines, rows, chosen_path
+
+
 def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
     """Scan every live project's segmentations into per-image candidates.
 
@@ -731,7 +773,7 @@ def _recover_set(root, name, earlier, stamp):
 
 
 def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
-                    source_types=None, rebuild=False, project_ids=None):
+                    source_types=None, rebuild=False, project_ids=None, fates_out=None):
     """Assemble a composite export, published only once complete.
 
     The set is always written into <name>.rebuild-tmp beside its own folder,
@@ -743,7 +785,8 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     what the cut left (_recover_set) and says so in result["recovered"].
     One build per set at a time, under a lock on this machine's own disk.
     The arguments, the result and the errors are those of
-    _build_composite_locked below.
+    _build_composite_locked below; fates_out, when a dict, receives every
+    image's (fate, reason) from _classify_images, for a rebuild's account.
     """
     name = sanitize_name(name)
     root = composite_root(inprocess_root)
@@ -757,7 +800,7 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
             log.info("[composite] %s", notice)
         _step("set_recovered")
         result = _build_composite_locked(inprocess_root, name, labels, by, matrix, source_types,
-                                         rebuild, project_ids, stamp)
+                                         rebuild, project_ids, stamp, fates_out)
         result["recovered"] = notice
         lock.finish()
         return result
@@ -769,7 +812,8 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
 
 
 def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matrix=None,
-                            source_types=None, rebuild=False, project_ids=None, stamp=""):
+                            source_types=None, rebuild=False, project_ids=None, stamp="",
+                            fates_out=None):
     """Assemble a composite export. Returns the route result dict (spec 4.1).
     Raises CompositeExists when the directory already exists and rebuild is
     not True, and ValueError (before anything is written) when the resolved
@@ -844,11 +888,11 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
             os.symlink(os.path.abspath(image_path), dest)
         return dest
 
-    for stem in sorted(images):
-        img = images[stem]
-        reason, lines, rows, chosen_path = _stem_outcome(img, by_stem.get(stem, []), label_set,
-                                                         class_map, source_types)
-        if reason:
+    for stem, fate, reason, lines, rows, chosen_path in _classify_images(images, by_stem, label_set,
+                                                                      class_map, source_types):
+        if fates_out is not None:
+            fates_out[stem] = (fate, reason)
+        if fate == FATE_LEFT_OUT:
             left_out.append(reason)
             if reason == NEG.AWAITING_EXPERT:
                 skipped_review_only += 1
@@ -857,12 +901,7 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
             continue
         for row in rows:
             by_label[row["label"]] += 1
-        if chosen_path is None:
-            for _pid, filename, path, _w, _h in img["paths"]:
-                if path and os.path.exists(path):
-                    chosen_path = (filename, path)
-                    break
-        if chosen_path is None:
+        if fate == FATE_MISSING:
             skipped_missing_image += 1
             continue
         _link_image(stem, chosen_path[0], chosen_path[1])
@@ -1050,13 +1089,14 @@ def _rebuild_reason_lines(counts):
     return lines
 
 
-def _keeps_none_warning(n_negatives, counts, outlined=0):
+def _keeps_none_warning(n_negatives, counts, outlined=0, added=0):
     """The warning a preview shows when a rebuild would keep none of a set's negatives.
 
     Parameters:
         n_negatives: how many negatives the set has now.
         counts: {reason: count} for the negatives the rebuild leaves out.
         outlined: how many of them now carry outlines.
+        added: how many negatives the rebuild adds.
     Returns:
         One sentence: the count, the biggest reasons with their counts,
         largest first, and what that means for training.
@@ -1065,23 +1105,168 @@ def _keeps_none_warning(n_negatives, counts, outlined=0):
     mask not yet accepted or rejected; training on the rebuilt set would
     then have no negative frames."
     """
-    parts = [(n, _REBUILD_REASON_SHORT.get(r, r)) for r, n in counts.items() if n]
+    parts = [(n, _negative_phrase(r)) for r, n in counts.items() if n]
     if outlined:
         parts.append((outlined, "that now carry outlines"))
     parts.sort(key=lambda p: -p[0])
     said = [f"{n} {'frame' if n == 1 else 'frames'} {text}" for n, text in parts[:_WARNING_MAX_REASONS]]
-    why = (", ".join(said[:-1]) + " and " + said[-1]) if len(said) > 1 else "".join(said)
-    return (f"This rebuild keeps none of its {n_negatives} negatives" + (f": {why}" if why else "")
-            + "; training on the rebuilt set would then have no negative frames.")
+    then = ("training on the rebuilt set would then have no negative frames" if not added
+            else f"the rebuilt set's only negatives would be the {added} it adds")
+    return (f"This rebuild keeps none of its {n_negatives} negatives" + (f": {_and_join(said)}" if said else "")
+            + f"; {then}.")
 
 
-def _rebuild_sentence(name, n_dropped, replaced_to):
-    """One sentence on a rebuild: how many negatives left, where the old set is, in full."""
-    left = ("1 negative of the earlier set no longer counts as one" if n_dropped == 1
-            else f"{n_dropped} negatives of the earlier set no longer count as negatives")
-    where = f", and the set it replaced is {_MOVED_ASIDE}" + (f", at {replaced_to}" if replaced_to else "")
-    return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under "
-            f"the current rules; {left}{where}.")
+# Words after a count in a rebuild's account, for a picture that leaves its
+# group. An outlined picture is said to sit beside the mask that holds it
+# back; a negative takes the export summary's words.
+_OUTLINED_DROP_PHRASE = {
+    NEG.EXPERT_BESIDE_OUTLINE: "beside a mask waiting for an expert ID",
+    NEG.PENDING: "beside a mask not yet accepted or rejected",
+}
+NOW_NEGATIVE = "now_negative"
+NOW_OUTLINED = "now_outlined"
+NO_RECORD = "no_record"
+_MOVE_PHRASE = {
+    NOW_NEGATIVE: "now without an outline, so a negative",
+    NOW_OUTLINED: "now with an outline",
+    MISSING_IMAGE: "with the picture no longer found",
+    NO_RECORD: "no longer held by any project of the set",
+}
+# The order reasons of equal count are listed in.
+_ACCOUNT_ORDER = tuple(NEG.LEFT_OUT_REASONS) + (NOW_NEGATIVE, NOW_OUTLINED, MISSING_IMAGE, NO_RECORD)
+
+
+def _negative_phrase(reason):
+    return _MOVE_PHRASE.get(reason) or _REBUILD_REASON_SHORT.get(reason, reason)
+
+
+def _outlined_phrase(reason):
+    return _OUTLINED_DROP_PHRASE.get(reason) or _negative_phrase(reason)
+
+
+def _and_join(parts):
+    return (", ".join(parts[:-1]) + " and " + parts[-1]) if len(parts) > 1 else "".join(parts)
+
+
+def _ranked(counts):
+    """counts as (reason, n) pairs, largest first, ties in _ACCOUNT_ORDER."""
+    order = {r: i for i, r in enumerate(_ACCOUNT_ORDER)}
+    return sorted(((r, n) for r, n in counts.items() if n), key=lambda rn: (-rn[1], order.get(rn[0], 99)))
+
+
+def _set_before(out_dir, old_negatives):
+    """(every stem the set holds now, its negatives among them) for the account."""
+    try:
+        names = training_view(out_dir).names
+    except (OSError, ValueError):
+        names = names_on_disk(out_dir)
+    stems = {os.path.splitext(n)[0] for n in names}
+    return stems, {x for x in old_negatives if x in stems}
+
+
+def _rebuild_account(before_stems, before_negatives, fates):
+    """The whole account of a rebuild: every picture of the set before, and after.
+
+    Parameters:
+        before_stems: every stem the set holds now.
+        before_negatives: the stems among them the set holds as negatives.
+        fates: {stem: (fate, reason)} from _classify_images for the rebuild.
+    Returns:
+        {"pictures_before", "pictures_after", "outlined_before",
+        "outlined_kept", "outlined_added", "outlined_dropped" ({reason: n}),
+        "negatives_before", "negatives_kept", "negatives_added",
+        "negatives_dropped" ({reason: n})}. A dropped picture's reason is a
+        left-out reason, NOW_NEGATIVE, NOW_OUTLINED, MISSING_IMAGE or
+        NO_RECORD (no project of the set holds a record of it any more).
+    """
+    before_outlined = set(before_stems) - set(before_negatives)
+    after_outlined = {s for s, (fate, _r) in fates.items() if fate == FATE_OUTLINED}
+    after_negatives = {s for s, (fate, _r) in fates.items() if fate == FATE_NEGATIVE}
+
+    def why(stem, moved):
+        if stem not in fates:
+            return NO_RECORD
+        fate, reason = fates[stem]
+        return moved if fate in (FATE_OUTLINED, FATE_NEGATIVE) else reason
+
+    def dropped(group, after, moved):
+        out = {}
+        for stem in sorted(group - after):
+            r = why(stem, moved)
+            out[r] = out.get(r, 0) + 1
+        return dict(_ranked(out))
+
+    return {
+        "pictures_before": len(before_stems),
+        "pictures_after": len(after_outlined) + len(after_negatives),
+        "outlined_before": len(before_outlined),
+        "outlined_kept": len(before_outlined & after_outlined),
+        "outlined_added": len(after_outlined - before_outlined),
+        "outlined_dropped": dropped(before_outlined, after_outlined, NOW_NEGATIVE),
+        "negatives_before": len(before_negatives),
+        "negatives_kept": len(set(before_negatives) & after_negatives),
+        "negatives_added": len(after_negatives - set(before_negatives)),
+        "negatives_dropped": dropped(set(before_negatives), after_negatives, NOW_OUTLINED),
+    }
+
+
+def _account_lines(a):
+    """The account in three plain lines: pictures, outlined pictures, negatives."""
+    def group(title, kept, dropped, added, phrase):
+        n = sum(dropped.values())
+        why = ", ".join(f"{c} {phrase(r)}" for r, c in dropped.items())
+        return f"{title}: {kept} kept, {n} dropped" + (f" ({why})" if why else "") + f", {added} added."
+    return [
+        f"Pictures in the set: {a['pictures_before']} now, {a['pictures_after']} after the rebuild.",
+        group("Outlined pictures", a["outlined_kept"], a["outlined_dropped"], a["outlined_added"], _outlined_phrase),
+        group("Negatives", a["negatives_kept"], a["negatives_dropped"], a["negatives_added"], _negative_phrase),
+    ]
+
+
+def _rebuild_warnings(a):
+    """The warning-coloured lines a preview opens with: outlined pictures the
+    rebuild drops, then a rebuild that keeps none of the set's negatives."""
+    out = []
+    n_out = sum(a["outlined_dropped"].values())
+    if n_out:
+        said = [f"{c} {_outlined_phrase(r)}" for r, c in list(a["outlined_dropped"].items())[:_WARNING_MAX_REASONS]]
+        out.append(f"This rebuild drops {n_out} outlined {'picture' if n_out == 1 else 'pictures'}: "
+                   f"{_and_join(said)}.")
+    if a["negatives_before"] and not a["negatives_kept"]:
+        counts = {r: c for r, c in a["negatives_dropped"].items() if r != NOW_OUTLINED}
+        out.append(_keeps_none_warning(a["negatives_before"], counts,
+                                       a["negatives_dropped"].get(NOW_OUTLINED, 0), a["negatives_added"]))
+    return out
+
+
+def _left_out_counts(a):
+    """{reason: n} for the pictures a rule of the build leaves out, both groups,
+    in the export summary's order, for the lines that say how to settle each."""
+    merged = {}
+    for group in (a["outlined_dropped"], a["negatives_dropped"]):
+        for r, c in group.items():
+            if r in NEG.LEFT_OUT_REASONS:
+                merged[r] = merged.get(r, 0) + c
+    return {r: merged[r] for r in NEG.LEFT_OUT_REASONS if merged.get(r)}
+
+
+def _rebuild_sentence(name, a, replaced_to):
+    """One sentence on a rebuild for the log and the reply: every count of the
+    account and where the old set is, in full."""
+    where = f"the set it replaced is {_MOVED_ASIDE}" + (f", at {replaced_to}" if replaced_to else "")
+    return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under the current rules; "
+            f"it holds {a['pictures_after']} pictures where it held {a['pictures_before']}, with "
+            f"{a['outlined_kept']} of its {a['outlined_before']} outlined pictures kept, "
+            f"{sum(a['outlined_dropped'].values())} dropped and {a['outlined_added']} added, and "
+            f"{a['negatives_kept']} of its {a['negatives_before']} negatives kept, "
+            f"{sum(a['negatives_dropped'].values())} dropped and {a['negatives_added']} added, and {where}.")
+
+
+def _rebuild_done(name, replaced_to):
+    """The sentence the page shows under a rebuild's account lines."""
+    where = f"the set it replaced is {_MOVED_ASIDE}" + (f", at {replaced_to}" if replaced_to else "")
+    return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under the current rules, "
+            f"and {where}.")
 
 
 def _recipe_for(inprocess_root, name):
@@ -1107,55 +1292,52 @@ def _recipe_for(inprocess_root, name):
 
 
 def preview_rebuild(inprocess_root, name, matrix=None):
-    """What rebuild_from_recipe would do to a set's negatives; writes nothing.
+    """What rebuild_from_recipe would do to a set; writes nothing.
 
-    Each negative of the set is judged by the rule a build uses
-    (_stem_outcome) against the set's own recipe, on the records the
-    projects hold now.
+    Every image of the set's projects is judged by the rule a build uses
+    (_classify_images) against the set's own recipe, on the records the
+    projects hold now, and set against the pictures the set holds now.
 
     Parameters:
         inprocess_root: the projects folder the sets hang from.
         name: the set's name, exactly as listed.
         matrix: an already built coverage matrix (tests), or None.
     Returns:
-        {"name", "n_negatives_before", "n_kept", "n_outlined" (negatives
-        that now carry an outline and would train as positives),
-        "left_out" ({reason: count}), "left_out_lines", "preview_warning" (a
-        sentence when the rebuild keeps none of the set's negatives, else
-        ''), "preview_sentence"}.
+        {"name", "account" (_rebuild_account), "account_lines" (three plain
+        lines), "preview_warnings" (warning lines: outlined pictures dropped,
+        no negative kept), "n_negatives_before", "n_kept", "n_outlined"
+        (negatives that now carry an outline), "left_out" ({reason: count}
+        for pictures a rule leaves out), "left_out_lines" (each with the step
+        that settles it), "preview_sentence"}.
     Raises:
         as _recipe_for.
     """
     labels, sources, projects, old_negatives = _recipe_for(inprocess_root, name)
+    before_stems, before_negatives = _set_before(os.path.join(composite_root(inprocess_root), name),
+                                                 old_negatives)
     decisions, images, _counters = resolve(inprocess_root, labels, matrix, source_types=sources,
                                            project_ids=projects)
     class_map = {label: i for i, label in enumerate(labels)}
     by_stem = {}
     for d in decisions:
         by_stem.setdefault(d["stem"], []).append(d)
-    kept = outlined = 0
-    left_out = []
-    for stem in old_negatives:
-        img = images.get(stem) or _new_image()
-        reason, lines, _rows, _path = _stem_outcome(img, by_stem.get(stem, []), labels, class_map, sources)
-        if reason:
-            left_out.append(reason)
-        elif lines:
-            outlined += 1
-        else:
-            kept += 1
-    counts = NEG.count_left_out(left_out)
-    n = len(old_negatives)
+    fates = {stem: (fate, reason) for stem, fate, reason, _l, _r, _p
+             in _classify_images(images, by_stem, labels, class_map, sources)}
+    a = _rebuild_account(before_stems, before_negatives, fates)
+    counts = _left_out_counts(a)
+    kept, n = a["negatives_kept"], a["negatives_before"]
+    outlined = a["negatives_dropped"].get(NOW_OUTLINED, 0)
+    warnings = _rebuild_warnings(a)
     then = f"nothing changes until Rebuild now is pressed, and the set it replaces is then {_MOVED_ASIDE}."
-    warning = _keeps_none_warning(n, counts, outlined) if n and not kept else ""
-    if warning:
+    if warnings:
         sentence = then[0].upper() + then[1:]
     else:
         sentence = (f"A rebuild of {name} under the current rules keeps {kept} of its {n} negatives"
                     + (f", and {outlined} now carry outlines" if outlined else "") + "; " + then)
-    return {"name": name, "n_negatives_before": n, "n_kept": kept, "n_outlined": outlined,
+    return {"name": name, "account": a, "account_lines": _account_lines(a), "preview_warnings": warnings,
+            "n_negatives_before": n, "n_kept": kept, "n_outlined": outlined,
             "left_out": counts, "left_out_lines": _rebuild_reason_lines(counts),
-            "preview_warning": warning, "preview_sentence": sentence}
+            "preview_sentence": sentence}
 
 
 def rebuild_from_recipe(inprocess_root, name, by, matrix=None):
@@ -1175,7 +1357,10 @@ def rebuild_from_recipe(inprocess_root, name, by, matrix=None):
         matrix: an already built coverage matrix (tests), or None.
     Returns:
         build_composite's result, plus n_negatives_before, negatives_dropped
-        (the stems that were negatives and are not now) and rebuild_sentence.
+        (the stems that were negatives and are not now), account and
+        account_lines (as preview_rebuild's, counted by the same rule),
+        rebuild_sentence (every count, for the log) and rebuild_done (the
+        sentence the page shows under the account lines).
     Raises:
         ValueError: bad initials, or no usable recipe; nothing is written.
         FileNotFoundError: no set of that name.
@@ -1186,13 +1371,20 @@ def rebuild_from_recipe(inprocess_root, name, by, matrix=None):
     if not _REBUILD_INITIALS_RE.match(initials):
         raise ValueError("Type your initials, two to four letters; the rebuilt set records who rebuilt it.")
     labels, sources, projects, old_negatives = _recipe_for(inprocess_root, name)
+    before_stems, before_negatives = _set_before(os.path.join(composite_root(inprocess_root), name),
+                                                 old_negatives)
+    fates = {}
     result = build_composite(inprocess_root, name, labels, initials.upper(), matrix=matrix,
-                             source_types=sources, rebuild=True, project_ids=projects)
+                             source_types=sources, rebuild=True, project_ids=projects, fates_out=fates)
     now_negative = set(result.get("negatives") or [])
     dropped = sorted(set(old_negatives) - now_negative)
+    a = _rebuild_account(before_stems, before_negatives, fates)
     result["n_negatives_before"] = len(old_negatives)
     result["negatives_dropped"] = dropped
-    result["rebuild_sentence"] = _rebuild_sentence(name, len(dropped), result.get("replaced_to"))
+    result["account"] = a
+    result["account_lines"] = _account_lines(a)
+    result["rebuild_sentence"] = _rebuild_sentence(name, a, result.get("replaced_to"))
+    result["rebuild_done"] = _rebuild_done(name, result.get("replaced_to"))
     log.info("[composite] %s", result["rebuild_sentence"])
     return result
 

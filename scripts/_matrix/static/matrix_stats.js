@@ -80,7 +80,7 @@
     slot: {},       // species code -> slot index (sticky for the page)
     compSel: {},    // label code -> bool (training set build form)
     composites: null,
-    rebuildNotes: {},    // set name -> the sentence of its last rebuild on this page
+    rebuildNotes: {},    // set name -> {lines, sentence} of its last rebuild on this page
     projects: null,      // /api/data project list: {project_id, name}
     projectsById: {},    // project_id -> that entry, for name lookups
     compProjSel: {},     // project_id -> bool ("Projects" build-form checklist)
@@ -931,22 +931,30 @@
   }
   // Rebuild a set under its own name from its own recipe (labels, mask
   // sources, the projects it drew from) under the current rules (2026-12-31).
-  // The first press asks the server what a rebuild would do to the set's
-  // negatives and writes nothing; only Rebuild now, shown after it,
-  // replaces the set. The sentence the server sends is kept per set, so
-  // the row shows it after the list is drawn again.
+  // The first press asks the server for the rebuild's whole account
+  // (pictures, outlined pictures, negatives) and writes nothing; only
+  // Rebuild now, shown after it, replaces the set. The account and the
+  // sentence the server sends are kept per set, so the row shows them after
+  // the list is drawn again.
   var REBUILD_INITIALS_RE = /^[A-Za-z]{2,4}$/;
+  // Draw a rebuild's note: warning lines first, then one line per account
+  // line, then the closing sentence.
+  function drawRebuildNote(note, warnings, lines, sentence) {
+    clear(note);
+    (warnings || []).forEach(function (w) { note.appendChild(mk('span', { 'class': 'mx-rebuild-warn' }, w)); });
+    (lines || []).forEach(function (l) { note.appendChild(mk('span', { 'class': 'mx-rebuild-line' }, l)); });
+    if (sentence) note.appendChild(document.createTextNode(sentence));
+  }
   function previewRebuild(c, btn, note, nowBtn) {
     btn.disabled = true;
     note.textContent = 'Reading what a rebuild of ' + c.name + ' would change...';
     postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { preview: true })
       .then(function (j) {
-        var lines = (j.left_out_lines || []).join('; ');
-        clear(note);
-        // A rebuild that keeps none of the set's negatives says so first, on
-        // its own warning-coloured line.
-        if (j.preview_warning) note.appendChild(mk('span', { 'class': 'mx-rebuild-warn' }, j.preview_warning));
-        note.appendChild(document.createTextNode((j.preview_sentence || '') + (lines ? ' Left out: ' + lines + '.' : '')));
+        var left = (j.left_out_lines || []).join('; ');
+        // A rebuild that drops outlined pictures, or keeps none of the set's
+        // negatives, says so first, on its own warning-coloured lines.
+        drawRebuildNote(note, j.preview_warnings, (j.account_lines || []).concat(left ? ['Left out: ' + left + '.'] : []),
+                        j.preview_sentence || '');
         // The page's button style sets display, which outranks [hidden], so
         // Rebuild now joins the row only once the preview has been read.
         if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);
@@ -969,8 +977,8 @@
     note.textContent = 'Rebuilding ' + c.name + '...';
     postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { by: by })
       .then(function (j) {
-        S.rebuildNotes[c.name] = j.rebuild_sentence || ('Rebuilt ' + c.name + '.');
-        note.textContent = S.rebuildNotes[c.name];
+        S.rebuildNotes[c.name] = { lines: j.account_lines || [], sentence: j.rebuild_done || j.rebuild_sentence || ('Rebuilt ' + c.name + '.') };
+        drawRebuildNote(note, [], S.rebuildNotes[c.name].lines, S.rebuildNotes[c.name].sentence);
         loadComposites();
       })
       .catch(function (err) {
@@ -1029,10 +1037,11 @@
       row.appendChild(act2);
 
       var act3 = mk('span', { 'class': 'row-act row-rebuild' });
-      var note3 = mk('span', { 'class': 'mx-cell-dim' }, S.rebuildNotes[c.name] || '');
+      var note3 = mk('span', { 'class': 'mx-cell-dim' }, '');
+      if (S.rebuildNotes[c.name]) drawRebuildNote(note3, [], S.rebuildNotes[c.name].lines, S.rebuildNotes[c.name].sentence);
       var rebuildBtn = control('button', {
         type: 'button', 'class': 'btn',
-        title: 'Press this to see what rebuilding this training set under the current rules would do. VICARIUS reports how many of its negatives the rebuild keeps and changes nothing yet.'
+        title: 'Press this to see what rebuilding this training set under the current rules would do. VICARIUS reports the pictures, outlined pictures and negatives the rebuild keeps, drops and adds, and changes nothing yet.'
       }, "Rebuild with current rules");
       var nowBtn = control('button', {
         type: 'button', 'class': 'btn is-prominent',
