@@ -71,16 +71,23 @@ def _blocked_popen(*_a, **_k):
 _REAL_POPEN = subprocess.Popen
 
 
-def _is_reader_read(argv):
-    """True for the one command let through: git reading the site package's reader at a tag (read only)."""
-    return (isinstance(argv, list) and len(argv) == 5 and argv[0] == '/usr/bin/git' and argv[1] == '-C'
-            and argv[3] == 'show' and argv[4].endswith(':tcrmp_site_metadata/reader.py'))
+_READER_AT_TAG_RE = re.compile(r'^v\d+\.\d+\.\d+:tcrmp_site_metadata/reader\.py$')
+
+
+def _is_reader_read(argv, kwargs):
+    """True only for the one command the code runs (site_table._git_reader): git showing the
+    site package's reader at a release tag in the clone of record, without git locks."""
+    import site_table as ST
+    return (isinstance(argv, list) and len(argv) == 5 and argv[:2] == [ST.GIT, '-C']
+            and argv[2] == str(ST.clone_of_record()) and argv[3] == 'show'
+            and bool(_READER_AT_TAG_RE.match(argv[4]))
+            and (kwargs.get('env') or {}).get('GIT_OPTIONAL_LOCKS') == '0')
 
 
 def _run(*a, **k):
     """Every command is stubbed except the read-only git show of the site table's reader."""
     argv = a[0] if a else k.get('args')
-    if not _is_reader_read(argv):
+    if not _is_reader_read(argv, k):
         return _FakeCompleted()
     with _REAL_POPEN(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                      env=k.get('env')) as p:
@@ -485,6 +492,21 @@ def test_every_route_answers_423_while_vega_is_locked():
         else:
             os.environ['VICARIUS_LOCKS_PATH'] = saved[0]
         os.environ['VICARIUS_LOCK_BYPASS'] = saved[1] or '1'
+
+
+def test_the_process_stub_lets_through_only_the_reader_read():
+    """The stub lets through exactly the command the code runs, nothing looser."""
+    import site_table as ST
+    clone, env = str(ST.clone_of_record()), {'GIT_OPTIONAL_LOCKS': '0'}
+    good = [ST.GIT, '-C', clone, 'show', 'v0.1.0:tcrmp_site_metadata/reader.py']
+    check(_is_reader_read(good, {'env': env}), "the reader read at a release tag passes")
+    for bad, kw in ((good, {'env': {}}), (good, {}),
+                    ([ST.GIT, '-C', '/elsewhere', 'show', good[4]], {'env': env}),
+                    ([ST.GIT, '-C', clone, 'show', 'main:tcrmp_site_metadata/reader.py'], {'env': env}),
+                    ([ST.GIT, '-C', clone, 'show', '--output=/x/y:tcrmp_site_metadata/reader.py'], {'env': env}),
+                    ([ST.GIT, '-C', clone, 'show', good[4], '--output=/x'], {'env': env}),
+                    (['git', '-C', clone, 'show', good[4]], {'env': env}), (' '.join(good), {'env': env})):
+        check(not _is_reader_read(bad, kw), f"refused: {bad} {kw}")
 
 
 if __name__ == "__main__":
