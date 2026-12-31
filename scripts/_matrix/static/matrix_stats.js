@@ -80,6 +80,7 @@
     slot: {},       // species code -> slot index (sticky for the page)
     compSel: {},    // label code -> bool (training set build form)
     composites: null,
+    rebuildNotes: {},    // set name -> the sentence of its last rebuild on this page
     projects: null,      // /api/data project list: {project_id, name}
     projectsById: {},    // project_id -> that entry, for name lookups
     compProjSel: {},     // project_id -> bool ("Projects" build-form checklist)
@@ -928,6 +929,51 @@
         btn.disabled = false;
       });
   }
+  // Rebuild a set under its own name from its own recipe (labels, mask
+  // sources, the projects it drew from) under today's rules (2026-12-31).
+  // The first press asks the server what a rebuild would do to the set's
+  // negatives and writes nothing; only Rebuild now, shown after it,
+  // replaces the set. The sentence the server sends is kept per set, so
+  // the row shows it after the list is drawn again.
+  var REBUILD_INITIALS_RE = /^[A-Za-z]{2,4}$/;
+  function previewRebuild(c, btn, note, nowBtn) {
+    btn.disabled = true;
+    note.textContent = 'Reading what a rebuild of ' + c.name + ' would change...';
+    postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { preview: true })
+      .then(function (j) {
+        var lines = (j.left_out_lines || []).join('; ');
+        note.textContent = (j.preview_sentence || '') + (lines ? ' Left out: ' + lines + '.' : '');
+        // The page's button style sets display, which outranks [hidden], so
+        // Rebuild now joins the row only once the preview has been read.
+        if (!nowBtn.parentNode) btn.parentNode.insertBefore(nowBtn, note);
+        btn.disabled = false;
+      })
+      .catch(function (err) {
+        note.textContent = 'Could not read what a rebuild of ' + c.name + ' would change: ' + err.message;
+        btn.disabled = false;
+      });
+  }
+  function rebuildComposite(c, btn, note) {
+    var by = getTrainBy();
+    if (!REBUILD_INITIALS_RE.test(by || '')) {
+      el.trainBy.focus();
+      note.textContent = 'Enter your initials first, two to four letters; the rebuilt set records who rebuilt it.';
+      return;
+    }
+    saveTrainBy();
+    btn.disabled = true;
+    note.textContent = 'Rebuilding ' + c.name + '...';
+    postJson('/api/composite/' + encodeURIComponent(c.name) + '/rebuild', { by: by })
+      .then(function (j) {
+        S.rebuildNotes[c.name] = j.rebuild_sentence || ('Rebuilt ' + c.name + '.');
+        note.textContent = S.rebuildNotes[c.name];
+        loadComposites();
+      })
+      .catch(function (err) {
+        note.textContent = 'Could not rebuild ' + c.name + ': ' + err.message;
+        btn.disabled = false;
+      });
+  }
   function renderComposites() {
     clear(el.composites);
     var cs = S.composites || [];
@@ -977,6 +1023,23 @@
       }
       act2.appendChild(note2);
       row.appendChild(act2);
+
+      var act3 = mk('span', { 'class': 'row-act' });
+      var note3 = mk('span', { 'class': 'mx-cell-dim' }, S.rebuildNotes[c.name] || '');
+      var rebuildBtn = control('button', {
+        type: 'button', 'class': 'btn',
+        title: 'Press this to rebuild the set under its own name from its own labels, mask sources and projects under ' +
+          "today's rules. VICARIUS first says how many of its negatives a rebuild keeps and changes nothing until Rebuild now is pressed."
+      }, "Rebuild with today's rules");
+      var nowBtn = control('button', {
+        type: 'button', 'class': 'btn',
+        title: 'Press this to replace the set with the rebuild. VICARIUS moves the set it replaces, whole, to ' +
+          '_composite/_superseded in the projects folder and records your initials as the builder.'
+      }, "Rebuild now");
+      rebuildBtn.addEventListener('click', function () { previewRebuild(c, rebuildBtn, note3, nowBtn); });
+      nowBtn.addEventListener('click', function () { rebuildComposite(c, nowBtn, note3); });
+      act3.appendChild(rebuildBtn); act3.appendChild(note3);
+      row.appendChild(act3);
 
       el.composites.appendChild(row);
     });

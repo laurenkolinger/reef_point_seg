@@ -30,7 +30,8 @@ from flask import Blueprint, jsonify, render_template, request, send_file
 from .builder import build_matrix, scan_projects
 from .cellinfo import cell_info, image_path_for, _basename_stem
 from .composite import (SOURCE_TYPES, CompositeExists, RunDirExhausted, build_composite,
-                        composite_root, create_training_project, list_composites)
+                        composite_root, create_training_project, list_composites,
+                        preview_rebuild, rebuild_from_recipe)
 from . import names as _names
 from .preferences import Preferences, validate_choice
 from .stats import compute_stats, purge_test_rows
@@ -52,7 +53,7 @@ import host_open  # noqa: E402
 
 # Cache-bust for the shared assets (vicarius_workflow.css, vicarius_tooltips.js)
 # and this blueprint's own static/ files. Bump on any template or asset edit.
-MATRIX_ASSET_VERSION = "20261231-left-out-where"
+MATRIX_ASSET_VERSION = "20261231-rebuild-recipe"
 
 # Reviewer initials accepted by the routes that record who acted
 # (create-project). composite.create_training_project applies the same rule,
@@ -355,6 +356,30 @@ def make_blueprint(paths_provider, *, name='matrix', log_fn=None, open_folder_fn
         except Exception as e:
             log(f"build_composite failed: {e}")
             return jsonify({'error': str(e)}), 500
+        return jsonify(result)
+
+    # Rebuild a set under its own name from its own recipe (labels, mask
+    # sources, the projects it drew from) under today's rules; the replaced
+    # set moves to _composite/_superseded/. {"preview": true} only says what
+    # a rebuild would do to the set's negatives and writes nothing.
+    @bp.route('/api/composite/<name>/rebuild', methods=['POST'])
+    def api_composite_rebuild(name):
+        body = _json_body()
+        preview = body.get('preview', False)
+        if not isinstance(preview, bool):
+            return jsonify({'error': 'preview must be true or false', 'name': name}), 400
+        try:
+            if preview:
+                return jsonify(preview_rebuild(_root(), name))
+            result = rebuild_from_recipe(_root(), name, body.get('by'))
+        except FileNotFoundError as e:
+            return jsonify({'error': str(e), 'name': name}), 404
+        except ValueError as e:
+            return jsonify({'error': str(e), 'name': name}), 400
+        except Exception as e:
+            log(f"rebuild_from_recipe failed: {e}")
+            return jsonify({'error': f"The rebuild of {name} stopped, and the set at its name is the last "
+                                     f"complete one: {e}", 'name': name}), 500
         return jsonify(result)
 
     # Hand a composite to the pipeline as a project that starts at Train.

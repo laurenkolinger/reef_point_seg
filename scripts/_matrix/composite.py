@@ -53,7 +53,7 @@ if _PKG_SCRIPTS not in sys.path:
 
 from _reefreview import negatives as NEG  # noqa: E402
 from _export_release import LocalLock, exchange, names_on_disk, write_release  # noqa: E402
-from _superseded import stamp_now, supersede  # noqa: E402
+from _superseded import SUPERSEDED_DIR_NAME, stamp_now, supersede  # noqa: E402
 from _reefreview.clock import now_ast  # noqa: E402
 from _reefreview.eml_writer import write_eml  # noqa: E402
 # The single place a training project's run dir is written, for either kind of
@@ -413,6 +413,69 @@ def negative_left_out_reason(img, label_set):
     if confirmed:
         return ""
     return NEG.UNSIGNED if NEG.UNSIGNED in reasons else NEG.UNANSWERED
+
+
+def _stem_outcome(img, decisions, label_set, class_map, source_types):
+    """What a build does with one image, in the rule order every build uses.
+
+    Parameters:
+        img: one collect() entry.
+        decisions: resolve()'s decisions for this image.
+        label_set: the build's labels.
+        class_map: {label: class id}.
+        source_types: the build's mask sources, or None for every source.
+    Returns:
+        (reason, lines, rows, chosen_path): reason is the left-out reason
+        (one of NEG.LEFT_OUT_REASONS) or '' when the image is written; lines
+        are its YOLO lines (none for a negative), rows its manifest rows, and
+        chosen_path (filename, path) the picture of the project whose masks
+        were written, or None.
+    """
+    records = img.get("records") or []
+    # An outline beside a mask nobody decided that is, or could be, a build
+    # label (in any project): writing the outline alone would make the
+    # undecided region background for that label, so the image is left out
+    # as pending, as an image with no outline already is.
+    if any(isinstance(seg, dict) and _holds_label_open(seg, label_set) for seg in records):
+        return NEG.PENDING, [], [], None
+    # An outline beside a mask waiting for an expert ID (in any project): the
+    # flagged mask may be one of the build's labels, so the image is no
+    # negative for them and its outline waits with it.
+    if any(NEG.outline_beside_expert_flag(seg) for seg in records):
+        return NEG.EXPERT_BESIDE_OUTLINE, [], [], None
+    lines, rows, chosen_path = [], [], None
+    for d in decisions:
+        cand = d["candidate"]
+        cid = class_map[d["label"]]
+        # Second, independent source_types check on the chosen project's mask
+        # list (defense in depth alongside the collect()-level filter;
+        # d["masks"] should already only hold matching masks, but this
+        # guarantees no non-matching mask is ever written regardless of how
+        # it reached resolve()).
+        for m in _filter_by_source_types(d["masks"], source_types):
+            joined = join_polygons(_norm_polygons(m, cand["width"], cand["height"]))
+            if len(joined) < 6:
+                continue
+            rec = mask_record(cand["filename"], m, {})
+            lines.append(_yolo_line(joined, cid))
+            rows.append({
+                "basename": d["stem"],
+                "label": d["label"],
+                "project_id": cand["project_id"],
+                "uid": rec["uid"],
+                "status": rec["status"],
+                "source_type": rec["source_type"],
+                "reviewer": rec["reviewer"],
+                "chosen_by_preference": "1" if d["by_preference"] else "",
+                "at": cand["at"],
+            })
+        if lines and chosen_path is None and cand["image_path"] and os.path.exists(cand["image_path"]):
+            chosen_path = (cand["filename"], cand["image_path"])
+    if not lines:
+        reason = negative_left_out_reason(img, label_set)
+        if reason:
+            return reason, [], [], None
+    return "", lines, rows, chosen_path
 
 
 def collect(inprocess_root, matrix=None, source_types=None, project_ids=None):
@@ -783,60 +846,17 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
 
     for stem in sorted(images):
         img = images[stem]
-        # An outline beside a mask nobody decided that is, or could be, a
-        # build label (in any project): writing the outline alone would make
-        # the undecided region background for that label, so the image is
-        # left out as pending, as an image with no outline already is.
-        if any(isinstance(seg, dict) and _holds_label_open(seg, label_set)
-               for seg in img.get("records") or []):
-            left_out.append(NEG.PENDING)
+        reason, lines, rows, chosen_path = _stem_outcome(img, by_stem.get(stem, []), label_set,
+                                                         class_map, source_types)
+        if reason:
+            left_out.append(reason)
+            if reason == NEG.AWAITING_EXPERT:
+                skipped_review_only += 1
+            elif reason == NEG.UNANSWERED:
+                skipped_unreviewed += 1
             continue
-        # An outline beside a mask waiting for an expert ID (in any project):
-        # the flagged mask may be one of the build's labels, so the image is
-        # no negative for them and its outline waits with it.
-        if any(NEG.outline_beside_expert_flag(seg) for seg in img.get("records") or []):
-            left_out.append(NEG.EXPERT_BESIDE_OUTLINE)
-            continue
-        lines = []
-        rows = []
-        chosen_path = None
-        for d in by_stem.get(stem, []):
-            cand = d["candidate"]
-            cid = class_map[d["label"]]
-            # Second, independent source_types check on the chosen project's
-            # mask list (defense in depth alongside the collect()-level
-            # filter above; d["masks"] should already only hold matching
-            # masks, but this guarantees no non-matching mask is ever
-            # written regardless of how it reached resolve()).
-            for m in _filter_by_source_types(d["masks"], source_types):
-                joined = join_polygons(_norm_polygons(m, cand["width"], cand["height"]))
-                if len(joined) < 6:
-                    continue
-                rec = mask_record(cand["filename"], m, {})
-                lines.append(_yolo_line(joined, cid))
-                rows.append({
-                    "basename": stem,
-                    "label": d["label"],
-                    "project_id": cand["project_id"],
-                    "uid": rec["uid"],
-                    "status": rec["status"],
-                    "source_type": rec["source_type"],
-                    "reviewer": rec["reviewer"],
-                    "chosen_by_preference": "1" if d["by_preference"] else "",
-                    "at": cand["at"],
-                })
-                by_label[d["label"]] += 1
-            if lines and chosen_path is None and cand["image_path"] and os.path.exists(cand["image_path"]):
-                chosen_path = (cand["filename"], cand["image_path"])
-        if not lines:
-            reason = negative_left_out_reason(img, label_set)
-            if reason:
-                left_out.append(reason)
-                if reason == NEG.AWAITING_EXPERT:
-                    skipped_review_only += 1
-                elif reason == NEG.UNANSWERED:
-                    skipped_unreviewed += 1
-                continue
+        for row in rows:
+            by_label[row["label"]] += 1
         if chosen_path is None:
             for _pid, filename, path, _w, _h in img["paths"]:
                 if path and os.path.exists(path):
@@ -929,6 +949,7 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
     # underneath it, and then write its linked_projects append into the set
     # that is about to be moved aside. The lock covers only the publish,
     # never the build.
+    replaced_to = None
     with composite_lock(inprocess_root):
         if not exists:
             os.rename(build_dir, out_dir)
@@ -946,17 +967,179 @@ def _build_composite_locked(inprocess_root, name=None, labels=None, by="", matri
             old_dir = _swap_in(build_dir, out_dir)
             _step("set_exchanged")
             # The set this build replaced is moved aside whole, never removed.
-            supersede(old_dir, base_dir=composite_root(inprocess_root), stamp=stamp or stamp_now(),
-                      log=log.info, rel_name=os.path.basename(out_dir))
+            replaced_to = supersede(old_dir, base_dir=composite_root(inprocess_root), stamp=stamp or stamp_now(),
+                                    log=log.info, rel_name=os.path.basename(out_dir))
         _step("set_old_aside")
 
     result = {"success": True, "out_dir": out_dir}
     result.update(meta)
+    if exists and replaced_to:
+        result["replaced_to"] = os.path.relpath(replaced_to, inprocess_root)
     # The label matrix page shows the left-out count as a heading and one
     # line per reason (composite.json keeps only the counts).
     result["left_out_heading"] = NEG.left_out_heading(meta["left_out"], noun="image")
     result["left_out_lines"] = NEG.left_out_lines(meta["left_out"])
     result["left_out_where"] = NEG.left_out_where(meta["left_out"], noun="image")
+    return result
+
+
+# A rebuild records the initials of whoever pressed it, as every set does.
+_REBUILD_INITIALS_RE = re.compile(r"^[A-Za-z]{2,4}$")
+
+
+def _read_recipe(out_dir, name):
+    """The recipe a set was built from, read from its composite.json.
+
+    Parameters:
+        out_dir: the set's folder.
+        name: the set's name, for the sentences.
+    Returns:
+        (labels, source_types or None, projects, negatives): the labels, the
+        mask sources, the projects the set drew from, and the stems it
+        exported as negatives.
+    Raises:
+        ValueError: composite.json is missing, unreadable, or names no labels
+            or projects in the shape a build writes; the sentence says so.
+    """
+    path = os.path.join(out_dir, "composite.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Training set {name} has no readable recipe in composite.json "
+                         f"({type(e).__name__}), so it was not rebuilt.") from e
+    if not isinstance(meta, dict):
+        raise ValueError(f"The recipe of training set {name} in composite.json is not an object, "
+                         f"so the set was not rebuilt.")
+    labels = meta.get("labels")
+    if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x.strip() for x in labels):
+        raise ValueError(f"The recipe of training set {name} names no labels, so the set was not rebuilt.")
+    sources = meta.get("source_types")
+    if sources is not None and (not isinstance(sources, list) or not all(isinstance(x, str) for x in sources)):
+        raise ValueError(f"The recipe of training set {name} lists its mask sources in a shape no build "
+                         f"writes, so the set was not rebuilt.")
+    projects = meta.get("projects")
+    if not isinstance(projects, list) or not projects or not all(isinstance(x, str) for x in projects):
+        raise ValueError(f"The recipe of training set {name} names no projects it drew from, "
+                         f"so the set was not rebuilt.")
+    negatives = meta.get("negatives")
+    negatives = [x for x in negatives if isinstance(x, str)] if isinstance(negatives, list) else []
+    return sorted({x.strip() for x in labels}), sources, projects, negatives
+
+
+def _rebuild_sentence(name, n_dropped, replaced_to):
+    """One sentence on a rebuild: how many negatives left, where the old set is."""
+    left = ("1 negative of the earlier set no longer counts as one" if n_dropped == 1
+            else f"{n_dropped} negatives of the earlier set no longer count as negatives")
+    where = f", and the set it replaced is in {replaced_to}" if replaced_to else ""
+    return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under "
+            f"today's rules; {left}{where}.")
+
+
+def _recipe_for(inprocess_root, name):
+    """The recipe of an existing set, with every project it names still on disk.
+
+    Returns _read_recipe's tuple, the projects in their canonical ids.
+    Raises FileNotFoundError for no set of that name (or a name that is not
+    a set's: a build folder, a backup, the holding folder), and ValueError
+    for no usable recipe or a project that is no longer there.
+    """
+    name = str(name or "")
+    reserved = name.endswith((_REBUILD_TMP_SUFFIX, _REBUILD_BACKUP_SUFFIX)) or name == SUPERSEDED_DIR_NAME
+    out_dir = os.path.join(composite_root(inprocess_root), name)
+    if not name or sanitize_name(name) != name or reserved or not os.path.isdir(out_dir):
+        raise FileNotFoundError(f"There is no training set named {name}.")
+    labels, sources, projects, negatives = _read_recipe(out_dir, name)
+    try:
+        projects = normalize_project_ids(inprocess_root, projects)
+    except ValueError as e:
+        raise ValueError(f"Training set {name} drew from a project that is no longer in the projects "
+                         f"folder ({e}), so its recipe cannot be built again.") from e
+    return labels, sources, projects, negatives
+
+
+def preview_rebuild(inprocess_root, name, matrix=None):
+    """What rebuild_from_recipe would do to a set's negatives; writes nothing.
+
+    Each negative of the set is judged by the rule a build uses
+    (_stem_outcome) against the set's own recipe, on the records the
+    projects hold now.
+
+    Parameters:
+        inprocess_root: the projects folder the sets hang from.
+        name: the set's name, exactly as listed.
+        matrix: an already built coverage matrix (tests), or None.
+    Returns:
+        {"name", "n_negatives_before", "n_kept", "n_outlined" (negatives
+        that now carry an outline and would train as positives),
+        "left_out" ({reason: count}), "left_out_lines", "preview_sentence"}.
+    Raises:
+        as _recipe_for.
+    """
+    labels, sources, projects, old_negatives = _recipe_for(inprocess_root, name)
+    decisions, images, _counters = resolve(inprocess_root, labels, matrix, source_types=sources,
+                                           project_ids=projects)
+    class_map = {label: i for i, label in enumerate(labels)}
+    by_stem = {}
+    for d in decisions:
+        by_stem.setdefault(d["stem"], []).append(d)
+    kept = outlined = 0
+    left_out = []
+    for stem in old_negatives:
+        img = images.get(stem) or _new_image()
+        reason, lines, _rows, _path = _stem_outcome(img, by_stem.get(stem, []), labels, class_map, sources)
+        if reason:
+            left_out.append(reason)
+        elif lines:
+            outlined += 1
+        else:
+            kept += 1
+    counts = NEG.count_left_out(left_out)
+    n = len(old_negatives)
+    sentence = (f"A rebuild of {name} under today's rules keeps {kept} of its {n} negatives"
+                + (f", and {outlined} now carry outlines" if outlined else "")
+                + "; nothing changes until Rebuild now is pressed.")
+    return {"name": name, "n_negatives_before": n, "n_kept": kept, "n_outlined": outlined,
+            "left_out": counts, "left_out_lines": NEG.left_out_lines(counts),
+            "preview_sentence": sentence}
+
+
+def rebuild_from_recipe(inprocess_root, name, by, matrix=None):
+    """Rebuild a training set under its own name from its own recipe.
+
+    The labels, the mask sources and the projects the set drew from are
+    read from its composite.json, so only the rules change: a set built
+    before the negatives rule of 2026-12-31 loses every frame that rule
+    leaves out (an absent answer on a frame nobody marked reviewed, for
+    one). The build is build_composite's: written beside the set, put in
+    place in one step, the replaced set moved to _composite/_superseded/.
+
+    Parameters:
+        inprocess_root: the projects folder the sets hang from.
+        name: the set's name, exactly as listed.
+        by: the initials of the person rebuilding it, two to four letters.
+        matrix: an already built coverage matrix (tests), or None.
+    Returns:
+        build_composite's result, plus n_negatives_before, negatives_dropped
+        (the stems that were negatives and are not now) and rebuild_sentence.
+    Raises:
+        ValueError: bad initials, or no usable recipe; nothing is written.
+        FileNotFoundError: no set of that name.
+
+    Example: rebuild_from_recipe(root, "composite_26-11-04_1552", "AL")
+    """
+    initials = str(by or "").strip()
+    if not _REBUILD_INITIALS_RE.match(initials):
+        raise ValueError("Type your initials, two to four letters; the rebuilt set records who rebuilt it.")
+    labels, sources, projects, old_negatives = _recipe_for(inprocess_root, name)
+    result = build_composite(inprocess_root, name, labels, initials.upper(), matrix=matrix,
+                             source_types=sources, rebuild=True, project_ids=projects)
+    now_negative = set(result.get("negatives") or [])
+    dropped = sorted(set(old_negatives) - now_negative)
+    result["n_negatives_before"] = len(old_negatives)
+    result["negatives_dropped"] = dropped
+    result["rebuild_sentence"] = _rebuild_sentence(name, len(dropped), result.get("replaced_to"))
+    log.info("[composite] %s", result["rebuild_sentence"])
     return result
 
 

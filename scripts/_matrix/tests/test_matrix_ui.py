@@ -160,8 +160,8 @@ def test_template_markers():
           "template links the shared assets with the version")
     check(tpl.count('?v={{ v }}') == 9, "nine versioned asset links (2 shared, 1 css, 3 js, 3 tour) and no literal version string")
     check('20260902-theme-unify' not in tpl, "old hand-written cache-bust gone")
-    check(re.search(r'MATRIX_ASSET_VERSION\s*=\s*"20261231-left-out-where"', bp_src) is not None,
-          "blueprint holds the version constant, bumped for the left-out count and the negatives tooltip")
+    check(re.search(r'MATRIX_ASSET_VERSION\s*=\s*"20261231-rebuild-recipe"', bp_src) is not None,
+          "blueprint holds the version constant, bumped for the rebuild button on each set row")
     check(tpl.index('vicarius_tooltips.js') < tpl.index('matrix_cell.js') < tpl.index('matrix_stats.js') < tpl.index('matrix.js'),
           "script order: tooltips, cell, stats, matrix")
     check('role="tablist"' in tpl and 'aria-controls="mx-view-stats"' in tpl, "view tabs are a tablist")
