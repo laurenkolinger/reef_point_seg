@@ -37,8 +37,8 @@
 .vega-release .rel-table tbody tr:nth-child(even) { background: rgba(25, 25, 38, 0.4); }
 .vega-release .rel-table tbody tr:hover { background: var(--surface-light); }
 .vega-release .rel-table tr.is-undecided td:first-child { box-shadow: inset 3px 0 0 var(--warning); }
-.vega-release .rel-scope, .vega-release .rel-image { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vega-release .rel-image { margin-top: 2px; font-size: 12px; color: var(--text-dim); }
+.vega-release .rel-scope { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vega-release .rel-image { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
 .vega-release .rel-clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere; }
 .vega-release .rel-why { color: var(--text-dim); font-size: 12px; -webkit-line-clamp: 2; }

@@ -93,17 +93,22 @@
                         body: JSON.stringify(body) });
   }
 
-  function result(id, text, kind) {
+  /**
+   * Show a result: a chip (Refused, Problems, Working or Done) and its line, given as text or
+   * as a list of text and elements (a code with its name).
+   */
+  function result(id, content, kind) {
     const el = $(id);
     el.textContent = '';
-    el.classList.toggle('result-error', kind === 'error');
+    el.classList.toggle('result-error', kind === 'error' || kind === 'problems');
     el.classList.toggle('result-warn', kind === 'warn');
-    if (!text) return;
+    if (!content || (Array.isArray(content) && !content.length)) return;
     const mark = document.createElement('span');
     mark.className = 'ok';
-    mark.textContent = kind === 'error' ? 'Refused' : (kind === 'busy' ? 'Working' : 'Done');
+    mark.textContent = kind === 'error' ? 'Refused'
+      : (kind === 'problems' ? 'Problems' : (kind === 'busy' ? 'Working' : 'Done'));
     const line = document.createElement('span');
-    line.textContent = text;
+    line.append(...(Array.isArray(content) ? content : [content]));
     el.append(mark, line);
   }
 
@@ -218,6 +223,18 @@
     return input;
   }
 
+  /** An image name that may wrap after each underscore, so its site and transect are never cut. */
+  function breakable(name) {
+    const frag = document.createDocumentFragment();
+    const parts = name.split('_');
+    parts.forEach((part, i) => {
+      const last = i === parts.length - 1;
+      frag.append(last ? part : part + '_');
+      if (!last) frag.append(document.createElement('wbr'));
+    });
+    return frag;
+  }
+
   function textCell(text, cls, tip) {
     const td = document.createElement('td');
     const div = document.createElement('div');
@@ -234,8 +251,8 @@
     const where = textCell(rec.scope, 'rel-scope', rec.scope);
     const image = document.createElement('div');
     image.className = 'rel-image';
-    image.textContent = rec.image || 'whole source';
-    if (rec.image) image.title = rec.image;
+    if (rec.image) image.append(breakable(rec.image));
+    else image.textContent = 'whole source';
     where.append(image);
     tr.append(where);
     tr.append(textCell(S.data.kinds[rec.kind].words, 'rel-kind'));
@@ -487,15 +504,20 @@
     busy(btn, false);
     if (!r.ok) { result('rel-freeze-result', r.data.error, 'error'); return; }
     const d = r.data;
+    const names = new Map();
+    S.releases.filter((x) => body.releases.includes(x.name))
+      .forEach((x) => x.classes.forEach((c) => { if (c.name) names.set(c.code, c.name); }));
     const splits = Object.entries(d.splits).map(([k, v]) => k + ' ' + n(v)).join(', ');
-    const never = Object.entries(d.not_asked || {}).map(([k, v]) => n(v) + ' never asked about ' + k).join(', ');
-    const counts = plural(d.images, 'image') + ' (' + splits + '), ' + plural(d.exclusions, 'exclusion')
-      + (never ? '; ' + never : '') + '. Site table release ' + d.site_table + '. ' + d.holdout;
+    const counts = [plural(d.images, 'image') + ' (' + splits + '), ' + plural(d.exclusions, 'exclusion')];
+    Object.entries(d.not_asked || {}).forEach(([k, v], i) => {
+      counts.push(i ? ', ' : '; ', n(v) + ' never asked about ', named(k, names.get(k)));
+    });
+    counts.push('. Site table release ' + d.site_table + '. ' + d.holdout);
     if (d.trial) {
-      result('rel-freeze-result', 'Tried ' + version + ', nothing kept and no name used: ' + counts, 'ok');
+      result('rel-freeze-result', ['Tried ' + version + ', nothing kept and no name used: ', ...counts], 'ok');
       return;
     }
-    result('rel-freeze-result', 'Froze ' + d.file + ': ' + counts + ' Freeze hash ' + d.freeze_sha256 + '.', 'ok');
+    result('rel-freeze-result', ['Froze ' + d.file + ': ', ...counts, ' Freeze hash ' + d.freeze_sha256 + '.'], 'ok');
     await loadReleases();
     $('rel-verify-freeze').value = d.file;
   }
@@ -514,7 +536,7 @@
         + ', every picture and label file unchanged.', 'ok');
     } else {
       result('rel-verify-result', plural(d.problems.length, 'problem') + ' in ' + name + ': '
-        + d.problems.slice(0, 3).join(' ') + (d.problems.length > 3 ? ' And ' + n(d.problems.length - 3) + ' more.' : ''), 'error');
+        + d.problems.slice(0, 3).join(' ') + (d.problems.length > 3 ? ' And ' + n(d.problems.length - 3) + ' more.' : ''), 'problems');
     }
   }
 

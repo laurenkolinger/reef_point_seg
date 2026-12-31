@@ -519,7 +519,7 @@ def test_a_version_name_is_used_once():
     make([pa, mc], v1)
     refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA']), ['thesis-v1', 'already'])
     refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], supersedes=v1),
-            ['thesis-v1', 'new version'])
+            ['thesis-v1', 'version name of its own'])
     refused(lambda: make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2'),
             ['replaces', 'freeze_a.json'])
     make([pa], os.path.join(d, 'freeze_b.json'), classes=['PA'], version='thesis-v2', supersedes=v1)

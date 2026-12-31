@@ -416,14 +416,14 @@ def read_sites(images, table):
             unread[code].append(i['name'])
     if unread:
         code, names = sorted(unread.items())[0]
-        more = (f" and {len(names) - 1:,} more images" if len(names) > 1 else '')
+        more = _and_more(len(names) - 1)
         others = (f"; {len(unread) - 1:,} more codes are not in it either ({', '.join(sorted(unread)[1:6])})"
                   if len(unread) > 1 else '')
-        raise FreezeError(f"The site code {code} in {names[0]}{more} is not in the TCRMP site table version "
+        raise FreezeError(f"The site code {code} in {names[0]}{more} is not in the TCRMP site table release "
                           f"{table.version} ({table.source}){others}, so nothing was frozen: add the code to the "
                           "site table, or leave those images out of the releases, and make the freeze again.")
     if no_code:
-        more = (f" and {len(no_code) - 1:,} more images" if len(no_code) > 1 else '')
+        more = _and_more(len(no_code) - 1)
         raise FreezeError(f"{no_code[0]}{more} {'carry' if more else 'carries'} no site code in the name, so the "
                           "freeze cannot show which transect of which site it belongs to, and nothing was frozen: "
                           "leave such images out of the releases, and make the freeze again.")
@@ -493,7 +493,7 @@ def holdout(images, split, table, codes_read):
                  f"splits; {len(shared):,} of the {len(held):,} holdout sites also appear in training"
                  f"{' (' + ', '.join(table.named(c) for c in shared) + ')' if shared else ''}, so results on these "
                  f"splits {'cannot' if shared else 'alone do not'} establish generalization to reef sites the model "
-                 f"has not seen. Sites are read through the TCRMP site table version {table.version}"
+                 f"has not seen. Sites are read through the TCRMP site table release {table.version}"
                  f"{': ' + read_as if read_as else ''}.")
     every = sorted(set().union(*sites.values())) if sites else []
     return {'statement': statement, 'sites': {k: sorted(v) for k, v in sorted(sites.items())},
@@ -519,12 +519,17 @@ def load_freeze(path):
     return freeze
 
 
+def _and_more(k):
+    """' and 1 more image' or ' and 2 more images' after the first name, '' for none."""
+    return f" and {k:,} more image{'' if k == 1 else 's'}" if k > 0 else ''
+
+
 def supersedes_record(path, version, classes, names):
     """What a new version replaces: the old freeze's hash and the differences."""
     old = load_freeze(path)
     if old.get('version') == version:
-        raise FreezeError(f"The version {version} is the version of the freeze it supersedes ({path}); "
-                          "a new definition takes a new version name.")
+        raise FreezeError(f"The version {version} is already used by the freeze this one replaces ({path}); "
+                          "each freeze takes a version name of its own, so nothing was frozen.")
     old_classes = [c['code'] for c in old['classes']]
     old_names = {i['name'] for i in old['images']}
     return {'path': os.path.abspath(path), 'version': old.get('version'), HASH_FIELD: old[HASH_FIELD],
@@ -574,8 +579,8 @@ def check_version(folder, version, supersedes):
     held = {p: d.get('version') for p, d in files.items()}
     used = sorted(p for p, v in held.items() if v == version)
     if used:
-        raise FreezeError(f"The version {version} is already used by {used[0]}; a new definition takes a new "
-                          "version name, so nothing was frozen.")
+        raise FreezeError(f"The version {version} is already used by {used[0]}; each freeze takes a version "
+                          "name of its own, so nothing was frozen.")
     if held and (not supersedes or os.path.realpath(supersedes) not in held):
         raise FreezeError(f"The folder {folder} already holds {', '.join(os.path.basename(p) for p in held)}: name "
                           "the freeze this one replaces, so nothing was frozen.")

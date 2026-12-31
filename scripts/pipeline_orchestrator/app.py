@@ -102,7 +102,7 @@ import run_snapshots_home as _rsh
 # One bump point for both /static assets. The template renders it into the
 # style.css AND orchestrator.js query strings, so a release only has to change
 # this string once.
-ASSET_VERSION = "20261231-a07-release-panel"
+ASSET_VERSION = "20261231-a07-panel-words"
 
 # Internal step key -> the number the sidebar shows. The chain slots 4 and 5
 # were archived when the combined annotator (route key step4test) took over
