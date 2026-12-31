@@ -1,0 +1,115 @@
+"""Edit Masks' export route writes a negative only for a frame a person
+recorded absent, as the combined annotator's does (A04).
+
+A pending, unanswered, unsigned, unlabelled or conflicting frame is not
+marked exported, stays in the review queue and gets a manifest row naming
+why; a frame whose accepted masks give no outline is left out the same way
+and the export does not fail on it. Run with env/bin/python, no graphics
+card (the SAM engine is never loaded).
+"""
+# Keep this suite off the live mask registry, expert library and clip index
+# when it is run alone: scripts/tests/_isolation.py sets the isolating
+# variables to temp dirs and blocks any write to the live stores.
+import os as _iso_os
+import sys as _iso_sys
+_iso_dir = _iso_os.path.dirname(_iso_os.path.abspath(__file__))
+while _iso_os.path.basename(_iso_dir) != 'scripts' and _iso_dir != _iso_os.path.dirname(_iso_dir):
+    _iso_dir = _iso_os.path.dirname(_iso_dir)
+_iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
+import _isolation
+_isolation.install()
+
+import csv
+import os
+import sys
+import tempfile
+import traceback
+
+from PIL import Image
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+os.environ.setdefault('TCRMP_TARGET_SPECIES', 'PA')
+os.environ.setdefault('TCRMP_REVIEW_BATCH_SIZE', '20')
+import app as A  # noqa: E402
+
+_fail = 0
+_pass = 0
+
+
+def check(c, m):
+    global _fail, _pass
+    print(("  PASS " if c else "  FAIL ") + m)
+    if c:
+        _pass += 1
+    else:
+        _fail += 1
+
+
+AT = '2026-10-05T20:37:00-04:00'
+POLY = [[0.1, 0.1, 0.4, 0.1, 0.4, 0.4]]
+
+
+def absent(reviewer='AT'):
+    return {'outcome': 'not_found', 'reviewed': True, 'source': 'edit', 'reviewer': reviewer, 'at': AT}
+
+
+def main():
+    d = tempfile.mkdtemp(prefix='a04_edit_')
+
+    def f(name, **kw):
+        p = os.path.join(d, name)
+        Image.new('RGB', (64, 48), (1, 2, 3)).save(p)
+        seg = {'image_path': name, 'image_path_abs': p, 'image_width': 64, 'image_height': 48,
+               'masks': [], 'reviewed': True, 'label_outcomes': {'PA': absent()}}
+        seg.update(kw)
+        return seg
+
+    segs = {
+        'CONF.jpg': f('CONF.jpg'),
+        'OCT.jpg': f('OCT.jpg', reviewed=False),
+        'PEND.jpg': f('PEND.jpg', masks=[{'id': 1, 'status': 'pending', 'species': 'PA', 'polygon_norm': POLY}]),
+        'UNSIGNED.jpg': f('UNSIGNED.jpg', label_outcomes={'PA': absent(reviewer='')}),
+        'FLAT.jpg': f('FLAT.jpg', masks=[{'id': 1, 'status': 'accepted', 'species': 'PA', 'reviewer': 'AT',
+                                         'polygon_norm': [[0.1, 0.1]]}]),
+        'POS.jpg': f('POS.jpg', masks=[{'id': 1, 'status': 'accepted', 'species': 'PA', 'reviewer': 'AT',
+                                        'polygon_norm': POLY}]),
+    }
+    A.session['export_dir'] = d
+    A.session['input_dir'] = d
+    A.session['segmentations'] = segs
+    A.session['class_map'] = {}
+    A.session['review_batch_size'] = 20
+    A.session['shuffle'] = False
+    A.session['configured'] = True
+    A.session['phase'] = 'review'
+    A.session['contacts'] = []
+    A.session['reviewer'] = 'AT'
+    A._build_review_list()
+    r = A.app.test_client().post('/api/export_batch')
+    data = r.get_json() or {}
+    check(r.status_code == 200 and data.get('ok'), f"export answers 200 ok: {r.status_code} {data.get('error')}")
+    check(data.get('left_out') == {'unanswered': 1, 'pending': 1, 'unsigned': 1, 'unreadable': 1},
+          f"the answer counts the left-out frames by reason: {data.get('left_out')}")
+    check('left_out_frames' not in data, "the per-frame list stays on the server")
+    exported = sorted(fn for fn, s in A.session['segmentations'].items() if s.get('exported'))
+    check(exported == ['CONF.jpg', 'POS.jpg'], f"only CONF and POS are marked exported: {exported}")
+    # Edit Masks keeps exported frames in its list too, so only membership is checked.
+    check({'FLAT.jpg', 'OCT.jpg', 'PEND.jpg', 'UNSIGNED.jpg'} <= set(A.session['review_files']),
+          f"the left-out frames stay in the queue: {A.session['review_files']}")
+    with open(os.path.join(d, 'export_manifest.csv'), newline='') as fh:
+        rows = {row['basename']: row for row in csv.DictReader(fh)}
+    check(rows['OCT']['outcome'] == 'left_out_unanswered' and rows['OCT']['label_file'] == '',
+          f"OCT's row says why and names no label file: {rows['OCT']['outcome']}")
+    check(rows['FLAT']['outcome'] == 'left_out_unreadable', f"FLAT's row says unreadable: {rows['FLAT']['outcome']}")
+    check(rows['CONF']['outcome'] == 'exported_empty', "CONF exports as the confirmed negative")
+    labels = sorted(os.listdir(os.path.join(d, 'all_labels')))
+    check(labels == ['CONF.txt', 'POS.txt'], f"label files only for CONF and POS: {labels}")
+
+
+try:
+    main()
+except Exception:
+    traceback.print_exc()
+    _fail += 1
+print(f"\n{_pass} passed, {_fail} failed")
+sys.exit(1 if _fail else 0)

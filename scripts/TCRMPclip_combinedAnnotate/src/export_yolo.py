@@ -239,7 +239,8 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     Returns:
         dict with export stats; 'left_out' is {reason: count} in the fixed
         reason order, 'left_out_total' their sum and 'left_out_text' one
-        plain sentence ('' when nothing was left out).
+        plain sentence ('' when nothing was left out); 'left_out_frames' is
+        {filename: reason} for the caller's own bookkeeping.
     """
     reviewer = str(reviewer or '').strip().upper()[:8]
     images_dir = os.path.join(export_dir, 'all_images')
@@ -253,7 +254,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     review_only_skipped = 0
     blocked_unlabeled = 0
     new_classes = 0
-    left_out = []
+    left_out = {}
 
     for filename, seg in segmentations.items():
         # A record that cannot be read is never exported and never reaches
@@ -261,7 +262,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         status = NEG.negative_status(seg) if isinstance(seg, dict) else NEG.UNREADABLE
         if status == NEG.UNREADABLE:
             log.warning("Leaving out %s: its record cannot be read", filename)
-            left_out.append(status)
+            left_out[filename] = status
             continue
         # Feed the cross-project canonical mask registry: every mask of this
         # frame (accepted AND rejected) gets a census row, keyed on its
@@ -316,12 +317,12 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                              for m in all_masks)
             if has_review:
                 review_only_skipped += 1
-                left_out.append(NEG.AWAITING_EXPERT)
+                left_out[filename] = NEG.AWAITING_EXPERT
                 continue
             # A negative only when a person recorded it absent; a pending,
             # unanswered, unsigned or conflicting frame stays out.
             if status != NEG.CONFIRMED_NEGATIVE:
-                left_out.append(status)
+                left_out[filename] = status
                 continue
 
         # Label lines first: a frame whose accepted masks give no outline
@@ -342,7 +343,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
                 exported_masks += 1
         if accepted and not label_lines:
             log.warning("Leaving out %s: its accepted masks give no outline", filename)
-            left_out.append(NEG.UNREADABLE)
+            left_out[filename] = NEG.UNREADABLE
             continue
 
         # Image file (symlink or copy)
@@ -369,7 +370,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
     save_class_map(export_dir, class_map)
     update_data_yaml(export_dir, class_map)
 
-    left_counts = NEG.count_left_out(left_out)
+    left_counts = NEG.count_left_out(left_out.values())
     left_total = sum(left_counts.values())
     left_detail = ', '.join(f'{r} {n}' for r, n in left_counts.items())
 
@@ -393,6 +394,7 @@ def export_batch(segmentations, export_dir, class_map, symlink=True, reviewer=''
         'left_out': left_counts,
         'left_out_total': left_total,
         'left_out_text': NEG.left_out_sentence(left_counts),
+        'left_out_frames': left_out,
     }
     log.info("Export complete: %s", stats)
     _write_export_eml(export_dir, stats)

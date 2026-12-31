@@ -4484,17 +4484,6 @@ def _export_review_bundle(to_export, batch_files):
         return {'error': str(e)}
 
 
-def _left_out_reason(seg):
-    """The reason an export leaves this frame out, or '' when it exports.
-
-    A frame with an accepted, labelled mask exports; a frame without one
-    exports as a negative only when _reefreview.negatives calls it a
-    confirmed negative. The reason is one of NEG.LEFT_OUT_REASONS.
-    """
-    status = NEG.negative_status(seg) if isinstance(seg, dict) else NEG.UNREADABLE
-    return status if status in NEG.LEFT_OUT_REASONS else ''
-
-
 @app.route('/api/export_batch', methods=['POST'])
 def do_export():
     """Export current batch to YOLO Segmentation format."""
@@ -4535,8 +4524,7 @@ def do_export():
     # and their record is not touched: they stay in the review queue until a
     # person settles them. A frame awaiting an expert ID leaves the queue as
     # before (review_only): the expert ID import settles it.
-    left_out = {fn: _left_out_reason(seg) for fn, seg in exportable.items()}
-    left_out = {fn: r for fn, r in left_out.items() if r}
+    left_out = stats.pop('left_out_frames', {})
 
     # Mark exported and generate reviewed overlay images. Under
     # _store_write_lock (the same lock save_segmentations()'s own merge
@@ -4656,9 +4644,6 @@ def do_export():
             f"unaccounted (exported={exported} scrapped={scrapped} "
             f"missing_image={missing} routed={routed})")
 
-    left_counts = NEG.count_left_out(left_out.values())
-    stats = dict(stats, left_out=left_counts, left_out_total=sum(left_counts.values()),
-                 left_out_text=NEG.left_out_sentence(left_counts))
     out = {'ok': True, **stats,
            'image_missing': sum(1 for e in manifest_entries if e['outcome'] == 'image_missing'),
            'image_missing_total': _count_image_missing(session['segmentations'])}
