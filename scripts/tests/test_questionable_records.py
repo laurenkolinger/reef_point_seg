@@ -766,6 +766,43 @@ def test_a_frame_an_export_takes_out_stays_listed_and_its_decision_applies():
           f"excluded, N1 is recorded with its reason: {rel.get('excluded', {}).get('N1.jpg')}")
 
 
+def test_the_smaller_refusals_and_one_source_listed_alone():
+    """Notes of the A06 review: an unrecorded negative offers no keep that
+    would train the same file as record_as_negative; a file over the size
+    limit and decisions that exclude the source are refused; a file saved
+    with semicolons is told to be saved again as comma-separated; one
+    source can be listed alone."""
+    Q = _qr()
+    root, proj = stand_in('a06_small_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    rows = listed(root)
+    check(all(r['choices'] == 'exclude, record_as_negative' for r in by(rows, 'unrecorded_negative')),
+          f"an unrecorded negative offers exclude or record_as_negative: {[r['choices'] for r in by(rows, 'unrecorded_negative')]}")
+    d = tmpdir('a06_small_out_')
+    path = _write(decide_to_build(rows), d)
+    saved = Q.MAX_DECISIONS_BYTES
+    Q.MAX_DECISIONS_BYTES = 1000
+    try:
+        _refused(path, src, os.path.join(d, 'release'), ['bytes', 'not read'])
+    finally:
+        Q.MAX_DECISIONS_BYTES = saved
+    out_rows = decide_to_build(rows)
+    for r in out_rows:
+        if r['kind'] == 'source' and r['scope'] == '26-10-04_AT':
+            r['decision'] = 'exclude'
+    _refused(_write(out_rows, d, 'out.csv'), src, os.path.join(d, 'release'), ['exclude', '26-10-04_AT'])
+    with open(path, encoding='utf-8') as fh:
+        semi = fh.read().replace(',', ';')
+    bad = os.path.join(d, 'semi.csv')
+    with open(bad, 'w', encoding='utf-8') as fh:
+        fh.write(semi)
+    _refused(bad, src, os.path.join(d, 'release'), ['semicolon', 'comma-separated'])
+    r = subprocess.run([PY, '-B', SCRIPT, 'list', '--root', root, '--only', '26-10-04_AT',
+                        '--out', os.path.join(d, 'one.csv')], capture_output=True, text=True)
+    one = Q.read_decisions(os.path.join(d, 'one.csv')) if r.returncode == 0 else []
+    check(one and {x['scope'] for x in one} == {'26-10-04_AT'}, f"--only lists one source: {r.stderr[-300:]}")
+
+
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
     root, proj = stand_in('a06_hostile_')
     src = os.path.join(proj, 'step4test_combinedAnnotate')
