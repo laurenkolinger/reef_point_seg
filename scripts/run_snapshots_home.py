@@ -140,6 +140,19 @@ def _path_setting(data, key, path):
     return Path(os.path.normpath(expanded))
 
 
+def path_setting(key, settings_path=None):
+    """Return paths.<key> of the settings file as an absolute Path, or '' when blank or absent.
+
+    Parameters:
+        key: the key under paths, such as site_metadata.
+        settings_path: the settings file; None reads settings_file().
+
+    Raises HomeError when the file cannot be read or the value is not an absolute path.
+    """
+    path = Path(settings_path) if settings_path else settings_file()
+    return _path_setting(_read_settings(path), key, path)
+
+
 def load_locations(settings_path=None):
     """Load the platform locations library named by paths.vicarius_root of the settings file.
 

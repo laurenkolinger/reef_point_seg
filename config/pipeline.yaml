@@ -44,6 +44,11 @@ paths:
   # decisions/, releases/ and freezes/. Blank: VEGA's folder of the VICARIUS
   # data home (location platform/data); scripts/run_snapshots_home.py reads it.
   decisions_releases_dir: ''
+  # The TCRMP site package (TCRMP_site_metadata) a thesis freeze reads every
+  # site code through, a release zip or a package folder. Blank: the package's
+  # clone of record, <vicarius_root>/modules/tcrmp_site_metadata/github_repo.
+  # The variable VEGA_SITE_METADATA wins over it (scripts/site_table.py).
+  site_metadata: ''
 python_paths:
   1: ${unified_env_python}
   2: ${unified_env_python}

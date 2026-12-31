@@ -639,6 +639,12 @@ SUITES=(
   # Thesis classes, images, splits and exclusions frozen in one file that a
   # second read verifies (2026-12-31, LO).
   "py tests/test_thesis_freeze.py"
+  # Every site code in an image name is read through the TCRMP site package,
+  # its aliases first, so one site under two codes is one site (2026-12-31, LO).
+  "py tests/test_site_table.py"
+  # The Decide + Release panel of the main window: records, signed decisions,
+  # releases, the thesis freeze and its check, each route (2026-12-31, LO).
+  "py pipeline_orchestrator/tests/test_release_panel.py"
   # Four suites the list check named on 2026-12-31: class 0 of two projects
   # stays two classes in a composite; a new project records the code that
   # made it; a refused label set change leaves every saved file as it was;

@@ -72,6 +72,7 @@ subprocess.run = lambda *a, **k: _FakeCompleted()
 subprocess.Popen = _blocked_popen
 
 import test_questionable_records as QT  # noqa: E402
+import test_thesis_freeze as FT  # noqa: E402,F401  (its import reads every site code through the pinned site package)
 import app as appmod  # noqa: E402
 
 _R = []

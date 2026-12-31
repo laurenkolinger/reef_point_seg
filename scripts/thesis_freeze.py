@@ -18,6 +18,9 @@ Inputs:  make    --release   a release folder from the decisions step (repeatabl
                  --out       the freeze file to write (never overwritten)
                  --split-manifest  a split_manifest.json whose pins win (optional)
                  --supersedes      the freeze this one replaces (optional)
+                 --site-table      the TCRMP site package to read site codes
+                                   through (optional; scripts/site_table.py
+                                   says where it is found otherwise)
          verify  --freeze    a freeze file
 Outputs: make writes the freeze file (JSON, read only) and prints its counts;
          verify prints one line per problem and the count. Exit 0 when made or
@@ -30,6 +33,13 @@ pinned twice and a split that puts one transect in two splits are refused.
 The holdout statement records which sites are in both training and a holdout
 split, because such a split cannot show generalization to reef sites the
 model has not seen.
+
+Every site code an image name carries is read through the TCRMP site table
+(scripts/site_table.py), its aliases first, so one site under two codes is
+one site: MSR and MRS are both Meri Shoal. The site counts and the rule
+against a transect in two splits go by the site read, each site is written
+with its name, a code the table cannot read refuses the freeze, and the
+freeze records the table's version and hash, which verify checks.
 
 An image whose project never asked a thesis class is recorded as not asked
 for it and is never one of its negatives; an image any release excluded is
@@ -56,16 +66,19 @@ if _TRAIN_SRC not in sys.path:
 import _export_release as R  # noqa: E402
 import pinned_split as PS  # noqa: E402
 import questionable_records as Q  # noqa: E402
+import site_table as ST  # noqa: E402
 
 FREEZE_KIND = 'vega_thesis_freeze'
 # 2 (2026-12-31): images carry not_asked, the freeze carries asked, the split
 # its mode, pinned count and pins naming no frozen image, and each exclusion the
 # releases it was also left out of.
-SCHEMA_VERSION = 2
+# 3 (2026-12-31): every image carries its site, read through the TCRMP site
+# table, and the freeze carries site_table (source, form, version, sha256,
+# reader and the codes read); the holdout names each site.
+SCHEMA_VERSION = 3
 VALID_TRANSECTS, TEST_TRANSECTS = {5}, {6}
 CODE_RE = re.compile(r'^[A-Za-z0-9_]{1,16}$')
 VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
-SITE_RE = re.compile(r'_([A-Za-z0-9]{2,5})_T\d+$')
 # A site and a three-digit T number: its first digit is the transect (pinned_split.parse_transect).
 TRANSECT_RE = re.compile(r'_([A-Za-z0-9]{2,5})_T(\d{3})$')
 # The one holdout mode a thesis freeze takes: a split by transect.
@@ -332,42 +345,99 @@ def read_split_manifest(path):
     """
     try:
         with open(path, encoding='utf-8') as fh:
-            json.load(fh, object_pairs_hook=_no_repeated_keys)
-        manifest = PS.load_manifest(path) or {}
+            raw = json.load(fh, object_pairs_hook=_no_repeated_keys)
     except FreezeError as e:
         raise FreezeError(f"The split manifest {path} {e} (an image pinned twice is two answers for one "
                           "image), so nothing was frozen.") from e
     except (OSError, ValueError) as e:
-        raise FreezeError(f"The split manifest {path} cannot be read ({e}), so nothing was frozen.") from e
-    mode = manifest.get('holdout_mode') or TRANSECT_MODE
+        raise FreezeError(f"The split manifest {path} cannot be read as a split manifest ({e}), so nothing "
+                          "was frozen.") from e
+    if not isinstance(raw, dict):
+        raise FreezeError(f"The split manifest {path} holds no table of pins, so nothing was frozen.")
+    mode = raw.get('holdout_mode') or TRANSECT_MODE
     if mode != TRANSECT_MODE:
         raise FreezeError(f"The split manifest {path} is in {mode} mode; a thesis freeze takes only a split by "
                           f"transect ({TRANSECT_MODE} mode), so nothing was frozen.")
-    return manifest.get('pinned') or {}, sha_file(path)
+    pins = raw.get('pinned') or {}
+    bad = sorted(n for n, split in pins.items() if split not in PS.SPLIT_NAMES) if isinstance(pins, dict) else ['']
+    if bad:
+        raise FreezeError(f"The split manifest {path} pins {bad[0] or 'its images'} to something other than "
+                          f"{', '.join(PS.SPLIT_NAMES)}, so nothing was frozen.")
+    return pins, sha_file(path)
 
 
-def split_of(images, manifest_path):
+def read_sites(images, table):
+    """Set each image's 'site' to the site its name's code means in the site table.
+
+    Args:
+        images: the frozen images (dicts with 'name'); 'site' is set on each,
+            None for a name that carries no site code.
+        table: a site_table.SiteTable.
+
+    Returns:
+        {code as written: site}, sorted, for every code read.
+
+    Raises:
+        FreezeError: a code the table cannot read, named with an image that
+            carries it; nothing is frozen then.
+    """
+    read, unread = {}, defaultdict(list)
+    for i in images:
+        code = ST.code_in_name(i['name'])
+        i['site'] = None
+        if code is None:
+            continue
+        if code not in read and code not in unread:
+            try:
+                read[code] = table.resolve(code)
+            except ST.SiteTableError:
+                pass
+        if code in read:
+            i['site'] = read[code]
+        else:
+            unread[code].append(i['name'])
+    if unread:
+        code, names = sorted(unread.items())[0]
+        more = (f" and {len(names) - 1:,} more images" if len(names) > 1 else '')
+        others = (f"; {len(unread) - 1:,} more codes are not in it either ({', '.join(sorted(unread)[1:6])})"
+                  if len(unread) > 1 else '')
+        raise FreezeError(f"The site code {code} in {names[0]}{more} is not in the TCRMP site table version "
+                          f"{table.version} ({table.source}){others}, so nothing was frozen: add the code to the "
+                          "site table, or leave those images out of the releases, and make the freeze again.")
+    return dict(sorted(read.items()))
+
+
+def split_of(images, manifest_path, table):
     """({name: (split, rule)}, the split record) by pins first, then transect.
+
+    Args:
+        images: the frozen images, each with its 'site' (read_sites).
+        manifest_path: a split manifest by transect, or None.
+        table: the site table, for the names in a refusal.
 
     Raises:
         FreezeError: the manifest is refused (read_split_manifest), or the
-            splits put one transect of a site in two splits.
+            splits put one transect of a site in two splits, whatever codes
+            its images carry.
     """
     pins, digest = read_split_manifest(manifest_path) if manifest_path else ({}, None)
     names = [i['name'] for i in images]
     by_transect = PS.assign_fresh_transect(names, VALID_TRANSECTS, TEST_TRANSECTS)
     splits = {n: ((pins[n], 'pinned') if n in pins else (by_transect[n], 'transect')) for n in by_transect}
-    groups = defaultdict(set)
-    for n, (split, _rule) in splits.items():
-        m = TRANSECT_RE.search(os.path.splitext(n)[0])
-        if m:
-            groups[(m.group(1), m.group(2)[0])].add(split)
-    split_up = sorted((site, t, sorted(s)) for (site, t), s in groups.items() if len(s) > 1)
+    groups, written = defaultdict(set), defaultdict(set)
+    for i in images:
+        m = TRANSECT_RE.search(os.path.splitext(i['name'])[0])
+        if m and i.get('site'):
+            groups[(i['site'], m.group(2)[0])].add(splits[i['name']][0])
+            written[(i['site'], m.group(2)[0])].add(m.group(1))
+    split_up = sorted((key, sorted(s)) for key, s in groups.items() if len(s) > 1)
     if split_up:
-        site, t, where = split_up[0]
-        raise FreezeError(f"The split puts {site} transect {t} in {' and '.join(where)}"
-                          f"{f' (and {len(split_up) - 1} more transects in two splits)' if len(split_up) > 1 else ''}"
-                          ", so a model could train on part of a transect it is tested on; nothing was frozen: pin "
+        (site, t), where = split_up[0]
+        codes = sorted(written[(site, t)])
+        carry = f" (its images carry {' and '.join(codes)})" if len(codes) > 1 else ''
+        more = f" (and {len(split_up) - 1:,} more transects in two splits)" if len(split_up) > 1 else ''
+        raise FreezeError(f"The split puts {table.named(site)} transect {t}{carry} in {' and '.join(where)}{more}, "
+                          "so a model could train on part of a transect it is tested on; nothing was frozen: pin "
                           "every image of a transect to one split.")
     record = {'rule': 'transect 5 valid, transect 6 test, the rest train; split manifest pins first',
               'mode': TRANSECT_MODE, 'manifest': os.path.abspath(manifest_path) if manifest_path else None,
@@ -376,27 +446,42 @@ def split_of(images, manifest_path):
     return splits, record
 
 
-def holdout(images, split=None):
-    """The sites of each split and the statement of what the holdout can show."""
-    sites = defaultdict(set)
+def holdout(images, split, table, codes_read):
+    """The sites of each split, by the site read, and the statement of what the holdout can show.
+
+    Args:
+        images: the frozen images, each with its 'split' and 'site'.
+        split: the freeze's split record.
+        table: the site table the sites were read through.
+        codes_read: {code as written: site} (read_sites).
+    """
+    sites, without = defaultdict(set), 0
     for i in images:
-        m = SITE_RE.search(os.path.splitext(i['name'])[0])
-        sites[i['split']].add(m.group(1) if m else '(no site code)')
+        if i.get('site'):
+            sites[i['split']].add(i['site'])
+        else:
+            without += 1
     held = sites['valid'] | sites['test']
     shared = sorted(held & sites['train'])
-    split = split or {}
     pins = ''
     if split.get('manifest'):
         stray = len(split.get('pins_not_frozen') or [])
-        pins = (f", as a split manifest by transect pins {split.get('pinned', 0)} of the images"
-                + (f" ({stray} {'pin names' if stray == 1 else 'pins name'} no frozen image)" if stray else ''))
-    statement = (f"Validation is transect 5 and test is transect 6{pins}, and no transect sits in two splits; "
-                 f"{len(shared)} of the {len(held)} holdout sites also appear in training"
-                 f"{' (' + ', '.join(shared) + ')' if shared else ''}, so results on these splits "
-                 f"{'cannot' if shared else 'alone do not'} establish generalization to reef sites the model "
-                 "has not seen.")
+        pins = (f", as a split manifest by transect pins {split.get('pinned', 0):,} of the images"
+                + (f" ({stray:,} {'pin names' if stray == 1 else 'pins name'} no frozen image)" if stray else ''))
+    read_as = '; '.join(f"{c} in image names is read as {table.named(s)}" for c, s in codes_read.items() if c != s)
+    statement = (f"Validation is transect 5 and test is transect 6{pins}, and no transect of a site sits in two "
+                 f"splits; {len(shared):,} of the {len(held):,} holdout sites also appear in training"
+                 f"{' (' + ', '.join(table.named(c) for c in shared) + ')' if shared else ''}, so results on these "
+                 f"splits {'cannot' if shared else 'alone do not'} establish generalization to reef sites the model "
+                 f"has not seen. Sites are read through the TCRMP site table version {table.version}"
+                 f"{': ' + read_as if read_as else ''}."
+                 + (f" {without:,} {'image carries' if without == 1 else 'images carry'} no site code in "
+                    f"{'its name' if without == 1 else 'their names'} and {'counts' if without == 1 else 'count'} "
+                    "toward no site." if without else ''))
+    every = sorted(set().union(*sites.values())) if sites else []
     return {'statement': statement, 'sites': {k: sorted(v) for k, v in sorted(sites.items())},
-            'sites_in_train_and_holdout': shared}
+            'site_names': {c: table.name(c) for c in every}, 'sites_in_train_and_holdout': shared,
+            'images_without_site': without}
 
 
 def load_freeze(path):
@@ -492,7 +577,7 @@ def _write_read_only(path, freeze):
         os.unlink(tmp)
 
 
-def make_freeze(releases, out, classes, version, by, split_manifest=None, supersedes=None):
+def make_freeze(releases, out, classes, version, by, split_manifest=None, supersedes=None, site_table=None):
     """Freeze a thesis dataset from decided releases into a new freeze file.
 
     Args:
@@ -503,6 +588,8 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
         by: the initials of the person freezing.
         split_manifest: a split_manifest.json whose pins win, or None.
         supersedes: the freeze file this one replaces, or None.
+        site_table: the TCRMP site package (a release zip or a folder), or
+            None for the one scripts/site_table.py finds.
 
     Returns:
         {'out', 'images', 'splits', 'exclusions', 'verified', HASH_FIELD}.
@@ -516,17 +603,22 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
         raise FreezeError(f"The freeze file {out} already exists, so it was left as it is.")
     if not os.path.isdir(os.path.dirname(out)):
         raise FreezeError(f"The folder {os.path.dirname(out)} does not exist, so nothing was frozen.")
+    try:
+        table = ST.load(site_table)
+    except ST.SiteTableError as e:
+        raise FreezeError(f"{e} Nothing was frozen.") from e
     sources = read_sources(releases, list(classes))
     _check_out_folder(out, sources)
-    _print_step(1, f"{len(sources)} releases read")
+    _print_step(1, f"{len(sources):,} releases read")
     check_decided(os.path.join(sources[0][0], Q.DECISIONS_COPY), sources[0][3])
     excluded = excluded_names(sources)
     images, held = frozen_images(sources, list(classes), excluded)
-    splits, split_record = split_of(images, split_manifest)
+    codes_read = read_sites(images, table)
+    splits, split_record = split_of(images, split_manifest, table)
     for i in images:
         i['split'], i['split_rule'] = splits[i['name']]
         i['not_asked'] = [c for c in classes if c not in i['asked']]
-    _print_step(2, f"{len(images)} images hashed and split")
+    _print_step(2, f"{len(images):,} images hashed and split")
     freeze = {'kind': FREEZE_KIND, 'schema_version': SCHEMA_VERSION, 'version': version, 'frozen_by': by,
               'frozen_at': R.ast_iso(),
               'classes': [{'id': n, 'code': c, 'name': Q.species_names().get(c, '')} for n, c in enumerate(classes)],
@@ -540,13 +632,14 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
               'split': {**split_record, 'counts': dict(sorted(Counter(i['split'] for i in images).items()))},
               'exclusions': exclusions_of(excluded, held),
               'asked': asked_record(images, list(classes)),
+              'site_table': {**table.record(), 'codes_read': codes_read},
               'supersedes': None}
     freeze['images'] = []
     for i in images:
         rec = {**i, 'asked': sorted(i['asked']), 'counts': dict(sorted(i['counts'].items()))}
         rec['label_sha256'] = sha_text(frozen_label_text(freeze, rec))
         freeze['images'].append(rec)
-    freeze['holdout'] = holdout(freeze['images'], freeze['split'])
+    freeze['holdout'] = holdout(freeze['images'], freeze['split'], table, codes_read)
     if supersedes:
         freeze['supersedes'] = supersedes_record(supersedes, version, list(classes), [i['name'] for i in images])
     lock = R.LocalLock(os.path.dirname(out))
@@ -605,6 +698,11 @@ def _verify_image(freeze, image, problems):
         if sha_file(lab) != src['label_sha256']:
             problems.append(f"The label file {src['label_file']} of {image['name']} in {folder} changed since "
                             "the freeze.")
+    code = ST.code_in_name(image['name'])
+    site = (freeze.get('site_table') or {}).get('codes_read', {}).get(code) if code else None
+    if image.get('site') != site:
+        problems.append(f"The site of {image['name']} is recorded as {image.get('site')}, but the site table the "
+                        f"freeze names reads {code} as {site}.")
     try:
         if sha_text(frozen_label_text(freeze, image)) != image['label_sha256']:
             problems.append(f"The frozen label text of {image['name']} no longer matches its hash.")
@@ -636,6 +734,7 @@ def verify_freeze(path, expect=None):
             _verify_release(rel, problems)
         for image in freeze['images']:
             _verify_image(freeze, image, problems)
+        problems.extend(ST.verify_record(freeze.get('site_table')))
         manifest = (freeze.get('split') or {}).get('manifest')
         if manifest and (not os.path.isfile(manifest) or sha_file(manifest) != freeze['split']['manifest_sha256']):
             problems.append(f"The split manifest {manifest} is missing or changed since the freeze.")
@@ -657,6 +756,7 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--split-manifest')
     p.add_argument('--supersedes')
+    p.add_argument('--site-table', help='The TCRMP site package, a release zip or a folder (optional).')
     p = sub.add_parser('verify', help='Check a freeze file and everything it names.')
     p.add_argument('--freeze', required=True)
     p.add_argument('--expect', help='The freeze_sha256 a thesis cites; verify fails when the file holds another.')
@@ -665,17 +765,18 @@ def main(argv=None):
         res = verify_freeze(args.freeze, expect=args.expect)
         for problem in res['problems']:
             print(f"  {problem}")
-        print(f"{args.freeze}: {res['images']} images in {res['releases']} releases, "
-              f"{len(res['problems'])} problems.")
+        print(f"{args.freeze}: {res['images']:,} images in {res['releases']:,} releases, "
+              f"{len(res['problems']):,} problems.")
         return EXIT_PROBLEMS if res['problems'] else 0
     try:
         s = make_freeze(args.release, args.out, [c.strip() for c in args.classes.split(',')], args.version,
-                        args.by.upper(), split_manifest=args.split_manifest, supersedes=args.supersedes)
+                        args.by.upper(), split_manifest=args.split_manifest, supersedes=args.supersedes,
+                        site_table=args.site_table)
     except FreezeError as e:
         print(str(e), file=sys.stderr)
         return EXIT_REFUSED
-    print(f"{s['out']}: verified, {s['images']} images "
-          f"({', '.join(f'{k} {v}' for k, v in s['splits'].items())}), {s['exclusions']} exclusions; "
+    print(f"{s['out']}: verified, {s['images']:,} images "
+          f"({', '.join(f'{k} {v:,}' for k, v in s['splits'].items())}), {s['exclusions']:,} exclusions; "
           f"{HASH_FIELD} {s[HASH_FIELD]}.")
     return 0
 
