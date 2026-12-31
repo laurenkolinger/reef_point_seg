@@ -602,6 +602,29 @@ SUITES=(
   "py tests/test_run_snapshots_home.py"
   "py tests/test_independent_backup.py"
   "py tools/tests/test_remove_test_events.py"
+  # Saves bound to the image and revision they were loaded from, kept edits,
+  # the Step 5 popup label and the label set refusal (2026-12-31, LO).
+  "py TCRMPclip_combinedAnnotate/tests/test_save_binding.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_save_binding_e2e.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_save_binding_page.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_kept_edit_page.py"
+  "py TCRMPclip_editMasks/tests/test_save_binding_edit.py"
+  "py TCRMPclip_editMasks/tests/test_save_binding_e2e_edit.py"
+  "py TCRMPclip_editMasks/tests/test_save_binding_page_edit.py"
+  "py TCRMPclip_editMasks/tests/test_kept_edit_page_edit.py"
+  "py TCRMPclip_segmentImages/tests/test_save_binding.py"
+  "py TCRMPclip_segmentImages/tests/test_save_binding_page.py"
+  "py TCRMPclip_segmentImages/tests/test_popup_label.py"
+  "py TCRMPclip_segmentImages/tests/test_absent_answer_seam.py"
+  "py pipeline_orchestrator/tests/test_label_set_launch_guard.py"
+  "py pipeline_orchestrator/tests/test_label_set_refusal_js.py"
+  # A negative is only a frame a person recorded absent for every label of
+  # the export (2026-12-31, LO).
+  "py _reefreview/tests/test_negatives.py"
+  "py TCRMPclip_combinedAnnotate/tests/test_explicit_negatives.py"
+  "py TCRMPclip_editMasks/tests/test_explicit_negatives_edit.py"
+  "py _matrix/tests/test_composite_explicit_negatives.py"
+  "py _matrix/tests/test_matrix_explicit_negatives.py"
 )
 
 # Test files kept off the board on purpose: "<path relative to scripts/> <reason>".
