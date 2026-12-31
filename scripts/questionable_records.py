@@ -56,6 +56,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
+from datetime import datetime
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -63,6 +64,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import _export_release as R  # noqa: E402
 import check_project_integrity as CPI  # noqa: E402
+import run_snapshots_home as RSH  # noqa: E402
 from _reefreview import negatives as NEG  # noqa: E402
 
 KEEP, EXCLUDE, RELABEL, NEGATIVE = 'keep', 'exclude', 'relabel', 'record_as_negative'
@@ -105,6 +107,9 @@ TEST_NAME_RE = re.compile(r'test', re.IGNORECASE)
 MAX_DECISIONS_BYTES = 50 * 1024 * 1024
 COORD_PLACES = 5  # label coordinates are compared to five decimals (exports write six)
 DECISIONS_COPY = 'decisions.csv'
+# With no folder named, a release goes to <VEGA's data folder>/releases/<scope>_release_<stamp>.
+RELEASES_SUBFOLDER = 'releases'
+RELEASE_NAME = '{scope}_release_{stamp}'
 COMPOSITE_DIRNAME = '_composite'
 EXPORT_YOLO = os.path.join(SCRIPTS_DIR, 'TCRMPclip_editMasks', 'src', 'export_yolo.py')
 EXIT_UNDECIDED, EXIT_REFUSED = 1, 2
@@ -834,8 +839,32 @@ def resolve_source(path):
                         f"under {COMPOSITE_DIRNAME}, so no release was built.")
 
 
-def _check_out(out, src):
-    """Refuse an output folder that exists, has no parent, or sits inside the source's own folder."""
+def default_release_folder(scope):
+    """<VEGA's folder of the data home>/releases/<scope>_release_<YYYYMMDD-HHMMSS>, its parent made.
+
+    Raises:
+        DecisionError: the data home cannot be read or the folder cannot be made.
+    """
+    try:
+        parent = RSH.module_data_folder(needed_for='a release') / RELEASES_SUBFOLDER
+        RSH.ensure_folder(parent)
+    except RSH.HomeError as e:
+        raise DecisionError(f"No release folder was named and the default one cannot be used ({e}), "
+                            "so nothing was written.") from e
+    stamp = datetime.now(R.AST).strftime('%Y%m%d-%H%M%S')
+    return str(parent / RELEASE_NAME.format(scope=scope, stamp=stamp))
+
+
+def _check_out(out, src, root):
+    """Refuse an output folder that exists, has no parent, or sits inside the
+    projects folder (any person's project, the training sets folder, or the
+    folder itself, where VEGA would read it as a source) or inside the source."""
+    real_root = os.path.realpath(root)
+    real_out = os.path.realpath(out)
+    if real_out == real_root or real_out.startswith(real_root + os.sep):
+        raise DecisionError(f"The release folder {out} is inside the projects folder {root}, where VEGA reads "
+                            "every project and training set, so nothing was written: name a folder outside it, "
+                            "or leave the folder blank to use VEGA's releases folder.")
     if os.path.lexists(out):
         raise DecisionError(f"The release folder {out} already exists, so nothing was written: name a new one.")
     if not os.path.isdir(os.path.dirname(out)):
@@ -1034,13 +1063,15 @@ def build_release(src, rows, data, out):
             'decisions_sha256': sha}
 
 
-def apply_decisions(decisions_path, source, out):
+def apply_decisions(decisions_path, source, out=None):
     """Apply an edited decisions file to a NEW release built from one source.
 
     Args:
         decisions_path: the decisions file (every record decided and signed).
         source: a project folder, its export folder, or a training set folder.
-        out: the new release folder; it must not exist and must not be inside the source.
+        out: the new release folder; it must not exist and must not be inside
+            the projects folder. None names a new folder under VEGA's
+            releases folder of the data home (default_release_folder).
 
     Returns:
         The summary dict of build_release.
@@ -1050,8 +1081,8 @@ def apply_decisions(decisions_path, source, out):
     """
     rows, data = _read_decisions(decisions_path)
     root, src = resolve_source(source)
-    out = os.path.abspath(out)
-    _check_out(out, src)
+    out = os.path.abspath(out) if out else default_release_folder(src.scope)
+    _check_out(out, src, root)
     if src.error:
         raise DecisionError(f"The {src.kind} {src.folder} cannot be read ({src.error}), so no release was built.")
     _check_bound(rows, decisions_path)
@@ -1119,7 +1150,7 @@ def main(argv=None):
     p = sub.add_parser('apply', help='Apply a decisions file to a new release folder.')
     p.add_argument('--decisions', required=True)
     p.add_argument('--source', required=True)
-    p.add_argument('--out', required=True)
+    p.add_argument('--out', help="The new release folder (default: a new folder under VEGA's releases folder).")
     args = ap.parse_args(argv)
     try:
         return {'list': cmd_list, 'status': cmd_status, 'apply': cmd_apply}[args.cmd](args)

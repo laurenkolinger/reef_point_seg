@@ -179,15 +179,31 @@ def snapshot_root(settings_path=None):
     explicit = _path_setting(data, SETTING_KEY, path)
     if explicit:
         return explicit
+    return module_data_folder(path, needed_for=SETTING_KEY) / DATA_SUBFOLDER
+
+
+def module_data_folder(settings_path=None, needed_for="the module's data folder"):
+    """Return VEGA's folder of the VICARIUS data home: <platform/data>/<vicarius.module_name>.
+
+    Parameters:
+        settings_path: the settings file; None reads settings_file().
+        needed_for: what the folder is the default of, named in a refusal.
+
+    Raises HomeError when the module name is missing or the data home cannot be read.
+
+    Example: on this machine, /mnt/rip/vicarius_data/reef_point_seg.
+    """
+    path = Path(settings_path) if settings_path else settings_file()
+    data = _read_settings(path)
     module_id = (data.get("vicarius") or {}).get("module_name") if isinstance(data.get("vicarius"), dict) else None
     if not isinstance(module_id, str) or not module_id:
-        raise HomeError(f"vicarius.module_name in {path} is missing, so {SETTING_KEY} has no default folder")
+        raise HomeError(f"vicarius.module_name in {path} is missing, so {needed_for} has no default folder")
     locations = load_locations(path)
     try:
         home = Path(locations.resolve(DATA_LOCATION))
     except Exception as exc:  # noqa: BLE001 - the library raises its own LocationError
         raise HomeError(f"the data home ({DATA_LOCATION}) cannot be read: {exc}") from exc
-    return home / module_id / DATA_SUBFOLDER
+    return home / module_id
 
 
 def daily_dir(settings_path=None):
