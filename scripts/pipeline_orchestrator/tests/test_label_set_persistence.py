@@ -44,7 +44,10 @@ Covers:
                      labels and the finished run's status and outputs, and
                      later Starts are not blocked. Recovery undoes only the
                      Start's own keys.
-  side effects     - a rename made during a refused Start survives; a refused
+  side effects     - an access stamp another process wrote after the window
+                     opened the project survives a refused Start on Steps 2
+                     to 8, byte for byte; a rename made during a refused Start
+                     survives; a refused
                      Start leaves no step folder it made; a Refine that
                      raises keeps the earlier Refine settings.
   annotator        - a refused Place + Segment or Refine launch keeps the
@@ -746,22 +749,22 @@ def test_step_folder_that_cannot_be_made_is_refused_before_any_write():
 def test_running_stamp_save_that_fails_puts_the_settings_back():
     """The running-stamp save raises ENOSPC after the settings write: 500, MC byte for byte."""
     client, project_dir = make_project()
-    real_save = pm.save_project
+    real_save = appmod._save_step_entry
 
-    def full_disk(state):
+    def full_disk(step):
         """Fail as a full disk does."""
         raise OSError(28, "No space left on device")
     try:
         before, rev = tree_digest(project_dir), revision()
-        pm.save_project = full_disk
+        appmod._save_step_entry = full_disk
         try:
             r = _with_runner(_RefusingRunner(), lambda: _start_with_new_labels(client))
         finally:
-            pm.save_project = real_save
+            appmod._save_step_entry = real_save
         _check_refused_and_unchanged(client, project_dir, before, rev, r,
                                      "stamp save ENOSPC", appmod.HTTP_SERVER_ERROR)
     finally:
-        pm.save_project = real_save
+        appmod._save_step_entry = real_save
         _done(project_dir)
 
 
@@ -1105,6 +1108,31 @@ def test_refine_exception_keeps_its_settings():
         appmod.os.makedirs = real_makedirs
         appmod.step4loop_cfg = {}
         _done(project_dir)
+
+
+def test_refused_start_keeps_another_writers_access_stamp():
+    """Another process stamps project.json after the window opened it; a refused Start keeps the stamp, byte for byte."""
+    cases = ((3, {"target_species": REQUESTED_LABELS}), (6, {"include_classes": [0]}),
+             (4, {"notes": "route"}), (5, {"notes": "segment"}), (2, {"notes": "recode"}),
+             (7, {"notes": "evaluate"}), (8, {"notes": "infer"}))
+    for step, config in cases:
+        client, project_dir = make_project()
+        try:
+            pm.update_project_file(project_dir, lambda st: st.setdefault("access_log", []).append(
+                {"initials": "AT", "action": "open"}))
+            path = Path(project_dir, "project.json")
+            before = path.read_bytes()
+            r = _with_runner(_RefusingRunner(), lambda: client.post(
+                f"/api/step/{step}/run", json={"_revision": revision(), "config": config}))
+            body = r.get_json() or {}
+            check(r.status_code >= 400 and body.get("settings_saved") is False,
+                  f"step {step}: the Start is refused unsaved ({r.status_code} {body})")
+            on_disk = json.loads(path.read_text())
+            check(on_disk.get("access_log") == [{"initials": "AT", "action": "open"}],
+                  f"step {step}: the other process's access stamp survives ({on_disk.get('access_log')})")
+            check(path.read_bytes() == before, f"step {step}: project.json is byte for byte as before the press")
+        finally:
+            _done(project_dir)
 
 
 def test_refused_refine_seeding_keeps_its_settings():

@@ -5019,9 +5019,11 @@ def _undo_refused_launch(step, refusal, prior):
 def _save_step_entry(step):
     """Write the open project's entry for one step to project.json, and nothing else.
 
-    A launch that fails writes its step's status back after the stage was
-    asked, and another process may have changed project.json meanwhile (a
-    rename, an access stamp): writing only this step keeps those changes.
+    Every save on a launch or refusal path changes only its own step, and
+    another process may have changed project.json since this window read it
+    (a rename, the desktop's access stamp, the annotator's import record):
+    writing only this step keeps those changes, so a refused Start can put
+    the file back byte for byte.
     A project with no project.json yet (made in memory) is saved whole.
     step: the step key. Returns None. Raises OSError naming the file when
     the write fails.
@@ -5030,14 +5032,16 @@ def _save_step_entry(step):
     entry = copy.deepcopy(current_project["steps"][s])
 
     def put_entry(disk):
-        """Replace this step's entry on disk with the one in memory."""
+        """Replace this step's entry on disk with the one in memory; rebuild an auto name."""
         disk.setdefault("steps", {})[s] = entry
+        pm.refresh_auto_name(disk)
     try:
         saved = pm.update_project_file(current_project["project_dir"], put_entry)
     except FileNotFoundError:
         pm.save_project(current_project)
         return
     current_project["updated_at"] = saved["updated_at"]
+    current_project["name"] = saved.get("name", current_project.get("name", ""))
 
 
 def _folder_problem(path):
@@ -6106,7 +6110,7 @@ def create_app():
                                      notes="")
         if event_id is not None:
             st["_vic_event_id"] = event_id
-        pm.save_project(current_project)
+        _save_step_entry(step)
 
         try:
             if step == 1:
@@ -6191,7 +6195,7 @@ def create_app():
         # the one the live sub-app answers on and must not be saved.
         if "error" not in result:
             current_project["steps"]["2"]["config"]["port"] = port
-            pm.save_project(current_project)
+            _save_step_entry("2")
         return result
 
     def _resolve_max_site_frac(raw):
@@ -6392,7 +6396,7 @@ def create_app():
 
         result = runner.run_flask_stage(step, cmd, port, cwd=WORKING_DIRS[4], env_extra=env_extra)
         current_project["steps"]["4"]["config"]["port"] = port
-        pm.save_project(current_project)
+        _save_step_entry("4")
         return result
 
     def _run_step5(step, cfg, step_dir):
@@ -6462,7 +6466,7 @@ def create_app():
         if not (isinstance(result, dict) and result.get("error")):
             _push_reviewer_after_health(port, _reviewer_initials(), runner.health_check)
         current_project["steps"]["5"]["config"]["port"] = port
-        pm.save_project(current_project)
+        _save_step_entry("5")
 
         # Kick off the orchestrator-side driver so SAM3 configures and starts
         # segmentation without the user touching the sub-app UI.
@@ -7674,7 +7678,7 @@ def create_app():
             "device": device or None,
             "source_dir": source_dir or None,
         })
-        pm.save_project(current_project)
+        _save_step_entry("6")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[6], env_extra=env_extra)
         if isinstance(result, dict) and "error" not in result:
             result["task"] = task
@@ -7738,7 +7742,7 @@ def create_app():
                 the result dict step_run turns into the response.
             """
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
             return {"error": message, "http_status": http_status}
 
         if not raw_run_dir:
@@ -7773,7 +7777,7 @@ def create_app():
             # refused is forgotten here as well as by _refuse, which does the
             # same for a refused pick of one of this project's own runs.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
 
         if owned:
             # The project's own run: the gate stays what it was, so a run
@@ -7956,7 +7960,7 @@ def create_app():
         # really away.
         current_project["steps"]["7"]["config"]["imgsz"] = chosen_imgsz
         current_project["steps"]["7"]["config"]["iou_threshold"] = chosen_iou
-        pm.save_project(current_project)
+        _save_step_entry("7")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[7])
         if not isinstance(result, dict) or "error" in result:
             # The runner refused the launch, because the step's process from
@@ -7967,7 +7971,7 @@ def create_app():
             # reads its "busy" marker to answer 409 and to undo what it
             # stamped on the step.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
-            pm.save_project(current_project)
+            _save_step_entry("7")
             return result
 
         # The evaluation is away. A run of the open project records both
@@ -7987,7 +7991,7 @@ def create_app():
             outputs["metrics_json"] = os.path.join(out_dir, "metrics.json")
             outputs["rounds_csv"] = os.path.join(rounds_dir, ROUNDS_CSV_NAME)
             outputs["champion_json"] = os.path.join(rounds_dir, _labruns.CHAMPION_FILE_NAME)
-            pm.save_project(current_project)
+            _save_step_entry("7")
 
         # Whose run this is decides, one status poll later, whether the open
         # project's own Evaluate step may be recorded as completed. Kept in
@@ -8097,7 +8101,7 @@ def create_app():
         current_project["steps"]["8"]["config"]["run_dir"] = run_dir
         current_project["steps"]["8"]["outputs"]["out_dir"] = out_dir
         current_project["steps"]["8"]["outputs"]["manifest"] = os.path.join(out_dir, MANIFEST_JSON_NAME)
-        pm.save_project(current_project)
+        _save_step_entry("8")
         result = runner.run_cli_stage(step, cmd, cwd=WORKING_DIRS[8])
         if warnings and isinstance(result, dict) and "error" not in result:
             result["warnings"] = list(result.get("warnings") or []) + warnings
@@ -8484,7 +8488,7 @@ def create_app():
         output_dir = step2["dir"]
         try:
             step2["status"] = "running"
-            pm.save_project(current_project)
+            _save_step_entry("2")
 
             result = remap_loader.apply_remaps(ap, mc, remap_log_path, output_dir)
 
@@ -8494,7 +8498,7 @@ def create_app():
             return jsonify({"success": True, **result, "state": _state_payload(current_project)})
         except Exception as e:
             step2["status"] = "error"
-            pm.save_project(current_project)
+            _save_step_entry("2")
             return jsonify({"error": str(e), "traceback": traceback.format_exc()}), 500
 
     # ------------------------------------------------------------------
@@ -9693,17 +9697,17 @@ def create_app():
             os.makedirs(step_dir, exist_ok=True)
             s5["status"] = "running"
             s5["started_at"] = datetime.now().isoformat()
-            pm.save_project(current_project)
+            _save_step_entry("5")
             try:
                 result = _run_step5(5, cfg, step_dir)
                 if "error" in result:
                     s5["status"] = "error"
-                    pm.save_project(current_project)
+                    _save_step_entry("5")
                     return jsonify(result), 500
                 return jsonify({"launched": True, **result})
             except Exception as e:
                 s5["status"] = "error"
-                pm.save_project(current_project)
+                _save_step_entry("5")
                 return jsonify({"error": str(e)}), 500
 
         # Case 2: sub-app running, driver thread still active — nothing to do.

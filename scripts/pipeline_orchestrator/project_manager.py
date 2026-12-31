@@ -1272,6 +1272,7 @@ def accept_settings_change(record: str) -> str:
         except OSError:
             with _ACTIVE_CHANGES_LOCK:
                 _ACCEPTED_CHANGES.add(record)
+                _ACTIVE_CHANGES.discard(record)
             raise OSError(f"Cannot mark {record} accepted: {rename_error.strerror or rename_error}") from rename_error
 
 
@@ -1371,9 +1372,10 @@ def _recover_one(directory: str, record: str) -> str:
         _drop_settled_record(record)
         return RECOVERY_KEPT
     with _ACTIVE_CHANGES_LOCK:
-        if record in _ACTIVE_CHANGES:
-            return RECOVERY_IN_FLIGHT
         accepted_here = record in _ACCEPTED_CHANGES
+        in_flight = record in _ACTIVE_CHANGES
+    if in_flight and not accepted_here:
+        return RECOVERY_IN_FLIGHT
     if accepted_here:
         _drop_settled_record(record)
         return RECOVERY_KEPT
