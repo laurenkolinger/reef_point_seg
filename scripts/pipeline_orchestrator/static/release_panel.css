@@ -27,7 +27,9 @@
 /* The decision column stays in view at the right edge while the rest of the table scrolls. */
 .vega-release .rel-table .rel-decision-col { position: sticky; right: 0; z-index: 1; background: var(--surface);
   box-shadow: inset 1px 0 0 var(--border); }
-.vega-release .rel-table tbody tr:nth-child(even) .rel-decision-col { background: #14141f; } /* the striped row, opaque */
+/* The striped row's colour made opaque: 40 percent of the row tint over the surface. */
+.vega-release .rel-table tbody tr:nth-child(even) .rel-decision-col {
+  background: color-mix(in srgb, var(--surface-light) 40%, var(--surface)); }
 .vega-release .rel-table tbody tr:hover .rel-decision-col { background: var(--surface-light); }
 .vega-release .rel-table th { text-align: left; padding: 8px; font: 500 13px/1.4 var(--font-body);
   color: var(--text-dim); border-bottom: 1px solid var(--border); background: var(--surface); }
