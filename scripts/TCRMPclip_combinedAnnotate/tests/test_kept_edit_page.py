@@ -15,7 +15,9 @@ kept and sent in order; a refusal the edit cannot survive (another picture,
 no binding, a model edit or a merge) keeps nothing; the kept edit outlives a
 switch to another frame; a frame that left the batch; a reopened picture that
 does not arrive in time; closing the tab warns while an edit is kept; the
-kept line and its buttons are in the page with tooltips.
+kept line and its buttons are in the page with tooltips; a drawn edit refused
+after a switch to another frame is kept and its line names its frame; a
+reopen of the frame on screen saves it before reading it.
 
 Inputs: none. Outputs: PASS/FAIL lines; exit 1 on any failure.
 Run: CUDA_VISIBLE_DEVICES= env/bin/python scripts/TCRMPclip_combinedAnnotate/tests/test_kept_edit_page.py
@@ -223,8 +225,33 @@ want(posts('F1.jpg', 'add').length === 0 && kept().length === 1 && keptLine().hi
 want(/^F1\.jpg is still loading, so the kept click add was not sent\. Press Send again once its picture shows\.$/.test(line()),
      'the line says to press Send again once the picture shows (got: ' + line() + ')');
 releasePicture('F1.jpg'); await settle();
+fetchLog = [];
 await sendAgain();
 want(posts('F1.jpg', 'add').length === 1 && kept().length === 0, 'once it shows, Send again sends it');
+// F1 is the frame on screen now: the reopen waits for its own save, or the
+// read can come back with the revision from before that save.
+const reopenOrder = fetchLog.filter(c => c.url === '/api/image/F1.jpg/masks' || c.url === '/api/image/F1.jpg')
+  .map(c => c.method);
+want(reopenOrder.join(',') === 'PUT,GET', 'reopening the frame on screen saves it before reading it (got: ' + reopenOrder + ')');
+
+// 12. A drawn edit refused after the person moved to the next frame is kept,
+// and its line names the frame it belongs to (D3 for a kept edit).
+start(); await openFrame(0);
+otherWindowSaves('F1.jpg');
+selectedMask = 1;
+serverWriteDelayMs = MASK_WRITE_TIMEOUT_MS * 2;
+const strokeOut = submitDrawEdit(stroke);
+await openFrame(1);
+await strokeOut; await settle();
+serverWriteDelayMs = 0;
+want(currentData.filename === 'F2.jpg' && kept().length === 1 && kept()[0].filename === 'F1.jpg',
+     'the stroke refused after the switch is kept for F1, and F2 stays open');
+want(/^F1\.jpg changed after this window loaded it, so your drawn edit was not saved\. It is kept/.test(line()),
+     'the lasting line names F1 (got: ' + line() + ')');
+fetchLog = [];
+await sendAgain();
+want(currentData.filename === 'F1.jpg' && posts('F1.jpg', 'draw_edit').length === 1 && kept().length === 0,
+     'Send again reopens F1 and sends the stroke there');
 """
 
 

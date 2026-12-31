@@ -214,14 +214,15 @@ await slowSent; slow.end(); await queued; await settle();
 want(!closeTabWarns(), 'once both are answered: no warning');
 want(pendingLine().hidden === true, 'and the line is gone');
 
-// 11. A drawn edit refused for its binding keeps the server's sentence on screen.
+// 11. An edit refused for its binding keeps the server's sentence on screen.
+// A merge: a page that keeps a refused click add, box add or drawn edit to
+// send again shows its own kept line for those (test_kept_edit_page.py).
 start();
 await openFrame(0);
 currentData.revision = 'F1.jpg-r7';
-selectedMask = 0;
-await submitDrawEdit([{x: 1, y: 1}, {x: 5, y: 1}, {x: 5, y: 5}]);
+await doMerge(0, 1);
 want(/^Reopen the frame to see what it holds/.test(statusEl().textContent),
-     'the refused draw edit shows the server sentence (got: ' + statusEl().textContent + ')');
+     'the refused merge shows the server sentence (got: ' + statusEl().textContent + ')');
 want(statusEl().classList.contains('conflict'), 'in the lasting error style');
 await sleep(3300);
 want(/^Reopen the frame/.test(statusEl().textContent), 'and it is still on screen after 3 seconds');
@@ -239,22 +240,22 @@ want(bindingRefused({ok: false, error: 'no mask'}) === false && statusEl().textC
 want(bindingRefused(null) === false, 'no answer is left to the caller');
 
 // 13. A refusal that arrives after the person moved to the next frame is shown,
-// naming the frame it belongs to, on the new frame's screen (D3).
+// naming the frame it belongs to, on the new frame's screen (D3). A merge, as
+// in 11: a kept edit's own line names its frame (test_kept_edit_page.py).
 start();
 await openFrame(0);
 currentData.revision = 'F1.jpg-r7';
-selectedMask = 0;
 const shown = [];
 const _realConflict = setConflictStatus;
 setConflictStatus = (msg) => { shown.push(msg); _realConflict(msg); };
 serverWriteDelayMs = MASK_WRITE_TIMEOUT_MS * 2;
-const strokeOut = submitDrawEdit([{x: 1, y: 1}, {x: 5, y: 1}, {x: 5, y: 5}]);
+const strokeOut = doMerge(0, 1);
 await openFrame(1);
-want(currentData.filename === 'F2.jpg', 'F2 opened while the stroke on F1 was still out');
+want(currentData.filename === 'F2.jpg', 'F2 opened while the merge on F1 was still out');
 await strokeOut; await sleep(MASK_WRITE_TIMEOUT_MS * 3); await settle();
 setConflictStatus = _realConflict;
 want(shown.some(m => /^Frame F1\.jpg: Reopen the frame to see what it holds/.test(m)),
-     "the stroke's refusal is shown, naming F1 (got: " + JSON.stringify(shown) + ')');
+     "the merge's refusal is shown, naming F1 (got: " + JSON.stringify(shown) + ')');
 want(currentData.filename === 'F2.jpg', 'and F2 stays open');
 const onSameFrame = {ok: false, binding: 'frame', error: STALE_TEXT};
 want(bindingRefused(onSameFrame, 'F2.jpg') === true && statusEl().textContent === STALE_TEXT,
