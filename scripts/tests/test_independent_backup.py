@@ -40,7 +40,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -144,7 +143,18 @@ def fixture():
         # A training project holds no annotation records: never discovered.
         write(inprocess / 'run_TRAIN_LO' / 'project.json', '{}')
         write(inprocess / 'run_TRAIN_LO' / 'step6_trainModel' / 'best.pt', 'weights')
-        make_project(drive / 'archive', 'run_OLD_AT', 'PA', [('h1', True, 1, 0)], outside)
+        old = make_project(drive / 'archive', 'run_OLD_AT', 'PA', [('h1', True, 1, 0)], outside)
+        # Shelving moved the project, so its image links name the old place and are broken.
+        old_exp = old / 'step4test_combinedAnnotate'
+        gone = inprocess / 'run_OLD_AT' / 'step4test_combinedAnnotate' / 'routed_input' / 'raw'
+        (old_exp / 'all_images' / 'h1.jpeg').unlink()
+        os.symlink(str(gone / 'h1.jpeg'), old_exp / 'all_images' / 'h1.jpeg')
+        # One frame whose image only another project holds (as in run_26-07-03_LO_test_3july).
+        seg = json.loads((old_exp / 'segmentations' / 'segmentations.json').read_text())
+        seg['f1.jpeg'] = {'image_path': 'raw/f1.jpeg', 'exported': True, 'reviewed': True,
+                          'masks': [{'id': 'x', 'species': 'PA', 'status': 'accepted'}]}
+        (old_exp / 'segmentations' / 'segmentations.json').write_text(json.dumps(seg))
+        os.symlink(str(gone / 'f1.jpeg'), old_exp / 'all_images' / 'f1.jpeg')
         write(drive / 'archive' / 'run_EMPTY' / 'project.json', '{}')
         write(inprocess / '_standalone' / 'session1' / 'segmentations.json', '{}')
         make_project(drive / 'hopper' / 'projects', 'april1', 'PA', [('k1', True, 1, 0)], outside)
@@ -296,9 +306,11 @@ def test_discovery_follows_the_code_places():
               'the shared stores are copied and trained weights are not')
         check(names['inprocess/run_A_AT'].images and not names['archive/run_OLD_AT'].images
               and not names['former/projects/april1'].images,
-              'by default image copies come from live projects only; archived and former projects give their records')
+              'with --images live, archived and former projects give their records only')
         roots_all, _ = B.discover(places, images=B.IMAGES_ALL)
         check(all(r.images for r in roots_all if r.kind != B.KIND_SHARED), '--images all takes every image copy')
+        check(B.build_parser().parse_args(['backup']).images == B.IMAGES_ALL,
+              'the default takes every image copy, archived projects included')
         missing = B.Places(projects_dir=inprocess, archive_dir=tmp / 'nope', standalone_dir=tmp / 'nope2',
                            former_dirs=[tmp / 'nope3'])
         roots_m, notes_m = B.discover(missing, images=B.IMAGES_LIVE)
@@ -319,8 +331,21 @@ def test_default_backup_takes_every_discovered_project():
         bk = only_backup(target)
         check((bk / 'archive' / 'run_OLD_AT' / 'step4test_combinedAnnotate' / 'segmentations' / 'segmentations.json').is_file(),
               'an archived project is in the backup')
-        check(not (bk / 'archive' / 'run_OLD_AT' / 'step4test_combinedAnnotate' / 'routed_input' / 'raw').exists(),
-              'its image copies are left out by default')
+        aexp = bk / 'archive' / 'run_OLD_AT' / 'step4test_combinedAnnotate'
+        check((aexp / 'routed_input' / 'raw' / 'h1.jpeg').is_file(), 'its image copies come by default')
+        h1 = aexp / 'all_images' / 'h1.jpeg'
+        check(h1.is_symlink() and os.path.realpath(h1) == str(aexp / 'routed_input' / 'raw' / 'h1.jpeg'),
+              'a broken link to its old place is linked to the project\'s own copy of the image')
+        f1 = aexp / 'all_images' / 'f1.jpeg'
+        check(f1.is_symlink() and os.path.realpath(f1) == str(
+            bk / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate' / 'routed_input' / 'raw' / 'f1.jpeg'),
+              'a broken link whose image only another project holds is linked to that copy')
+        rows = (bk / 'LINKS.tsv').read_text()
+        check(B.LINK_RELINKED in rows, 'LINKS.tsv records the relinking with the old link text')
+        meta = json.loads((bk / 'BACKUP.json').read_text())
+        oc = meta['counts']['archive/run_OLD_AT']
+        check(oc['accepted_frames'] == 2 and oc['accepted_frames_with_image'] == 2,
+              f'every accepted frame of the archived project has its image in the backup ({oc})')
         check((bk / 'former' / 'projects' / 'april1' / 'project.json').is_file(), 'a former-place project is in the backup')
         check(not (bk / 'inprocess' / '_models').exists() and not (bk / 'inprocess' / 'run_TRAIN_LO').exists(),
               'trained weights and training projects are not copied')
@@ -402,8 +427,8 @@ def test_end_to_end_backup_verify_restore():
         after = {p: p.stat().st_mtime_ns for p in inprocess.rglob('*') if not p.is_symlink()}
         check(before == after, 'no live file or folder changed during the backup')
         meta = json.loads((bk / 'BACKUP.json').read_text())
-        check(meta['counts']['run_A_AT']['accepted_outlines_on_exported'] == 2, 'BACKUP.json carries the counts')
-        check(meta['source_device'] != meta['target_device'], 'BACKUP.json records two different devices')
+        check(meta['counts']['inprocess/run_A_AT']['accepted_outlines_on_exported'] == 2, 'BACKUP.json carries the counts')
+        check(meta['target_device'] not in meta['source_devices'], 'BACKUP.json records two different devices')
         code, text = run(['verify', str(bk)])
         check(code == B.EXIT_OK, f'verify passes on a fresh backup (exit {code}): {text[-200:]}')
         sums = subprocess.run(['sha256sum', '--quiet', '-c', 'SHA256SUMS'], cwd=bk, capture_output=True)
@@ -491,9 +516,10 @@ def test_hostile_file_names():
         names = ['new\nline.txt', 'tab\tname.txt', 'back\\slash.txt', '<b>x</b>&.txt', '-dash.txt']
         for n in names:
             write(exp / n, f'content of {n!r}')
-        bad = os.fsencode(str(exp)) + b'/bad\xffname.txt'
-        with open(bad, 'wb') as fh:
-            fh.write(b'not utf-8 name')
+        bad = str(exp) + '/' + os.fsdecode(b'bad\xffname.txt')  # the text form os.walk gives such a name
+        fd = os.open(bad, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        os.write(fd, b'not utf-8 name')
+        os.close(fd)
         code, text = run(backup_args(inprocess, target, tmp, '--run'))
         check(code == B.EXIT_OK, f'hostile names are copied (exit {code}): {text[-300:]}')
         bk = only_backup(target)
@@ -599,6 +625,26 @@ def test_locked_sqlite_refused():
             make_writable(p)
 
 
+def test_empty_and_unreadable_files():
+    with fixture() as (tmp, inprocess, target):
+        exp = inprocess / 'run_A_AT' / 'step4test_combinedAnnotate'
+        write(exp / 'empty.txt', '')
+        locked = write(exp / 'no_read.txt', 'secret')
+        os.chmod(locked, 0)
+        try:
+            code, text = run(backup_args(inprocess, target, tmp, '--run'))
+        finally:
+            os.chmod(locked, 0o644)
+        check(code == B.EXIT_FINDINGS and 'no_read.txt' in text, f'an unreadable file is a finding by name (exit {code})')
+        bk = only_backup(target)
+        bexp = bk / 'inprocess' / 'run_A_AT' / 'step4test_combinedAnnotate'
+        check((bexp / 'empty.txt').is_file() and (bexp / 'empty.txt').stat().st_size == 0, 'an empty file is copied')
+        check(not (bexp / 'no_read.txt').exists(), 'the unreadable file leaves no half copy')
+        code, _ = run(['verify', str(bk)])
+        check(code == B.EXIT_OK, 'the backup verifies')
+        make_writable(bk)
+
+
 def test_concurrent_run_refused():
     with fixture() as (tmp, inprocess, target):
         target.mkdir(parents=True, exist_ok=True)
@@ -606,7 +652,7 @@ def test_concurrent_run_refused():
         with open(target / B.LOCK_NAME, 'w') as fh:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             code, text = run(backup_args(inprocess, target, tmp, '--run'))
-        check(code == B.EXIT_REFUSED and 'another' in text, f'a second run at the same time is refused (exit {code})')
+        check(code == B.EXIT_REFUSED and 'another' in text.lower(), f'a second run at the same time is refused (exit {code})')
 
 
 def main():
