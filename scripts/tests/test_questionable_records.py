@@ -699,6 +699,73 @@ def test_a_release_is_never_written_where_vega_reads_projects_or_sets():
           "and holds what the named folder holds")
 
 
+def _withdraw(export_dir, left_out):
+    """Publish a new generation from which an export withdrew left_out
+    ({image: reason}) with the exporter's own function, its manifest rows
+    marked left out as the annotator writes them."""
+    import _export_release as R
+    EYM = _qr().EY
+    with R.ExportAttempt(export_dir) as att:
+        g = att.gen_dir
+        n = EYM._withdraw_earlier_exports(left_out, os.path.join(g, 'all_images'), os.path.join(g, 'all_labels'),
+                                          export_dir, out_dir=g)
+        path = os.path.join(g, 'export_manifest.csv')
+        with open(path, newline='') as fh:
+            rows = list(csv.DictReader(fh))
+        for r in rows:
+            if r['image_file'] in left_out:
+                r.update({'label_file': '', 'image_file': '', 'outcome': 'left_out_' + left_out[r['image_file']]})
+        os.unlink(path)
+        with open(path, 'w', newline='') as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        att.publish()
+    return n
+
+
+def test_a_frame_an_export_takes_out_stays_listed_and_its_decision_applies():
+    """The order of the two steps: a frame an export takes out of the release
+    with an open question stays on the list, with the reason, under a key that
+    holds across lists; kept, the release carries its last released label
+    file; excluded, the release records why."""
+    Q = _qr()
+    import _export_release as R
+    root, proj = stand_in('a06_left_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    check(_withdraw(src, {'D1.jpg': 'pending', 'N1.jpg': 'unanswered'}) == 2, "the export withdrew two frames")
+    check(not {'D1.jpg', 'N1.jpg'} & set(R.read_release(os.path.join(src, '_export', 'current'))['images']),
+          "the project's release no longer holds them")
+    rows = listed(root)
+    left = {r['image']: r for r in by(rows, 'left_release')}
+    check(sorted(left) == ['D1.jpg', 'N1.jpg'], f"both frames stay on the list: {sorted(left)}")
+    d1 = left['D1.jpg']
+    check('_superseded' in d1['evidence'] and 'left the release' in d1['evidence'] and d1['reason']
+          and d1['choices'] == 'keep, exclude' and d1['proposed'] == 'proposed: exclude',
+          f"its record says where its last label file is and why: {d1}")
+    check(not [r for r in rows if r['image'] in ('D1.jpg', 'N1.jpg') and r['kind'] != 'left_release'],
+          "no other record names a frame the release no longer holds")
+    again = listed(root)
+    check({r['content_key'] for r in by(again, 'left_release')} == {r['content_key'] for r in left.values()},
+          "the records keep their keys from one list to the next")
+    d = tmpdir('a06_left_out_')
+    decided = decide_to_build(rows, {('left_release', 'D1.jpg', ''): 'keep'})
+    first = _write(decided, d)
+    carried = Q.carry_decisions(again, Q.read_decisions(first))
+    check(all(r['decision'] for r in carried), "a decision made on the list applies to the next list by its key")
+    path = _write(carried, d, 'carried.csv')
+    out = os.path.join(d, 'release')
+    Q.apply_decisions(path, src, out)
+    rel = R.read_release(out)
+    with open(os.path.join(out, 'all_labels', 'D1.txt')) as fh:
+        check('D1.jpg' in rel['images'] and fh.read() == PA + '\n',
+              "kept, D1 is carried with its last released label file")
+    check(os.path.realpath(os.path.join(out, 'all_images', 'D1.jpg')) == os.path.join(proj, 'pictures', 'D1.jpg'),
+          "and its picture")
+    check('N1.jpg' not in rel['images'] and 'left_release' in rel.get('excluded', {}).get('N1.jpg', ''),
+          f"excluded, N1 is recorded with its reason: {rel.get('excluded', {}).get('N1.jpg')}")
+
+
 def test_apply_refuses_hostile_files_and_an_output_inside_the_project():
     root, proj = stand_in('a06_hostile_')
     src = os.path.join(proj, 'step4test_combinedAnnotate')
