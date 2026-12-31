@@ -128,7 +128,7 @@ def _write_json(path, doc):
 def _make_project(tmp, *, project_id="current123", target_species="PA, SS"):
     """Mirrors the other pipeline_orchestrator tests' fixture shape: every
     chain step dir under tmp, plus a project.json so screening.py's own
-    identity lookup (used by _write_prior_screening_input /
+    identity lookup (used by _prior_screening_input_bytes /
     _write_prior_screening_for_launch) resolves this project correctly."""
     project_dir = tmp
     steps = {}

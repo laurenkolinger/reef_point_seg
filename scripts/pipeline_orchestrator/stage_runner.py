@@ -248,6 +248,15 @@ class StageRunner:
         self.log_threads = {}     # step -> Thread
         self.ports = {}           # step -> port (for Flask stages)
         self._lock = threading.Lock()
+        # The owner's acceptance hook: called with the runner key once the
+        # busy check and the GPU gate have passed, right before the spawn.
+        # It answers None to spawn, or a refusal dict to spawn nothing (the
+        # orchestrator writes a Start's settings here, see _accept_spawn).
+        self.before_spawn = None
+        # The owner's spawn hook: called with the runner key and the child's
+        # pid right after Popen returns, so the owner can mark the launch
+        # accepted the moment the process exists (see _spawned).
+        self.after_spawn = None
 
         # GPU right-of-way: which runner keys touch a graphics card, and at
         # what tier, read once from module.yaml's gpu.stages block (see
@@ -440,6 +449,49 @@ class StageRunner:
         if claim_id is not None:
             gpu_claim.release(claim_id=claim_id)
 
+    def _accept_spawn(self, step):
+        """Ask the owner's acceptance hook whether `step` may spawn now.
+
+        Called after every check this runner makes (busy, GPU right of way)
+        has passed and before Popen, so the owner can write what the launch
+        commits to (a Start's settings, a stage's prepared input) only once
+        nothing here can refuse it any more.
+
+        Parameters:
+            step: the runner key about to spawn.
+        Returns:
+            None to spawn; otherwise the hook's refusal dict (an "error"
+            message, optionally "http_status"), and nothing is spawned. A
+            hook that raises refuses with its message. On a refusal the GPU
+            answer stashed by _gpu_refusal is dropped, since no claim follows.
+        """
+        hook = self.before_spawn
+        if hook is None:
+            return None
+        try:
+            refusal = hook(step)
+        except Exception as exc:  # noqa: BLE001 - a hook failure refuses the spawn
+            refusal = {"error": f"Step {step} could not be prepared for launch: {exc}"}
+        if refusal is not None:
+            self._gpu_answers.pop(step, None)
+            self._gpu_apply_override.pop(step, None)
+        return refusal
+
+    def _spawned(self, step, pid):
+        """Tell the owner's spawn hook that `step`'s process now exists.
+
+        A hook that raises is reported on stderr and changes nothing: the
+        process already runs.
+        """
+        hook = self.after_spawn
+        if hook is None:
+            return
+        try:
+            hook(step, pid)
+        except Exception as exc:  # noqa: BLE001 - the process exists either way
+            print(f"[stage_runner] warning: the spawn hook for step {step} (pid {pid}) "
+                  f"raised: {exc}", file=sys.stderr)
+
     def _signal_handler(self, signum, frame):
         self.kill_all()
         sys.exit(0)
@@ -479,6 +531,9 @@ class StageRunner:
         gpu_refusal = self._gpu_refusal(step, cmd, env_extra)
         if gpu_refusal is not None:
             return gpu_refusal
+        refusal = self._accept_spawn(step)
+        if refusal is not None:
+            return refusal
 
         env = os.environ.copy()
         if env_extra:
@@ -496,6 +551,7 @@ class StageRunner:
             text=True,
             start_new_session=True,
         )
+        self._spawned(step, proc.pid)
         self._gpu_claim_after_spawn(step, proc.pid)
 
         with self._lock:
@@ -517,6 +573,9 @@ class StageRunner:
         gpu_refusal = None if cpu_route else self._gpu_refusal(step, cmd, env_extra)
         if gpu_refusal is not None:
             return gpu_refusal
+        refusal = self._accept_spawn(step)
+        if refusal is not None:
+            return refusal
 
         env = os.environ.copy()
         if env_extra:
@@ -539,6 +598,7 @@ class StageRunner:
             text=True,
             start_new_session=True,
         )
+        self._spawned(step, proc.pid)
         if not cpu_route:
             self._gpu_claim_after_spawn(step, proc.pid)
 

@@ -7,6 +7,7 @@ import re
 import sys
 import csv
 import io
+import base64
 import copy
 import contextlib
 import json
@@ -314,6 +315,9 @@ def _training_source_of(state):
 
 
 _project_change = threading.RLock()
+
+# The file Choose Images reads with --prior-screening, in its step folder.
+PRIOR_SCREENING_INPUT_NAME = "prior_screening_input.json"
 
 
 def _serialized(view):
@@ -807,7 +811,10 @@ def _build_detect_dataset(source_dir, dataset_dir, seed_name, *, valid_frac, tes
 
     Parameters:
         source_dir: the staged dataset (images/ beside labels/).
-        dataset_dir: where the split dataset goes, replaced whole.
+        dataset_dir: where the split dataset goes, replaced whole. Inside
+            a launch the split is built beside it and swapped in only when
+            the launch is accepted (_PendingLaunch.prepare_dataset), so a
+            refused Train leaves the earlier dataset exactly as it was.
         seed_name: the staged dataset's folder name; both callers (this
             window and the Bounding Boxes quick trainer) seed on it, so the
             same dataset splits the same way wherever it is trained.
@@ -820,8 +827,15 @@ def _build_detect_dataset(source_dir, dataset_dir, seed_name, *, valid_frac, tes
         staged split names a photo the dataset cannot train on (VEGA never
         re-draws a held-out photo in silence; _launch_step6 shows the reason).
     """
-    return _load_detect_dataset().build_detect_dataset(
+    builder = _load_detect_dataset()
+    pending = _pending_launch()
+    if pending is None:
+        return builder.build_detect_dataset(
+            source_dir, dataset_dir, seed_name, valid_frac=valid_frac, test_frac=test_frac)
+    staged, summary = builder.stage_detect_dataset(
         source_dir, dataset_dir, seed_name, valid_frac=valid_frac, test_frac=test_frac)
+    pending.prepare_dataset(builder, staged, os.path.abspath(dataset_dir))
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -5016,6 +5030,254 @@ def _undo_refused_launch(step, refusal, prior):
     _save_step_entry(step)
 
 
+# The launch this request thread is carrying, between its checks and the
+# spawn of its process (see _PendingLaunch). Thread-local, so a launch in one
+# request never holds back or accepts another thread's writes or spawns.
+_launch_local = threading.local()
+
+
+def _read_file_or_none(path):
+    """The bytes of path, or None when there is no such file."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _write_file_atomic(path, data):
+    """Write data (bytes) to path through a temporary file and one rename.
+
+    A reader never sees a half-written file, and a failed write leaves the
+    earlier file and no temporary file. Raises OSError when the write fails.
+    """
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class _PendingLaunch:
+    """One Start of a chain step, from its first check until its process spawns.
+
+    The launch is accepted at the one moment the stage runner is about to
+    spawn the step's process (StageRunner.before_spawn): by then the runner's
+    busy check and the GPU right-of-way gate have passed, and so has every
+    refusal the step's own _run_stepN makes before it calls the runner.
+    Until that moment nothing is written:
+      - every save of a step entry the launch makes through
+        _save_step_entry (its running stamp, a port, a stage's settings) is
+        held in memory and written at acceptance, or dropped on a refusal;
+      - every change a stage prepares on disk for its process is held
+        (add): a file (prepare_file), an output folder (prepare_folder), a
+        staged box dataset to swap in (prepare_dataset).
+    At acceptance the held actions run in order: the project.json write
+    first (it opens the rollback record, self.record), then the stage's own.
+    Each stage change is noted in the record before it is made
+    (pm.note_prepared_change), so a refusal after acceptance and a reopen
+    after a stop undo the same list (pm.undo_prepared_changes). A launch
+    refused before acceptance only discards what it staged. A launch whose
+    process started runs the follow-ups its actions left (settle_started),
+    such as retiring the dataset the swap replaced.
+    """
+
+    def __init__(self, step):
+        """step: the chain step key."""
+        self.step = str(step)
+        self.accepted = False
+        self.record = None
+        self.held_steps = []
+        self.prepared = []
+        self._actions = []
+        self._started = []
+
+    def hold(self, step):
+        """Hold back one save of step's entry; True when it is held, False to write it now."""
+        if self.accepted:
+            return False
+        key = str(step)
+        if key not in self.held_steps:
+            self.held_steps.append(key)
+        return True
+
+    def add(self, accept, discard=None):
+        """Hold accept() until acceptance (run it now when already accepted).
+
+        accept: makes the change, noting it first (note). discard: tidies
+        what was staged for it when the launch is refused before accept ran.
+        """
+        if self.accepted:
+            accept()
+        else:
+            self._actions.append((accept, discard))
+
+    def note(self, entry):
+        """Record one prepared change before it is made: in the rollback record, then here."""
+        if self.record:
+            pm.note_prepared_change(self.record, entry)
+        self.prepared.append(entry)
+
+    def prepare_file(self, path, data):
+        """Write data to path at acceptance, noting the earlier file's bytes (or its absence)."""
+        def write():
+            """Note what path holds now, then write data over it."""
+            previous = _read_file_or_none(path)
+            self.note({"kind": pm.PREPARED_FILE, "path": path,
+                       "previous": None if previous is None else base64.b64encode(previous).decode("ascii")})
+            _write_file_atomic(path, data)
+        self.add(write)
+
+    def prepare_folder(self, path):
+        """Make path, and its missing parents, at acceptance; undone by removing what was made."""
+        def make():
+            """Note the folders that are missing, then make them."""
+            self.note({"kind": pm.PREPARED_FOLDERS, "paths": _missing_folders(path)})
+            os.makedirs(path, exist_ok=True)
+        self.add(make)
+
+    def prepare_dataset(self, builder, staged, final):
+        """Swap a staged box dataset into final at acceptance.
+
+        builder: the loaded detect_dataset module. staged: the build folder
+        stage_detect_dataset returned. final: the dataset folder. Refused
+        before acceptance, the staged build is discarded; refused after, or
+        stopped, the earlier dataset is put back exactly; started, the
+        earlier dataset is retired the way a rebuild always retires it.
+        """
+        def swap():
+            """Note where everything goes, then put the build in place."""
+            aside = builder.aside_folder_for(final)
+            self.note({"kind": pm.PREPARED_DATASET, "final": final, "staged": staged,
+                       "aside": aside, "had_previous": os.path.isdir(final)})
+            old_dir = builder.swap_in_staged_dataset(staged, final, aside)
+            self._started.append(lambda: builder.retire_previous_dataset(old_dir, final))
+        self.add(swap, lambda: builder.discard_staged_dataset(staged))
+
+    def accept(self):
+        """Run every held action once, in order; raises what an action raises.
+
+        After a raise the launch counts as refused: nothing is spawned, and
+        settle_refused discards what was staged for the actions not yet run
+        and undoes the ones that ran.
+        """
+        if self.accepted:
+            return
+        while self._actions:
+            accept, _discard = self._actions[0]
+            accept()
+            self._actions.pop(0)
+        self.accepted = True
+
+    def settle_refused(self):
+        """A launch with no process: discard what was staged, undo what was prepared.
+
+        Returns one sentence per change that could not be put back (each is
+        also a note); the rest is still put back.
+        """
+        errors = []
+        for _accept, discard in self._actions:
+            if discard is None:
+                continue
+            try:
+                discard()
+            except OSError as exc:
+                errors.append(f"could not discard what it staged: {exc}")
+        self._actions, self._started = [], []
+        errors += pm.undo_prepared_changes(self.prepared)
+        self.prepared = []
+        for error in errors:
+            vic.note(f"[orch] step {self.step} refused, and it {error}")
+        return errors
+
+    def settle_started(self):
+        """A launch whose process started: run the follow-ups, each failure a note."""
+        follow_ups, self._started, self.prepared = self._started, [], []
+        for follow_up in follow_ups:
+            try:
+                follow_up()
+            except OSError as exc:
+                vic.note(f"[orch] after a launch: {exc}")
+
+
+def _pending_launch():
+    """The launch this thread is carrying, or None."""
+    return getattr(_launch_local, "pending", None)
+
+
+def _accept_pending_launch(step):
+    """StageRunner.before_spawn: accept this thread's launch right before its spawn.
+
+    step: the runner key about to spawn. A spawn of another key, or one with
+    no launch in progress, or one already accepted, is let through untouched.
+    Returns None to spawn, or a refusal dict when an acceptance action
+    failed (the settings or a prepared file could not be written).
+    """
+    pending = _pending_launch()
+    if pending is None or pending.accepted or pending.step != str(step):
+        return None
+    try:
+        pending.accept()
+    except Exception as exc:  # noqa: BLE001 - a failed acceptance refuses the spawn
+        vic.note(f"[orch] step {step} launch not accepted: {exc}")
+        return {"error": str(exc), "http_status": HTTP_CONFLICT}
+    return None
+
+
+def _mark_pending_launch_started(step, pid):
+    """StageRunner.after_spawn: mark this thread's Start accepted the moment its process exists.
+
+    The rollback record is renamed accepted at once (pm.accept_settings_change),
+    so a stop from here on never undoes the settings or the prepared changes
+    the running process uses. step: the runner key. pid: the child's pid.
+    """
+    pending = _pending_launch()
+    if pending is None or pending.step != str(step) or not pending.record:
+        return
+    if pending.record.endswith(pm.ROLLBACK_ACCEPTED_SUFFIX):
+        return
+    try:
+        pending.record = pm.accept_settings_change(pending.record) or ""
+    except OSError as exc:
+        vic.note(f"[orch] step {step} started (pid {pid}); its record could not be marked: {exc}")
+
+
+runner.before_spawn = _accept_pending_launch
+runner.after_spawn = _mark_pending_launch_started
+
+
+def _prepare_launch_file(path, data):
+    """Have data written to path once the current launch is accepted.
+
+    Outside a launch (a caller with no _PendingLaunch) it is written at once.
+    path: the file a stage reads at start. data: its bytes. Raises OSError
+    only when written at once and the write fails.
+    """
+    pending = _pending_launch()
+    if pending is None:
+        _write_file_atomic(path, data)
+    else:
+        pending.prepare_file(path, data)
+
+
+def _prepare_launch_folder(path):
+    """Have the folder path made once the current launch is accepted.
+
+    Outside a launch it is made at once. path: a stage's output folder.
+    """
+    pending = _pending_launch()
+    if pending is None:
+        os.makedirs(path, exist_ok=True)
+    else:
+        pending.prepare_folder(path)
+
+
 def _save_step_entry(step):
     """Write the open project's entry for one step to project.json, and nothing else.
 
@@ -5025,9 +5287,14 @@ def _save_step_entry(step):
     writing only this step keeps those changes, so a refused Start can put
     the file back byte for byte.
     A project with no project.json yet (made in memory) is saved whole.
+    During a Start, before its launch is accepted, the save is held instead
+    (_PendingLaunch.hold) and written at acceptance, or dropped on a refusal.
     step: the step key. Returns None. Raises OSError naming the file when
     the write fails.
     """
+    pending = _pending_launch()
+    if pending is not None and pending.hold(step):
+        return
     s = str(step)
     entry = copy.deepcopy(current_project["steps"][s])
 
@@ -5698,6 +5965,42 @@ def create_app():
             problem = _include_classes_problem(data["include_classes"])
             if problem:
                 return problem, HTTP_BAD_REQUEST
+        if step == 7:
+            problem = _evaluate_config_problem(data)
+            if problem:
+                return problem
+        return None
+
+    def _evaluate_config_problem(data):
+        """Why Evaluate settings must be refused when saved, or None.
+
+        A run pick is checked the way Evaluate checks it at the start
+        (_evaluate_pick), so a pick it would refuse is never stored beside the
+        project's own evaluation; an empty pick clears the selection and is
+        allowed. A typed image size must be one Evaluate accepts. A new pick
+        while Evaluate is still running is refused, because the saved pick
+        and the saved evaluation folder describe one evaluation, and the
+        running one has not written its folder yet.
+        Parameters: the requested Step 7 settings. Returns (message, HTTP
+        status) or None.
+        """
+        if "run_dir" in data:
+            raw = data["run_dir"]
+            if not isinstance(raw, str):
+                return "run_dir must be a folder path.", HTTP_BAD_REQUEST
+            raw = raw.strip()
+            saved = str(current_project["steps"]["7"]["config"].get("run_dir") or "").strip()
+            if raw and raw != saved and runner.is_running(7):
+                return (f"{step_ref(7)} is still running. Pick another run once it has "
+                        f"finished."), HTTP_CONFLICT
+            if raw:
+                _pick, reason = _evaluate_pick(raw)
+                if reason:
+                    return reason, HTTP_BAD_REQUEST
+        if "imgsz" in data:
+            _imgsz, reason = _parse_eval_imgsz(data["imgsz"])
+            if reason:
+                return reason, HTTP_BAD_REQUEST
         return None
 
     def _save_step_config(step, data, expected):
@@ -5897,22 +6200,52 @@ def create_app():
         """Press Start on a chain step, saving the panel's settings in the same request.
 
         Body: "_revision", the config_revision the page last read, and
-        optionally "config", the step's panel settings. With "config" the
-        press is one transaction, in this order:
-          1. Every check that needs no write runs on the requested settings
-             in memory: the settings checks a save makes, the composite
-             refusal, the step's lock, the annotation lock, the step folder
-             and whether the step's process is still alive. A refusal here
-             writes nothing.
-          2. A rollback record with the exact earlier project.json is written
-             beside it (pm.begin_settings_change), then the settings.
-          3. The step is checked and launched with them. When it is refused
-             or raises, and no process for this step started, project.json is
-             put back byte for byte and the in-memory project with it. When
-             the orchestrator stops inside this step, the next load of the
-             project puts the earlier file back from the record.
-          4. The record is removed.
-        Without "config" the step starts on the saved settings, as before.
+        optionally "config", the step's panel settings. Every press is one
+        transaction, and project.json is written only once the whole launch
+        has been checked, in this order:
+          1. With "config", the orchestrator's own checks run on the
+             requested settings in memory (_start_problem_in_memory): the
+             settings checks a save makes, the composite refusal, the step's
+             lock, the annotation lock, the step folder and whether the
+             step's process is alive. A press without "config" (the Coral
+             Intel driver sends these) goes straight to step 2.
+          2. The settings, if any, are applied to the in-memory project only,
+             and the step is launched on them (_launch_step) with every
+             project.json write held back (_PendingLaunch): its running
+             stamp, a port, a stage's own settings. Every check of the launch runs
+             here, still before any write: the annotation lock again, each
+             _run_stepN's own refusals (Train's task, source, classes and
+             weights; Evaluate's run; Inference's run and environment;
+             Choose Images' stage refusal), then the stage runner's busy
+             check and the GPU right-of-way gate. A refusal at any of them
+             restores memory and leaves project.json and the step folder
+             as they were: the file is never opened for writing.
+          3. Acceptance, right before the spawn (StageRunner.before_spawn):
+             a rollback record with the exact earlier project.json is written
+             beside it (pm.begin_settings_change), then the settings and the
+             held step entries in one atomic write, then what the stage
+             prepared for its process: Choose Images' prior screening file,
+             Evaluate's and Inference's output folder, Train's box dataset
+             built beside the old one and swapped in. A failure here spawns
+             nothing and answers 409; what it wrote is put back.
+          4. The process is spawned, the record is marked accepted at once
+             (StageRunner.after_spawn), and it is removed once the Start is
+             answered. Each change the stage prepared was noted in the
+             record before it was made, so a stop between acceptance and
+             the spawn is undone whole on the next load (settings, prepared
+             file, output folders, the box dataset swap).
+        The rollback stays for the checks only the spawn itself can make,
+        which come after the write because a started process must never run
+        on settings the project does not record: the spawn raising (missing
+        interpreter, unreadable working folder, no memory to fork), and an
+        orchestrator stopped between the write and the spawn. Then
+        project.json and what the stage prepared are put back exactly (the
+        earlier box dataset by rename, the same files);
+        after a stop, the next load of the project puts the earlier file
+        back from the record.
+        Without "config" the step starts on the saved settings, in the same
+        transaction: a refusal writes nothing, and is recorded only in the
+        answer and the log.
         Answers what the step answers, plus config_revision and name on
         success, and settings_saved on every refusal; 413 for a body over
         CONFIG_BODY_MAX_BYTES; 409 for a stale revision or a failed write;
@@ -5933,63 +6266,136 @@ def create_app():
         # bare Start may omit it (older API clients), but a stale one is refused.
         supplied = payload.get("_revision")
         if ("config" in payload or supplied) and supplied != _config_revision(current_project):
-            return jsonify(error="Project changed before launch. Reopen the intended project."), HTTP_CONFLICT
-        if "config" not in payload:
-            return _launch_step(step)
-        data = payload["config"]
-        try:
-            refusal = _start_problem_in_memory(step, data)
-        except Exception as exc:  # noqa: BLE001 - nothing is written yet; answer it
-            vic.note(f"[orch] step {step} checks raised {type(exc).__name__}: {exc}")
-            refusal = {"error": f"Step {step} could not be checked: {exc}"}, HTTP_SERVER_ERROR
-        if refusal is not None:
-            body, status = refusal
-            body["settings_saved"] = False
-            return jsonify(body), status
-        settings = {k: v for k, v in data.items() if k != "_revision"}
-        project_dir = current_project["project_dir"]
+            return jsonify(error="Project changed before launch. Reopen the intended project.",
+                           settings_saved=False), HTTP_CONFLICT
+        if str(step) not in current_project["steps"]:
+            return jsonify({"error": f"Invalid step {step}", "settings_saved": False}), HTTP_BAD_REQUEST
+        carries_settings = "config" in payload
+        settings = {}
+        if carries_settings:
+            data = payload["config"]
+            try:
+                refusal = _start_problem_in_memory(step, data)
+            except Exception as exc:  # noqa: BLE001 - nothing is written yet; answer it
+                vic.note(f"[orch] step {step} checks raised {type(exc).__name__}: {exc}")
+                refusal = {"error": f"Step {step} could not be checked: {exc}"}, HTTP_SERVER_ERROR
+            if refusal is not None:
+                body, status = refusal
+                body["settings_saved"] = False
+                return jsonify(body), status
+            settings = {k: v for k, v in data.items() if k != "_revision"}
         memory = copy.deepcopy(current_project)
-        made_folders = _missing_folders(current_project["steps"][str(step)]["dir"])
+        refused = {"step": step, "project_dir": current_project["project_dir"], "previous": None,
+                   "record": None, "made_folders": _missing_folders(current_project["steps"][str(step)]["dir"]),
+                   "written_name": None}
+        pending = _PendingLaunch(step)
+        pending.add(lambda: _commit_start(pending, settings, supplied, refused))
+        _launch_local.pending = pending
         try:
-            previous = pm.read_project_bytes(project_dir)
-            record = pm.begin_settings_change(project_dir, previous, str(step), settings)
-        except (OSError, ValueError, TypeError) as exc:
-            return jsonify(error=str(exc), settings_saved=False), HTTP_CONFLICT
-        refused = {"step": step, "project_dir": project_dir, "previous": previous,
-                   "record": record, "made_folders": made_folders, "written_name": None}
-        try:
-            _save_step_config(step, settings, supplied)
-        except (OSError, ValueError, TypeError) as exc:
-            _restore_memory(memory)
-            return _settle_refused_start(refused, {"error": str(exc)}, HTTP_CONFLICT)
-        refused["written_name"] = current_project.get("name", "")
-        try:
-            response = app.make_response(_launch_step(step))
-        except Exception as exc:  # noqa: BLE001 - any launch error is answered and put back
-            vic.note(f"[orch] step {step} launch raised {type(exc).__name__}: {exc}")
-            response = app.make_response((jsonify(error=f"Step {step} could not start: {exc}"),
-                                          HTTP_SERVER_ERROR))
-        if response.status_code < 300:
-            _settle_accepted_start(record)
+            if carries_settings:
+                current_project["steps"][str(step)]["config"].update(settings)
+                pm.refresh_auto_name(current_project)
+            try:
+                response = app.make_response(_launch_step(step))
+            except Exception as exc:  # noqa: BLE001 - any launch error is answered and put back
+                vic.note(f"[orch] step {step} launch raised {type(exc).__name__}: {exc}")
+                response = app.make_response((jsonify(error=f"Step {step} could not start: {exc}"),
+                                              HTTP_SERVER_ERROR))
+            started = runner.is_running(step)
+            if response.status_code < 300 or started:
+                return _settle_started_start(pending, refused, response, started)
             body = response.get_json(silent=True)
-            if not isinstance(body, dict):
-                return response
+            body = body if isinstance(body, dict) else {"error": f"Step {step} answered {response.status_code}."}
+            _restore_memory(memory)
+            undo_errors = pending.settle_refused()
+            if refused["record"] is None:
+                # Refused before acceptance: project.json was never written.
+                _remove_made_folders(refused["made_folders"])
+                body["settings_saved"] = False
+                return jsonify(body), response.status_code
+            return _settle_refused_start(refused, body, response.status_code, undo_errors)
+        finally:
+            _launch_local.pending = None
+
+    def _commit_start(pending, settings, supplied, refused):
+        """Acceptance of a Start: write project.json, once, right before the spawn.
+
+        Writes the rollback record, then the step's entry (its new settings,
+        if the Start carried any, and what the launch stamped on it) and every
+        other entry the launch held, in one atomic write. When the page sent a
+        revision, a file another window moved on from it is refused.
+        Parameters: the _PendingLaunch, the requested settings ({} for a
+        Start with none), the revision the page sent (or None), and the
+        refused dict, which receives the earlier bytes, the record and the
+        name written. Returns None. Raises OSError, ValueError or TypeError
+        when the record or the write fails; when project.json is then still
+        the earlier file, the record is removed and refused["record"] is None
+        again.
+        """
+        project_dir = refused["project_dir"]
+        entries = {key: copy.deepcopy(current_project["steps"][key])
+                   for key in [pending.step, *pending.held_steps]}
+        written = entries[pending.step]
+        refused["previous"] = pm.read_project_bytes(project_dir)
+        refused["record"] = pending.record = pm.begin_settings_change(
+            project_dir, refused["previous"], pending.step,
+            {**settings, **(written.get("config") or {})}, entry=written)
+
+        def put_entries(disk):
+            """Write the accepted entries over a file still on the page's revision."""
+            if supplied is not None and _config_revision(disk) != supplied:
+                raise ValueError("Another window changed the project. Reopen it before saving.")
+            for key, entry in entries.items():
+                disk.setdefault("steps", {})[key] = entry
+            pm.refresh_auto_name(disk)
+        try:
+            saved = pm.update_project_file(project_dir, put_entries)
+        except BaseException:
+            if _read_file_or_none(pm.project_file_path(project_dir)) == refused["previous"]:
+                try:
+                    pm.end_settings_change(refused["record"])
+                    refused["record"] = pending.record = None
+                except OSError as exc:
+                    vic.note(f"[orch] refused Start: {exc}")
+            raise
+        current_project["name"] = saved.get("name", "")
+        current_project["updated_at"] = saved["updated_at"]
+        refused["written_name"] = current_project["name"]
+
+    def _settle_started_start(pending, refused, response, started):
+        """Answer a Start whose step was accepted, or whose process is running.
+
+        A launch the runner never asked to accept (a stage helper stubbed in
+        a test, a process registered without the runner) is accepted here,
+        after the fact, so the settings the process runs with are saved.
+        Parameters: the _PendingLaunch, the refused dict, the launch's Flask
+        response and whether the step's process is running. Returns the
+        answer: the step's own, plus config_revision and name on success,
+        or settings_saved true on an error after the process started.
+        """
+        step = refused["step"]
+        if not pending.accepted:
+            try:
+                pending.accept()
+            except Exception as exc:  # noqa: BLE001 - the process already runs; say so
+                vic.note(f"[orch] step {step} started, and its settings could not be saved: {exc}")
+        pending.settle_started()
+        if pending.record is not None:
+            _settle_accepted_start(pending.record)
+        body = response.get_json(silent=True)
+        if not isinstance(body, dict):
+            return response
+        if response.status_code < 300:
             body.update(config_revision=_config_revision(current_project),
                         name=current_project.get("name", ""))
             return jsonify(body), response.status_code
-        body = response.get_json(silent=True)
-        body = body if isinstance(body, dict) else {"error": f"Step {step} answered {response.status_code}."}
-        if runner.is_running(step):
-            # The step's process started in this request (the in-memory
-            # checks refused a live one before any write) and the error came
-            # after: keep the settings it runs with, the record of what it ran on.
-            _settle_accepted_start(record)
-            vic.note(f"[orch] step {step} answered {response.status_code} after its process "
-                     f"started; its settings stay saved.")
-            body["settings_saved"] = True
-            return jsonify(body), response.status_code
-        _restore_memory(memory)
-        return _settle_refused_start(refused, body, response.status_code)
+        # The step's process started in this request (the in-memory checks
+        # refused a live one) and the error came after: keep the settings it
+        # runs with, the record of what it ran on.
+        vic.note(f"[orch] step {step} answered {response.status_code} after its process "
+                 f"started; its settings stay saved.")
+        body["settings_saved"] = pending.record is not None or pending.accepted
+        return jsonify(body), response.status_code
 
     def _start_problem_in_memory(step, data):
         """Every reason to refuse a Start with settings that needs no write.
@@ -6019,25 +6425,33 @@ def create_app():
     def _settle_accepted_start(record):
         """Mark an accepted Start's rollback record accepted, then remove it.
 
-        A failure of either is a note: an accepted record left behind is
-        removed on the next load without undoing anything, and one that
-        could not even be marked is remembered by this process.
+        A record the spawn already marked (_mark_pending_launch_started) is
+        only removed; "" (removed already) is a no-op. A failure of either is
+        a note: an accepted record left behind is removed on the next load
+        without undoing anything, and one that could not even be marked is
+        remembered by this process.
         """
         try:
+            if not record or record.endswith(pm.ROLLBACK_ACCEPTED_SUFFIX):
+                pm.end_settings_change(record)
+                return
             pm.end_settings_change(pm.accept_settings_change(record))
         except OSError as exc:
             vic.note(f"[orch] accepted Start: {exc}")
 
-    def _settle_refused_start(refused, body, status):
-        """Put project.json back after a refused Start and answer the refusal.
+    def _settle_refused_start(refused, body, status, undo_errors=()):
+        """Put project.json back after a Start refused after acceptance, and answer it.
 
+        Reached only when acceptance wrote the settings and the spawn then
+        failed, or acceptance itself failed partway (see step_run).
         refused: the step, project folder, earlier bytes, rollback record,
         the step folders this Start would make, and the name the Start wrote
-        (None when it wrote nothing). body and status: the refusal. Memory has
-        already been restored. Step folders the Start made are removed with
-        what the refused stage prepared in them. The record is removed once the file is back; when the file
-        cannot be put back, the record stays, so the next load puts it back,
-        and the answer says so.
+        (None when it wrote none). body and status: the refusal. Memory and
+        the stage's prepared files have already been put back. Step folders
+        the Start made are removed. The record is removed once the file is
+        back; when the file, or a prepared change (undo_errors), cannot be
+        put back, the record stays, so the next load puts it back, and the
+        answer says so.
         """
         step = refused["step"]
         _remove_made_folders(refused["made_folders"])
@@ -6050,6 +6464,13 @@ def create_app():
                              f"put back yet ({exc}); they are put back when the project is next opened.")
             body["settings_saved"] = True
             return jsonify(body), status
+        if undo_errors:
+            pm.release_settings_change(refused["record"])
+            body["error"] = (f"{body.get('error', 'Start refused.')} What it prepared could not all be "
+                             f"put back yet ({'; '.join(undo_errors)}); it is put back when the project "
+                             f"is next opened.")
+            body["settings_saved"] = False
+            return jsonify(body), status
         try:
             pm.end_settings_change(refused["record"])
         except OSError as exc:
@@ -6058,8 +6479,10 @@ def create_app():
         return jsonify(body), status
 
     def _launch_step(step):
-        """Check and launch one chain step on the open project's saved settings.
+        """Check and launch one chain step on the open project's settings in memory.
 
+        Runs inside step_run's _PendingLaunch, so every project.json save it
+        makes and every change a stage prepares on disk waits for acceptance.
         Parameters: the integer step. Returns the Flask answer: the step's
         launch result, or the refusal that stopped it.
         """
@@ -6224,40 +6647,33 @@ def create_app():
             return 1.0, True
         return v, False
 
-    def _write_prior_screening_input(step_dir):
-        """Write <step_dir>/prior_screening_input.json ({stem: [labels]}),
-        from the coverage matrix, for Step 3's --prior-screening flag: which
-        labels are already screened, in another project, for a frame this
-        project might select (2026-09-27 VEGA annotator tidy-up plan).
-        Excludes the open project by both id and directory (see
-        _reefreview.screening.screened_by_stem).
+    def _prior_screening_input_bytes():
+        """The bytes of Step 3's prior_screening_input.json, built in memory, or None.
+
+        The file is {stem: [labels]} from the coverage matrix, for Step 3's
+        --prior-screening flag: which labels are already screened, in
+        another project, for a frame this project might select (2026-09-27
+        VEGA annotator tidy-up plan). Excludes the open project by both id
+        and directory (see _reefreview.screening.screened_by_stem).
 
         Never raises: a matrix read problem, or having no project open at
-        all, is logged via vic.note and answered with "", which
+        all, is logged via vic.note and answered with None, which
         _run_step3 reads as "skip the flag, run exactly as before this
-        feature existed."
-
-        Parameters:
-            step_dir: Step 3's output directory (already created by the
-                caller); the file is written directly under it.
-        Returns:
-            str: the path written, or "" on any failure.
+        feature existed." Nothing is written here; _run_step3 hands the
+        bytes to the launch, which writes them only once it is accepted.
         """
         if current_project is None:
-            return ""
+            return None
         try:
             mapping = _screening.screened_by_stem(
                 _inprocess_root(),
                 exclude_project_id=current_project.get("id", ""),
                 exclude_project_dir=current_project.get("project_dir", ""),
             )
-            path = os.path.join(step_dir, "prior_screening_input.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(mapping, fh, indent=2)
-            return path
+            return json.dumps(mapping, indent=2).encode("utf-8")
         except Exception as e:
-            vic.note(f"[orch] failed to write prior_screening_input.json for step 3: {e}")
-            return ""
+            vic.note(f"[orch] failed to build {PRIOR_SCREENING_INPUT_NAME} for step 3: {e}")
+            return None
 
     def _run_step3(step, cfg, step_dir):
         py = PYTHON_PATHS.get(3, "python3")
@@ -6299,11 +6715,16 @@ def create_app():
         cmd += ["--max-site-frac", str(max_site_frac)]
 
         # No-re-screening gate (2026-09-27 VEGA annotator tidy-up plan): a
-        # write failure is already logged inside the helper and answered
-        # with "", so a matrix problem here degrades to "run Step 3 exactly
-        # as it ran before this feature existed" rather than blocking it.
-        prior_screening_path = _write_prior_screening_input(step_dir)
-        if prior_screening_path:
+        # matrix problem is already logged inside the helper and answered
+        # with None, so it degrades to "run Step 3 exactly as it ran before
+        # this feature existed" rather than blocking it. The file is written
+        # only once the launch is accepted, right before the spawn, so a
+        # refused Start leaves it absent or byte for byte as it was; a write
+        # that fails then refuses the launch with nothing spawned.
+        prior_screening = _prior_screening_input_bytes()
+        if prior_screening is not None:
+            prior_screening_path = os.path.join(step_dir, PRIOR_SCREENING_INPUT_NAME)
+            _prepare_launch_file(prior_screening_path, prior_screening)
             cmd += ["--prior-screening", prior_screening_path]
 
         # The project's own species recode (step 2 remap_log.json), so the
@@ -7730,6 +8151,85 @@ def create_app():
                                    "counts": split_summary.get("counts")}
         return result
 
+    def _evaluate_pick(raw_run_dir):
+        """Check the run picked for Evaluate, and find everything a launch on it needs.
+
+        The same checks run when the pick is saved (_step_config_problem)
+        and when Evaluate starts (_run_step7), so a pick Evaluate would
+        refuse is never stored.
+        Parameters: the run folder as sent, stripped.
+        Returns (pick, "") with pick holding owned, run_dir, run_name,
+        dataset_dir and rounds_dir; or (None, reason) when the pick cannot be
+        evaluated.
+
+        A run of the open project is scored on the project's own dataset,
+        and its ledger row goes to the project's rounds.csv. A run that
+        belongs to someone else (a model lab under inprocess/_models/, or
+        another project) is scored on its own dataset, and its ledger row
+        goes to its own rounds.csv.
+        """
+        step6_dir = current_project["steps"].get("6", {}).get("dir", "")
+        pick_a_run = ("Select a training run to evaluate. Expected a path like "
+                      f"{step6_dir}/runs/<run_name>/")
+        if not raw_run_dir:
+            return None, pick_a_run
+        # Whose run is this? A run under the open project's own runs/ folder
+        # keeps every path it has always had; anything else is foreign.
+        # Containment is decided on real paths, the way labruns._contained
+        # does it, so neither a '..' segment nor a symlink can pass a foreign
+        # run off as one of this project's. A project with no step 6 folder
+        # (nothing loaded yet) owns nothing.
+        project_runs_dir = os.path.join(step6_dir, "runs") if step6_dir else ""
+        owned = bool(project_runs_dir) and _contained(
+            os.path.realpath(raw_run_dir), os.path.realpath(project_runs_dir))
+        if owned:
+            # The project's own run: a run folder that exists but has no
+            # weights yet is still refused by the evaluator with its own
+            # wording rather than here.
+            if not os.path.isdir(raw_run_dir):
+                return None, pick_a_run
+            run_dir = raw_run_dir
+        else:
+            # Someone else's run. validate_run_dir resolves the path, refuses
+            # anything outside the module's inprocess folder, and requires
+            # weights/best.pt, so a typed path can neither escape the module
+            # nor name a folder that is not a finished run.
+            run_dir, reason = _labruns.validate_run_dir(raw_run_dir, root=_inprocess_root())
+            if reason:
+                return None, reason
+            # An evaluation writes a ledger row beside the run it scored, so
+            # the run's own folder must really sit inside the module. A link
+            # from outside the module that points into a lab would put that
+            # row outside the module, so it is refused rather than followed.
+            ledger_dir = _labruns.rounds_dir_for_run(run_dir)
+            if not _contained(os.path.realpath(ledger_dir), os.path.realpath(_inprocess_root())):
+                return None, (
+                    f"The run folder is reached through a link from outside "
+                    f"{_inprocess_root()}, so VEGA cannot write its evaluation "
+                    f"ledger row beside it. Pick the run where it really sits, "
+                    f"under that folder.")
+        run_name = os.path.basename(run_dir.rstrip("/"))
+        if owned:
+            # Whatever the split step wrote for this project.
+            dataset_dir = os.path.join(step6_dir, "dataset")
+            if not os.path.isdir(dataset_dir):
+                return None, f"No dataset at {dataset_dir}. Has {step_ref(6)} run?"
+            rounds_dir = step6_dir
+        else:
+            # The dataset beside the run's own runs/ parent: a lab's dataset/
+            # for a lab run, that project's dataset/ for another project's.
+            dataset_dir = _labruns.dataset_for_run(run_dir)
+            if not dataset_dir:
+                return None, (
+                    f"The run '{run_name}' is not part of the open project and its own "
+                    f"dataset folder is missing: VEGA expected "
+                    f"{os.path.join(_labruns.rounds_dir_for_run(run_dir), 'dataset')} "
+                    f"with a data.yaml inside it. A run is scored only on the dataset "
+                    f"it was trained on.")
+            rounds_dir = _labruns.rounds_dir_for_run(run_dir)
+        return {"owned": owned, "run_dir": run_dir, "run_name": run_name,
+                "dataset_dir": dataset_dir, "rounds_dir": rounds_dir}, ""
+
     def _run_step7(step, cfg, step_dir):
         """Run ultralytics val on a trained run + emit metrics JSON + PDF report.
 
@@ -7756,22 +8256,17 @@ def create_app():
         """
         step6_dir = current_project["steps"].get("6", {}).get("dir", "")
         raw_run_dir = (cfg.get("run_dir") or "").strip()
-        pick_a_run = ("Select a training run to evaluate. Expected a path like "
-                      f"{step6_dir}/runs/<run_name>/")
 
         def _refuse(message, http_status=HTTP_BAD_REQUEST):
-            """Refuse this launch and forget the run that was picked.
+            """Refuse this launch and forget, in memory, the run that was picked.
 
-            The client saves the pick into steps.7.config.run_dir (PUT
-            /api/project/config/7) before this route sees it. Nothing was
-            launched, so steps.7.outputs still describes this project's own
-            last evaluation, and a refused pick left beside it would be
-            paired with that folder by _resolve_evaluation on the next report
-            card, PDF download or PDF copy asked without a run_dir, which is
-            what the panel asks after a page reload: this project's numbers
-            would be served under a run that was never scored. Forgetting the
-            pick restores the pair, because the fallback reads the run back
-            out of the evaluation folder's own eval_<run name> leaf.
+            The save is held with every other one of the Start and dropped
+            with the refusal (_PendingLaunch), so project.json keeps the pick
+            it had before the press. A pick Evaluate refuses can never have
+            been stored by a save either: _evaluate_config_problem refuses it
+            there, with the same checks (_evaluate_pick). steps.7.outputs
+            still describes this project's own last evaluation, and
+            _resolve_evaluation names the run from that folder.
 
             Parameters:
                 message: what the reader is told.
@@ -7783,90 +8278,28 @@ def create_app():
             _save_step_entry("7")
             return {"error": message, "http_status": http_status}
 
-        if not raw_run_dir:
-            return _refuse(pick_a_run)
-
-        # Whose run is this? A run under the open project's own runs/ folder
-        # keeps every path it has always had; anything else is foreign.
-        # Containment is decided on real paths, the way labruns._contained
-        # does it, so neither a '..' segment nor a symlink can pass a foreign
-        # run off as one of this project's. A project with no step 6 folder
-        # (nothing loaded yet) owns nothing.
-        project_runs_dir = os.path.join(step6_dir, "runs") if step6_dir else ""
-        owned = bool(project_runs_dir) and _contained(
-            os.path.realpath(raw_run_dir), os.path.realpath(project_runs_dir))
+        pick, reason = _evaluate_pick(raw_run_dir)
+        if reason:
+            return _refuse(reason)
+        owned, run_dir, run_name = pick["owned"], pick["run_dir"], pick["run_name"]
+        dataset_dir, rounds_dir = pick["dataset_dir"], pick["rounds_dir"]
 
         if not owned:
-            # The client writes the picked run into this project's Step 7
-            # config (PUT /api/project/config/7) before this route sees it, so
-            # a run that is not this project's is sitting there right now. It
-            # cannot stay. steps.7.outputs still points at this project's own
-            # last evaluation, and _resolve_evaluation pairs that folder with
-            # steps.7.config.run_dir every time the report card, the PDF
-            # download or the PDF copy is asked without a run_dir, which is
-            # what the panel asks after a page reload. Paired with a foreign
-            # name, this project's own numbers would be served under another
-            # run's name. Forgetting the selection restores the pair: the
+            # A save (PUT /api/project/config/7, the Coral Intel driver's
+            # way) may have put the picked run into this project's Step 7
+            # config before this route sees it. A run that is not this
+            # project's cannot stay there. steps.7.outputs still points at
+            # this project's own last evaluation, and _resolve_evaluation
+            # pairs that folder with steps.7.config.run_dir every time the
+            # report card, the PDF download or the PDF copy is asked without
+            # a run_dir. Forgetting the selection keeps the pair: the
             # fallback reads the run back out of the evaluation folder's own
             # eval_<run name> leaf. Nothing the operator can see is lost,
-            # because the runs card re-selects a foreign run on every Evaluate
-            # press, and the run list the panel rebuilds on a reload holds
-            # this project's own runs only. A foreign pick that is then
-            # refused is forgotten here as well as by _refuse, which does the
-            # same for a refused pick of one of this project's own runs.
+            # because the runs card re-selects a foreign run on every
+            # Evaluate press. Inside a Start this save is held and written at
+            # acceptance with the rest.
             current_project["steps"]["7"]["config"]["run_dir"] = ""
             _save_step_entry("7")
-
-        if owned:
-            # The project's own run: the gate stays what it was, so a run
-            # folder that exists but has no weights yet is still refused by
-            # the evaluator with its own wording rather than here.
-            if not os.path.isdir(raw_run_dir):
-                return _refuse(pick_a_run)
-            run_dir = raw_run_dir
-        else:
-            # Someone else's run. validate_run_dir resolves the path, refuses
-            # anything outside the module's inprocess folder, and requires
-            # weights/best.pt, so a typed path can neither escape the module
-            # nor name a folder that is not a finished run.
-            run_dir, reason = _labruns.validate_run_dir(
-                raw_run_dir, root=_inprocess_root())
-            if reason:
-                return _refuse(reason)
-            # An evaluation writes a ledger row beside the run it scored, so
-            # the run's own folder must really sit inside the module. A link
-            # from outside the module that points into a lab would put that
-            # row outside the module, so it is refused rather than followed.
-            ledger_dir = _labruns.rounds_dir_for_run(run_dir)
-            if not _contained(os.path.realpath(ledger_dir),
-                              os.path.realpath(_inprocess_root())):
-                return _refuse(
-                    f"The run folder is reached through a link from outside "
-                    f"{_inprocess_root()}, so VEGA cannot write its evaluation "
-                    f"ledger row beside it. Pick the run where it really sits, "
-                    f"under that folder.")
-
-        run_name = os.path.basename(run_dir.rstrip("/"))
-
-        # Dataset, evaluation folder and ledger, each following the run.
-        if owned:
-            # Whatever the split step wrote for this project.
-            dataset_dir = os.path.join(step6_dir, "dataset")
-            if not os.path.isdir(dataset_dir):
-                return _refuse(f"No dataset at {dataset_dir}. Has {step_ref(6)} run?")
-            rounds_dir = step6_dir
-        else:
-            # The dataset beside the run's own runs/ parent: a lab's dataset/
-            # for a lab run, that project's dataset/ for another project's.
-            dataset_dir = _labruns.dataset_for_run(run_dir)
-            if not dataset_dir:
-                return _refuse(
-                    f"The run '{run_name}' is not part of the open project and its own "
-                    f"dataset folder is missing: VEGA expected "
-                    f"{os.path.join(_labruns.rounds_dir_for_run(run_dir), 'dataset')} "
-                    f"with a data.yaml inside it. A run is scored only on the dataset "
-                    f"it was trained on.")
-            rounds_dir = _labruns.rounds_dir_for_run(run_dir)
 
         py = PYTHON_PATHS.get(7)
         if not py or not os.path.isfile(py):
@@ -7883,7 +8316,8 @@ def create_app():
             out_dir = os.path.join(step_dir, f"{EVAL_FOLDER_PREFIX}{run_name}")
         else:
             out_dir = _labruns.eval_out_dir(_inprocess_root(), run_name)
-        os.makedirs(out_dir, exist_ok=True)
+        # Made only once the launch is accepted, so a refusal leaves no folder.
+        _prepare_launch_folder(out_dir)
 
         # --------------------------------------------------------------
         # Image size: a blank field (the client sends an empty string) or 0
@@ -8066,7 +8500,8 @@ def create_app():
             safe = ""
             out_leaf = f"infer_{timestamp}"
         out_dir = os.path.join(step_dir, out_leaf)
-        os.makedirs(out_dir, exist_ok=True)
+        # Made only once the launch is accepted, so a refusal leaves no folder.
+        _prepare_launch_folder(out_dir)
 
         source_type = cfg.get("source_type", "unused")
         cmd = [

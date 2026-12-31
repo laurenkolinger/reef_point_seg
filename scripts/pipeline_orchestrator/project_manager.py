@@ -1203,7 +1203,7 @@ def rollback_record_paths(project_dir: str | os.PathLike[str]) -> list[str]:
 
 
 def begin_settings_change(project_dir: str | os.PathLike[str], previous: bytes,
-                          step_key: str, settings: dict) -> str:
+                          step_key: str, settings: dict, entry: dict | None = None) -> str:
     """Write a rollback record before a Start writes its settings.
 
     The record holds the exact earlier bytes of project.json, the step, the
@@ -1215,7 +1215,9 @@ def begin_settings_change(project_dir: str | os.PathLike[str], previous: bytes,
 
     project_dir: the project folder. previous: project.json's bytes now.
     step_key: the steps key of the step being started. settings: the config
-    keys and values the Start writes.
+    keys and values the Start writes. entry: optionally the whole step entry
+    the Start writes, so recovery also puts back the other keys a launch
+    records before its spawn (its outputs, say) where they still hold it.
     Returns: the record's path, for accept_settings_change and
     end_settings_change. Raises TypeError for previous that is not bytes or
     settings that is not a dict, and OSError naming the file when the write fails.
@@ -1224,11 +1226,13 @@ def begin_settings_change(project_dir: str | os.PathLike[str], previous: bytes,
         raise TypeError(f"begin_settings_change needs bytes, got {type(previous).__name__}")
     if not isinstance(settings, dict):
         raise TypeError(f"begin_settings_change needs a settings dict, got {type(settings).__name__}")
+    if entry is not None and not isinstance(entry, dict):
+        raise TypeError(f"begin_settings_change needs an entry dict or None, got {type(entry).__name__}")
     directory = str(_abs_dir(project_dir))
     record = os.path.join(directory, f"{ROLLBACK_RECORD_PREFIX}.{time.time_ns()}.{os.getpid()}")
     body = json.dumps({
         "version": ROLLBACK_RECORD_VERSION, "step": str(step_key), "pid": os.getpid(),
-        "created_at": time.time(), "written": settings,
+        "created_at": time.time(), "written": settings, "entry": entry,
         "previous": base64.b64encode(bytes(previous)).decode("ascii"),
     })
     with _ACTIVE_CHANGES_LOCK:
@@ -1300,6 +1304,139 @@ def end_settings_change(record: str) -> None:
             _ACTIVE_CHANGES.discard(record.removesuffix(ROLLBACK_ACCEPTED_SUFFIX))
 
 
+# The kinds of change a Start prepares for its stage at acceptance, each
+# noted in its rollback record before it is made (note_prepared_change), so
+# an interrupted Start is undone whole (undo_prepared_changes):
+#   file     {"path", "previous": base64 of the earlier bytes, or None when absent}
+#   folders  {"paths": the folders it made, deepest first}
+#   dataset  {"final", "staged", "aside", "had_previous"}: a staged build swapped
+#            into final, the earlier dataset (if had_previous) moved to aside/dataset
+PREPARED_FILE = "file"
+PREPARED_FOLDERS = "folders"
+PREPARED_DATASET = "dataset"
+_PREPARED_KEYS = {PREPARED_FILE: ("path", "previous"), PREPARED_FOLDERS: ("paths",),
+                  PREPARED_DATASET: ("final", "staged", "aside", "had_previous")}
+
+
+def _check_prepared(entry: Any) -> dict:
+    """entry when it is a well-formed prepared change; ValueError naming what is wrong."""
+    if not isinstance(entry, dict) or entry.get("kind") not in _PREPARED_KEYS:
+        raise ValueError(f"a prepared change needs a kind among {sorted(_PREPARED_KEYS)}, got {entry!r}")
+    missing = [k for k in _PREPARED_KEYS[entry["kind"]] if k not in entry]
+    if missing:
+        raise ValueError(f"a prepared {entry['kind']} change lacks {missing}")
+    return entry
+
+
+def note_prepared_change(record: str, entry: dict) -> None:
+    """Add one prepared change to a pending rollback record, before the change is made.
+
+    The record is rewritten atomically under the project lock, so a stop at
+    any moment leaves either the record without the entry (the change was
+    not made yet) or with it (the change may or may not have been made; its
+    undo is safe either way).
+    record: the path begin_settings_change returned. entry: a change as
+    _PREPARED_KEYS describes. Returns None. Raises ValueError for a
+    malformed entry or record, OSError naming the record when it cannot be
+    read or written.
+    """
+    _check_prepared(entry)
+    directory = os.path.dirname(record)
+    with exclusive_project_lock(directory):
+        try:
+            with open(record, "rb") as fh:
+                meta = json.loads(fh.read().decode("utf-8"))
+        except OSError as exc:
+            raise OSError(f"Cannot read {record}: {exc.strerror or exc}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError(f"{record} is not a rollback record")
+        meta.setdefault("prepared", []).append(entry)
+        _write_bytes_atomic(record, json.dumps(meta).encode("utf-8"))
+
+
+def _undo_file(entry: dict) -> None:
+    """Put a prepared file back: removed when it was absent, else its earlier bytes."""
+    path = entry["path"]
+    if entry["previous"] is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    previous = base64.b64decode(entry["previous"], validate=True)
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == previous:
+                return
+    except FileNotFoundError:
+        pass
+    _write_bytes_atomic(path, previous)
+
+
+def _undo_folders(entry: dict) -> None:
+    """Remove the folders a Start made, deepest first, each only while it is empty."""
+    for folder in entry["paths"]:
+        try:
+            os.rmdir(folder)
+        except FileNotFoundError:
+            continue
+
+
+def _undo_dataset(entry: dict) -> None:
+    """Undo a dataset swap from any point a stop can leave it at.
+
+    The earlier dataset goes back into place first; only then is the
+    unused build removed, so a removal that fails leaves a stray build
+    beside the dataset, never a missing dataset. Safe to run again.
+    """
+    final, staged, aside = entry["final"], entry["staged"], entry["aside"]
+    kept = os.path.join(aside, "dataset")
+    if os.path.isdir(kept):
+        if os.path.lexists(final) and not os.path.lexists(staged):
+            os.rename(final, staged)  # the build, back where it was staged
+        if not os.path.lexists(final):
+            os.rename(kept, final)
+    elif (not entry["had_previous"] and os.path.isdir(final)
+          and not os.path.islink(final) and not os.path.lexists(staged)):
+        os.rename(final, staged)  # the build, where no dataset was before
+    if os.path.isdir(aside) and not os.listdir(aside):
+        os.rmdir(aside)
+    if os.path.isdir(staged) and not os.path.islink(staged):
+        shutil.rmtree(staged)
+
+
+_UNDO_PREPARED = {PREPARED_FILE: _undo_file, PREPARED_FOLDERS: _undo_folders,
+                  PREPARED_DATASET: _undo_dataset}
+
+
+def undo_prepared_changes(entries: list) -> list[str]:
+    """Undo a Start's prepared changes, newest first; every one is tried.
+
+    entries: the changes as note_prepared_change recorded them. Returns one
+    sentence per change that could not be undone (empty when all were).
+    """
+    errors = []
+    for entry in reversed(list(entries or [])):
+        try:
+            _UNDO_PREPARED[_check_prepared(entry)["kind"]](entry)
+        except (OSError, ValueError) as exc:
+            errors.append(f"could not undo the prepared {entry.get('kind') if isinstance(entry, dict) else '?'} "
+                          f"change: {exc}")
+    return errors
+
+
+def release_settings_change(record: str) -> None:
+    """Leave a refused Start's record for the next load, which settles it.
+
+    For a refusal whose undo did not finish: the record stays on disk and
+    this process stops counting the request as in flight, so the next load
+    of the project, here or after a restart, undoes the rest.
+    record: the path begin_settings_change returned. Returns None.
+    """
+    with _ACTIVE_CHANGES_LOCK:
+        _ACTIVE_CHANGES.discard(record)
+
+
 def _pid_alive(pid: Any) -> bool:
     """True when pid names a live process on this machine."""
     if type(pid) is not int or pid <= 0:
@@ -1324,8 +1461,15 @@ def _read_rollback_record(record: str) -> dict:
     step_key = str(meta["step"])
     if not isinstance(meta["written"], dict) or step_key not in (before.get("steps") or {}):
         raise ValueError("no such step or no settings")
+    prepared = meta.get("prepared", [])
+    if not isinstance(prepared, list):
+        raise ValueError("prepared is not a list")
+    entry = meta.get("entry")
+    if entry is not None and not isinstance(entry, dict):
+        raise ValueError("entry is not an object")
     return {"previous": previous, "before": before, "step": step_key, "written": meta["written"],
-            "pid": meta.get("pid"), "created_at": float(meta["created_at"])}
+            "entry": entry, "pid": meta.get("pid"), "created_at": float(meta["created_at"]),
+            "prepared": [_check_prepared(entry) for entry in prepared]}
 
 
 def _undo_start_writes(now: dict, rec: dict) -> dict | None:
@@ -1335,8 +1479,10 @@ def _undo_start_writes(now: dict, rec: dict) -> dict | None:
     stamped that went on to finish (its status is no longer running or
     error) was accepted: None, nothing is undone. Otherwise the config keys
     the Start wrote are put back where they still hold what it wrote, the
-    launch stamp is put back when the Start made it, and an auto name is
-    rebuilt from the restored labels. Other keys and other steps stay.
+    launch stamp is put back when the Start made it, the other keys of the
+    entry the Start wrote (rec["entry"], its outputs say) are put back where
+    they still hold it, and an auto name is rebuilt from the restored
+    labels. Other keys and other steps stay.
     """
     step_key, before_step = rec["step"], rec["before"]["steps"][rec["step"]]
     now_step = (now.get("steps") or {}).get(step_key)
@@ -1362,6 +1508,13 @@ def _undo_start_writes(now: dict, rec: dict) -> dict | None:
                 step[key] = copy.deepcopy(before_step[key])
             else:
                 step.pop(key, None)
+    for key, value in (rec.get("entry") or {}).items():
+        if key == "config" or key in _LAUNCH_STAMP_KEYS or step.get(key, _ABSENT_KEY) != value:
+            continue  # handled above, or changed again since by someone else
+        if key in before_step:
+            step[key] = copy.deepcopy(before_step[key])
+        else:
+            step.pop(key, None)
     refresh_auto_name(out)
     return out
 
@@ -1394,6 +1547,8 @@ def _recover_one(directory: str, record: str) -> str:
         undone = _undo_start_writes(now, rec)
         if undone is not None:
             outcome = RECOVERY_RESTORED
+            for error in undo_prepared_changes(rec["prepared"]):
+                print(f"[project_manager] {record}: {error}", file=sys.stderr)
             if _without_updated_at(undone) == _without_updated_at(rec["before"]):
                 _write_bytes_atomic(path, rec["previous"])
             elif undone != now:
@@ -1423,8 +1578,10 @@ def recover_settings_change(project_dir: str | os.PathLike[str]) -> str:
     alone while its request is in flight in this process, or while its writer
     is alive and the record is younger than ROLLBACK_RECORD_STALE_SECONDS.
     Otherwise the Start's own writes are undone (_undo_start_writes: never a
-    finished run's status or outputs, never another writer's change) and the
-    record is removed. A record that cannot be read is left in place and
+    finished run's status or outputs, never another writer's change), with
+    every change it prepared for its stage (undo_prepared_changes: a file put
+    back, folders it made removed, a dataset swap undone), and the record is
+    removed. A record that cannot be read is left in place and
     named; it is never deleted and blocks nothing.
 
     project_dir: the project folder.

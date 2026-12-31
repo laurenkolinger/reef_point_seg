@@ -170,10 +170,10 @@ def run(fn):
     import traceback
     try:
         fn()
-        _RESULTS.append((fn.__name__, True, ""))
+        _RESULTS.append((f"{fn.__name__} [{_PATH['now']}]", True, ""))
         print(f"  PASS {fn.__name__}")
     except Exception as e:
-        _RESULTS.append((fn.__name__, False, f"{e}\n{traceback.format_exc()}"))
+        _RESULTS.append((f"{fn.__name__} [{_PATH['now']}]", False, f"{e}\n{traceback.format_exc()}"))
         print(f"  FAIL {fn.__name__}: {e}")
 
 
@@ -290,12 +290,35 @@ def _close(fx):
     shutil.rmtree(fx["tmp"], ignore_errors=True)
 
 
+# The two ways a client starts Evaluate. The page sends the settings with
+# the Start; the Coral Intel driver saves them (PUT /api/project/config/7)
+# and then presses a Start with none. Every test runs on both paths.
+SAVE_THEN_START = "save-then-start"
+START_CARRIES = "start-carries-settings"
+_PATH = {"now": SAVE_THEN_START}
+
+
+class _LiveProcess:
+    """A stand-in for a step's process that is still running."""
+
+    pid = 4243
+
+    def poll(self):
+        """Still running."""
+        return None
+
+
 def _evaluate(client, config, launch_result=None):
-    """PUT the Step 7 config, POST the run with the stage runner captured.
+    """Press Evaluate with the Step 7 config on the path in force, the stage runner captured.
+
+    On SAVE_THEN_START the settings are saved first (PUT
+    /api/project/config/7), and a bare Start follows; a save that is refused
+    is the answer, and nothing is pressed. On START_CARRIES the Start
+    carries the settings.
 
     Parameters:
         client: the Flask test client.
-        config: the Step 7 config dict to save before the run.
+        config: the Step 7 config dict.
         launch_result: what the stage runner answers when the route hands it
             the command; None means a launch that started (a pid). Pass a
             busy result to model a press while the step's process is alive.
@@ -312,8 +335,11 @@ def _evaluate(client, config, launch_result=None):
 
     appmod.runner.run_cli_stage = _fake
     try:
+        if _PATH["now"] == START_CARRIES:
+            return client.post("/api/step/7/run", json={"config": config}), captured.get("cmd") or []
         r = client.put("/api/project/config/7", json=config)
-        check(r.status_code == 200, f"config PUT failed: {r.get_json()}")
+        if r.status_code != 200:
+            return r, []
         return client.post("/api/step/7/run"), captured.get("cmd") or []
     finally:
         appmod.runner.run_cli_stage = real
@@ -822,10 +848,9 @@ def test_report_without_a_run_dir_names_the_projects_own_evaluation():
 def test_a_refused_foreign_run_is_not_left_in_the_saved_selection():
     """A refused foreign pick must not stay in project.json as this project's selection.
 
-    The client saves the picked run through PUT /api/project/config/7 before
-    the run route sees it, so a refusal would otherwise leave another run's
-    path beside this project's own evaluation folder, on disk and across a
-    restart.
+    The page sends the picked run with the Start; a refused Start saves
+    nothing, so another run's path is never left beside this project's own
+    evaluation folder, on disk or across a restart.
     """
     fx = _make_fixture()
     try:
@@ -1109,10 +1134,10 @@ def test_a_refused_own_run_leaves_the_saved_pair_describing_one_evaluation():
 
     The project evaluates its own run. The operator then picks a second run
     of the same project and the launch is refused, here because the split has
-    not been built. The client saved that pick before the route saw it, so
-    the project would otherwise hold run own_run_b beside run own_run's
-    evaluation folder, and the report card asked without a run_dir would
-    serve own_run's numbers under own_run_b's name.
+    not been built. A refused Start saves nothing, so the project never holds
+    run own_run_b beside run own_run's evaluation folder, where the report
+    card asked without a run_dir would serve own_run's numbers under
+    own_run_b's name.
     """
     fx = _make_fixture()
     try:
@@ -1167,9 +1192,15 @@ def test_a_busy_refusal_keeps_the_projects_evaluation_pointers():
         own_eval = _argv_value(own_cmd, "--out_dir") or ""
         _fake_evaluation(own_eval, fx["own_run"], {"mask_map50": 0.111}, "mask")
 
+        # The runner answers busy only while the step's own process lives:
+        # one is registered, and the runner's answer is the busy one.
         busy = {"error": "Step 7 is already running", "busy": True}
-        r, _cmd = _evaluate(client, {"run_dir": fx["own_run_b"], "imgsz": 512},
-                            launch_result=busy)
+        appmod.runner.processes[7] = _LiveProcess()
+        try:
+            r, _cmd = _evaluate(client, {"run_dir": fx["own_run_b"], "imgsz": 512},
+                                launch_result=busy)
+        finally:
+            appmod.runner.processes.pop(7, None)
         check(r.status_code == appmod.HTTP_CONFLICT,
               f"a press over a live evaluation answers 409: {r.status_code} {r.get_json()}")
 
@@ -1184,6 +1215,85 @@ def test_a_busy_refusal_keeps_the_projects_evaluation_pointers():
         check(body.get("run_name") == "own_run" and body.get("out_dir") == own_eval,
               f"the report card still pairs one name with one folder: {body.get('run_name')!r} "
               f"{body.get('out_dir')!r}")
+    finally:
+        _close(fx)
+
+
+def test_a_gpu_gate_refusal_writes_nothing_and_the_report_card_keeps_its_pair():
+    """A valid pick refused by the GPU gate: the refusal writes nothing, and the card names the run it scored.
+
+    The gate refuses with no live Evaluate, so the pick passes every check a
+    save makes. On the save-then-Start path the save stored it, as any
+    accepted save stores its settings; the refused Start then adds nothing.
+    The report card asked without a run_dir still names the run whose
+    numbers it serves, because the evaluation folder decides the name.
+    """
+    fx = _make_fixture()
+    try:
+        client = _client(fx)
+        _r, own_cmd = _evaluate(client, {"run_dir": fx["own_run"], "imgsz": 512})
+        own_eval = _argv_value(own_cmd, "--out_dir") or ""
+        _fake_evaluation(own_eval, fx["own_run"], {"mask_map50": 0.111}, "mask")
+        path = os.path.join(appmod.current_project["project_dir"], "project.json")
+        gate = {"error": "GPU 0 is held by a higher job", "busy": True, "gpu_gate": True}
+        if _PATH["now"] == SAVE_THEN_START:
+            r = client.put("/api/project/config/7", json={"run_dir": fx["own_run_b"], "imgsz": 512})
+            check(r.status_code == 200, f"the pick passes every save check: {r.status_code} {r.get_json()}")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        captured = {}
+        real = appmod.runner.run_cli_stage
+
+        def _gate(step, cmd, cwd=None, env_extra=None):
+            captured["cmd"] = list(cmd)
+            return dict(gate)
+        appmod.runner.run_cli_stage = _gate
+        try:
+            if _PATH["now"] == SAVE_THEN_START:
+                r = client.post("/api/step/7/run")
+            else:
+                r = client.post("/api/step/7/run", json={"config": {"run_dir": fx["own_run_b"], "imgsz": 512}})
+        finally:
+            appmod.runner.run_cli_stage = real
+        check(r.status_code == appmod.HTTP_CONFLICT, f"the gate's refusal answers 409: {r.status_code} {r.get_json()}")
+        check((r.get_json() or {}).get("busy") is True, f"and is marked busy, so the driver waits: {r.get_json()}")
+        with open(path, "rb") as fh:
+            check(fh.read() == before, "the refused Start wrote nothing to project.json")
+        check(_saved_project()["steps"]["7"]["outputs"].get("out_dir") == own_eval,
+              "the evaluation that holds numbers is still the one pointed at")
+        body = client.get("/api/step/7/report").get_json() or {}
+        check(body.get("run_name") == "own_run" and body.get("out_dir") == own_eval,
+              f"the report card names the run whose numbers it serves: {body.get('run_name')!r} "
+              f"{body.get('out_dir')!r}")
+    finally:
+        _close(fx)
+
+
+def test_a_save_refuses_what_evaluate_would_refuse_and_writes_nothing():
+    """A save of Evaluate settings: a pick or an image size Evaluate refuses is refused, byte for byte."""
+    if _PATH["now"] != SAVE_THEN_START:
+        return  # a save is only on this path
+    fx = _make_fixture()
+    try:
+        client = _client(fx)
+        r = client.put("/api/project/config/7", json={"imgsz": 512})
+        check(r.status_code == 200, f"a usable save is stored: {r.status_code} {r.get_json()}")
+        path = os.path.join(appmod.current_project["project_dir"], "project.json")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        missing = os.path.join(fx["step6"], "runs", "never_trained")
+        for config, words in (({"run_dir": missing}, "Select a training run"),
+                              ({"run_dir": fx["bare_run"]}, "bare_run"),
+                              ({"run_dir": 7}, "folder path"),
+                              ({"imgsz": "big"}, "")):
+            r = client.put("/api/project/config/7", json=config)
+            err = str((r.get_json() or {}).get("error") or "")
+            check(r.status_code == appmod.HTTP_BAD_REQUEST, f"{config}: refused at the save ({r.status_code} {err!r})")
+            check(words in err, f"{config}: the answer says why: {err!r}")
+            with open(path, "rb") as fh:
+                check(fh.read() == before, f"{config}: project.json is byte for byte as before")
+        r = client.put("/api/project/config/7", json={"run_dir": ""})
+        check(r.status_code == 200, f"clearing the pick is a save like any other: {r.status_code} {r.get_json()}")
     finally:
         _close(fx)
 
@@ -1320,9 +1430,8 @@ def test_a_launch_is_still_readable_when_its_own_project_comes_back():
         _close(fx)
 
 
-if __name__ == "__main__":
-    print("TASKS 9 + 11 -- Evaluate follows the run you picked, and only the "
-          "project's own evaluation is recorded as its work\n")
+def _run_every_test():
+    """Run the whole suite once, on the Evaluate path in force (_PATH)."""
     print("OWN RUN (regression guard):")
     run(test_own_run_command_and_pointers_are_unchanged)
     run(test_own_run_gets_no_foreign_warning)
@@ -1343,6 +1452,8 @@ if __name__ == "__main__":
     run(test_a_refused_foreign_run_is_not_left_in_the_saved_selection)
     run(test_a_refused_own_run_leaves_the_saved_pair_describing_one_evaluation)
     run(test_a_busy_refusal_keeps_the_projects_evaluation_pointers)
+    run(test_a_gpu_gate_refusal_writes_nothing_and_the_report_card_keeps_its_pair)
+    run(test_a_save_refuses_what_evaluate_would_refuse_and_writes_nothing)
     print("COMPLETION:")
     run(test_an_owned_evaluation_still_completes_the_step)
     run(test_a_foreign_evaluation_leaves_the_projects_step_exactly_as_it_was)
@@ -1362,6 +1473,15 @@ if __name__ == "__main__":
     run(test_detector_family_note_still_appears_for_a_lab_run)
     print("END TO END:")
     run(test_the_report_card_finds_a_lab_runs_evaluation_where_it_was_written)
+
+
+if __name__ == "__main__":
+    print("TASKS 9 + 11 -- Evaluate follows the run you picked, and only the "
+          "project's own evaluation is recorded as its work\n")
+    for path in (SAVE_THEN_START, START_CARRIES):
+        _PATH["now"] = path
+        print(f"\n== Evaluate pressed by {path}")
+        _run_every_test()
 
     leftovers = [p for p in _FIXTURES if os.path.exists(p)]
     if leftovers:
