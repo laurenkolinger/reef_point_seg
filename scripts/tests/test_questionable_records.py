@@ -492,6 +492,27 @@ def test_apply_refuses_bad_decisions():
     _refused(_write(rows, d), src, os.path.join(d, 'release'), ['signed'])
 
 
+def test_a_signature_is_a_real_time_and_capital_initials():
+    """D5: decided_at is a real calendar date and time in AST or with an offset,
+    decided_by two to four capital letters; anything else is refused."""
+    Q = _qr()
+    root, proj = stand_in('a06_sign_')
+    src = os.path.join(proj, 'step4test_combinedAnnotate')
+    for by_, at in [('AT', '9999-99-99 99:99'), ('AT', '2027-02-30 10:00 AST'), ('AT', '2027-01-01 10:00'),
+                    ('AT', '2027-01-01 25:00 AST'), ('AT', 'yesterday'), ('lo', '2027-01-01 10:00 AST'),
+                    ('A', '2027-01-01 10:00 AST'), ('ABCDE', '2027-01-01 10:00 AST'), ('A1', '2027-01-01 10:00 AST')]:
+        d = tmpdir('a06_sign_out_')
+        rows = decide_to_build(listed(root))
+        rows[3]['decided_by'], rows[3]['decided_at'] = by_, at
+        _refused(_write(rows, d), src, os.path.join(d, 'release'), ['signed', rows[3]['record_id']])
+    for at in ('2027-01-01 10:00 AST', '2027-01-01 10:00:59 AST', '2027-01-01T10:00:00-04:00', '2027-01-01 10:00 +0000'):
+        d = tmpdir('a06_sign_ok_')
+        rows = decide_to_build(listed(root))
+        rows[3]['decided_at'] = at
+        Q.apply_decisions(_write(rows, d), src, os.path.join(d, 'release'))
+        check(os.path.isdir(os.path.join(d, 'release')), f"{at} is a real signed time")
+
+
 def test_apply_refuses_a_source_changed_since_it_was_listed():
     root, proj = stand_in('a06_changed_')
     d = tmpdir('a06_changed_out_')
