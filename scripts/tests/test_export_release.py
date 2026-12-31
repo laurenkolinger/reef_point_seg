@@ -562,6 +562,123 @@ def test_pinned_split_reads_only_the_release():
     check(not os.listdir(out2) or not os.path.isdir(os.path.join(out2, 'train')), "and nothing is written")
 
 
+
+def _split(src, d, tag):
+    """Run the splitter on src into a fresh folder; (exit code, printed text, images written)."""
+    out = os.path.join(d, tag, 'dataset')
+    os.makedirs(out)
+    r = subprocess.run([sys.executable, '-B', PINNED, '--src', src, '--out', out, '--min_samples', '0'],
+                       capture_output=True, text=True, timeout=300)
+    written = []
+    for split in ('train', 'valid', 'test'):
+        folder = os.path.join(out, split, 'images')
+        if os.path.isdir(folder):
+            written += os.listdir(folder)
+    return r.returncode, r.stdout + r.stderr, sorted(written)
+
+
+def _gone_link(path, d):
+    """Replace path with a symbolic link to a file that is not there."""
+    os.unlink(path)
+    os.symlink(os.path.join(d, 'moved_away', os.path.basename(path)), path)
+
+
+def test_a_dangling_link_in_a_release_is_a_missing_file():
+    """Exports store images as links. A release whose image or label file is a
+    link to a file that is gone is refused as a missing file, by the reader
+    and by the splitter, with the same sentence, and the splitter writes nothing."""
+    R = _rel()
+    d, exp, pics = first_release('a05_dangle_rel_', n=6)
+    os.unlink(pics[1])
+    try:
+        R.training_view(exp)
+        raise AssertionError("a release whose image link points at nothing must stop Train")
+    except R.ReleaseError as e:
+        sentence = str(e)
+    check(f"lists 1 file that is missing, the image {frame_name(1)}" in sentence, f"the image is named: {sentence}")
+    code, text, written = _split(exp, d, 'img')
+    check(code == 2 and sentence in text and not written,
+          f"the splitter refuses with the same sentence and writes nothing: {code} {written} {text[-600:]}")
+    with open(pics[1], 'wb') as fh:
+        fh.write(b'\xff\xd8')
+    gen = os.path.realpath(os.path.join(exp, R.RELEASE_DIR, R.CURRENT))
+    label = os.path.splitext(frame_name(2))[0] + '.txt'
+    _gone_link(os.path.join(gen, 'all_labels', label), d)
+    try:
+        R.training_view(exp)
+        raise AssertionError("a release whose label link points at nothing must stop Train")
+    except R.ReleaseError as e:
+        sentence = str(e)
+    check(f"lists 1 file that is missing, the label file {label}" in sentence, f"the label file is named: {sentence}")
+    code, text, written = _split(exp, d, 'lbl')
+    check(code == 2 and sentence in text and not written,
+          f"the splitter refuses with the same sentence and writes nothing: {code} {written} {text[-600:]}")
+
+
+def test_a_dangling_link_in_an_old_manifest_is_skipped_with_a_line():
+    """An export made before releases names an image whose link points at
+    nothing: Train skips it, as it skips any file an old record names that is
+    gone; the reader's line names it, and the splitter writes exactly the rest."""
+    R = _rel()
+    d = tmpdir('a05_dangle_man_')
+    pics = picture_store(d, 4)
+    exp = _legacy_export(d, pics[:4], False)
+    os.unlink(pics[0])
+    gone = os.path.basename(pics[0])
+    v = R.training_view(exp)
+    check(v.source == 'export_manifest', f"read by its manifest: {v.source}")
+    check(gone not in v.names and v.missing_images == [gone], f"the gone image is skipped: {v.names} {v.missing_images}")
+    check(gone not in v.unnamed_images, f"and never also called unnamed: {v.unnamed_images}")
+    line = f"names the image {gone}, which is not in {v.image_dir}, so Train skips it."
+    check(any(line in w for w in v.warning_lines()), f"one line names it: {v.warning_lines()}")
+    code, text, written = _split(exp, d, 'man')
+    check(code == 0 and written == sorted(v.names), f"the splitter writes exactly what the reader names: {code} {written}")
+    check(line in text, f"and prints the same line: {text[-600:]}")
+
+
+def test_a_release_is_never_written_naming_a_dangling_link():
+    """The writers agree with the reader: write_release refuses a named image
+    link that points at nothing, names_on_disk leaves one out, and an export
+    whose earlier image is gone publishes without it, saying so in its log."""
+    R = _rel()
+    d = tmpdir('a05_dangle_write_')
+    folder = os.path.join(d, 'set')
+    for sub in ('all_images', 'all_labels'):
+        os.makedirs(os.path.join(folder, sub))
+    for name in ('a.jpg', 'b.jpg'):
+        with open(os.path.join(folder, 'all_labels', os.path.splitext(name)[0] + '.txt'), 'w') as fh:
+            fh.write('')
+    with open(os.path.join(folder, 'all_images', 'a.jpg'), 'wb') as fh:
+        fh.write(b'\xff\xd8')
+    os.symlink(os.path.join(d, 'moved_away', 'b.jpg'), os.path.join(folder, 'all_images', 'b.jpg'))
+    check(R.names_on_disk(folder) == {'a.jpg': 'a.txt'}, f"names_on_disk leaves the dangling link out: {R.names_on_disk(folder)}")
+    try:
+        R.write_release(folder, {'a.jpg': 'a.txt', 'b.jpg': 'b.txt'})
+        raise AssertionError("write_release must refuse a named image link that points at nothing")
+    except R.ReleaseError as e:
+        check('b.jpg' in str(e), f"the refusal names it: {e}")
+    check(not os.path.exists(os.path.join(folder, R.RELEASE_FILE)), "and writes no release")
+    d, exp, pics = first_release('a05_dangle_export_', n=6)
+    os.unlink(pics[1])
+    a = export(exp, pics[6:7], ['0 0.1 0.1 0.2 0.1 0.2 0.2\n'])
+    check(a.published, "the next export publishes")
+    v = R.training_view(exp)
+    check(frame_name(1) not in v.names and frame_name(6) in v.names,
+          f"without the gone image and with the new one: {sorted(v.names)}")
+    check(frame_name(1) in v.unnamed_images, f"the gone image's link is said as not named: {v.unnamed_images}")
+    with open(os.path.join(a.gen_dir, 'export_log.txt'), encoding='utf-8') as fh:
+        log = fh.read()
+    check(frame_name(1) in log and 'gone' in log, f"the export's log names what it left out: {log[-400:]}")
+    d = tmpdir('a05_dangle_movein_')
+    pics = picture_store(d, 6)
+    exp = _legacy_export(d, pics[:4], False)
+    os.unlink(pics[0])
+    export(exp, pics[4:5], [''])
+    v = R.training_view(exp)
+    check(os.path.basename(pics[0]) not in v.names and os.path.basename(pics[4]) in v.names,
+          f"an old export with a dangling link moves in and publishes without it: {sorted(v.names)}")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -42,6 +42,7 @@ import _isolation
 _isolation.install()
 
 import contextlib
+import io
 import json
 import re
 import os
@@ -823,6 +824,66 @@ def test_an_old_record_naming_a_missing_file_says_which_and_trains_on_the_rest()
                   f"an image the record names is never also called unnamed: {notes}")
 
 
+
+def _dangle(path):
+    """Replace path with a symbolic link to a file that is not there, the way an
+    export's image link reads once the file it points at has gone."""
+    os.unlink(path)
+    os.symlink(os.path.join(os.path.dirname(os.path.dirname(path)), "moved_away", os.path.basename(path)), path)
+
+
+def _splitter_refuses_with(src, sentence, what):
+    """The splitter's own reader refuses src with the panel's sentence."""
+    ps = appmod._load_pinned_split()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ps.build_image_index(src)
+        check(False, f"{what}: the splitter's reader must refuse too")
+    except ps.ReleaseError as e:
+        check(str(e) == sentence, f"{what}: the splitter refuses with the panel's sentence: {e}")
+
+
+def test_a_link_to_a_file_that_is_gone_is_a_missing_file():
+    """Exports store images as links. In a release, a link to a file that is
+    gone is a missing file: the panel says it, Start Training refuses with the
+    same sentence and writes nothing, and the splitter refuses alike. In an old
+    export manifest it is skipped with the panel's line, and the splitter's
+    own list holds exactly what the panel counts."""
+    release = json.dumps({"schema_version": 1, "images": {"a.jpg": "a.txt", "b.jpg": "b.txt"}})
+    with _Roots() as roots:
+        src = _two_image_set(roots, "rel_dangling_image")
+        _write(os.path.join(src, "release.json"), release)
+        _dangle(os.path.join(src, "all_images", "a.jpg"))
+        said = _check_said_and_refused(src, "a release whose image link points at nothing",
+                                       "lists 1 file that is missing, the image a.jpg")
+        _splitter_refuses_with(src, said, "a dangling image link")
+        src = _two_image_set(roots, "rel_dangling_label")
+        _write(os.path.join(src, "release.json"), release)
+        _dangle(os.path.join(src, "all_labels", "b.txt"))
+        said = _check_said_and_refused(src, "a release whose label link points at nothing",
+                                       "lists 1 file that is missing, the label file b.txt")
+        _splitter_refuses_with(src, said, "a dangling label link")
+        src = _two_image_set(roots, "man_dangling_image")
+        _write(os.path.join(src, "export_manifest.csv"),
+               "basename,n_masks,label_file,image_file,outcome,preview_file,batch_name,image_path\n"
+               "a,1,a.txt,a.jpg,exported_with_masks,,b,\nb,1,b.txt,b.jpg,exported_with_masks,,b,\n")
+        _dangle(os.path.join(src, "all_images", "a.jpg"))
+        line = (f"The source's export manifest names the image a.jpg, which is not in "
+                f"{os.path.join(src, 'all_images')}, so Train skips it.")
+        with _saved_project_client() as (client, _project_dir):
+            code, data = _get_summary(client, source_dir=src)
+            check(code == 200 and line in (data.get("source_notes") or []),
+                  f"an old manifest's dangling link is skipped with the line: {data}")
+            check((data.get("pictures_sentence") or "").startswith("1 image,"),
+                  f"and the panel counts the one image Train reads: {data.get('pictures_sentence')}")
+            code, body, launched = _press_start_training(client, src)
+            check(code == 200 and launched, f"Start Training trains on the rest: {code} {body}")
+        ps = appmod._load_pinned_split()
+        with contextlib.redirect_stdout(io.StringIO()):
+            images = ps.build_image_index(src)[0]
+        check(images == ["b.jpg"], f"the splitter's own list is the panel's one image: {images}")
+
+
 def test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence():
     """Any other failure to read the source is never taken for an empty source:
     the panel answers 500 with a sentence and Start Training refuses with it."""
@@ -1087,6 +1148,7 @@ if __name__ == "__main__":
     run(test_a_release_that_cannot_be_read_is_said_and_refused)
     run(test_an_old_record_that_cannot_be_read_is_said_and_refused)
     run(test_an_old_record_naming_a_missing_file_says_which_and_trains_on_the_rest)
+    run(test_a_link_to_a_file_that_is_gone_is_a_missing_file)
     run(test_a_source_folder_that_cannot_be_listed_answers_500_with_a_sentence)
     run(test_the_source_readers_catch_only_named_errors)
     print("ERRORS:")
