@@ -98,6 +98,8 @@ os.environ.setdefault("VICARIUS_LOCK_BYPASS", "1")
 os.environ.setdefault("VICARIUS_HOST_OPEN", "0")
 
 import app as A  # noqa: E402
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 from mask_ops import (  # noqa: E402
     REVIEW_LOCKED_MSG, REVIEW_TAGGING_ENABLED, review_tag_requested,
     review_tags_dropped, rle_encode,

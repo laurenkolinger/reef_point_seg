@@ -285,6 +285,24 @@ body::after {
   height: 1.5em; line-height: 1.5em; max-height: 20px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Changes the page has made and the server has not yet answered: a chip,
+   shown only while there are any, so unsent work is never invisible. */
+.save-pending {
+  font-family: 'Space Mono', monospace; font-size: 12px; color: var(--warn, #e0a030);
+  border: 1px solid currentColor; border-radius: var(--radius);
+  padding: 0 7px; white-space: nowrap; flex-shrink: 0;
+}
+.save-pending[hidden] { display: none; }
+/* Edits the server refused only because their frame changed after this
+   window loaded it: kept, with the two things that can be done with them. */
+.kept-edit {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  font-family: 'Space Mono', monospace; font-size: 12px; color: var(--warn, #e0a030);
+  border: 1px solid currentColor; border-radius: var(--radius);
+  padding: 0 0 0 7px; white-space: nowrap;
+}
+.kept-edit[hidden] { display: none; }
+.kept-edit .btn { padding: 0 7px; font-size: 11px; }
 .review-topbar h1 {
   font-size: 14px; font-family: 'Syne', sans-serif;
   color: var(--pink); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700;
@@ -953,6 +971,13 @@ body::after {
               style="padding:4px 10px;font-size:11px">Pause</button>
     </span>
     </div>
+    <span class="save-pending" id="save-pending" hidden
+          title="VICARIUS is still sending these changes to the server. Closing the tab now loses them, so the browser asks first."></span>
+    <span class="kept-edit" id="kept-edit" hidden
+          title="VICARIUS kept these click adds, box adds and drawn edits because the server refused them only for a frame that changed after this window loaded it. Closing the tab now loses them, so the browser asks first.">
+      <span id="kept-edit-text"></span>
+      <span class="kept-edit-actions"><button class="btn" type="button" onclick="sendKeptEdits()" title="Press this to reopen each kept edit's frame and send the edit to the frame as it is now, oldest first.">Send again</button><button class="btn" type="button" onclick="dropKeptEdits()" title="Press this to discard every kept edit. VICARIUS sends nothing and says which edits were dropped.">Drop</button></span>
+    </span>
     <span class="status" id="status-text"></span>
   </div>
   <div class="toolbar-bar">
@@ -1719,6 +1744,64 @@ function _updateLoopBanner(n) {
 // load that finishes after a later switch began is dropped.
 let _frameLoadSeq = 0;
 
+// The picture the browser decoded into the Image now held in `img`:
+// {filename, imageId}, or null while it loads. Only that Image's own onload
+// sets it (loadPicture), so a late picture of a frame already left never
+// counts as the picture on screen.
+let decodedPicture = null;
+
+// The URL of one frame's picture under the identity the server gave it. The
+// server serves the picture only while it still has that identity, so the
+// picture decoded from this URL is the one the identity names.
+function pictureUrl(filename, imageId) {
+  const url = `/images/${encodeURIComponent(filename)}`;
+  return imageId ? `${url}?image=${encodeURIComponent(imageId)}` : url;
+}
+
+// Start decoding a frame's picture into `img`. When it is decoded, and only
+// if it is still the picture in `img`, it is recorded as the picture on
+// screen, bound to the loaded frame when the two agree, and painted.
+function loadPicture(filename, imageId) {
+  decodedPicture = null;
+  const pic = new Image();
+  pic.onload = () => {
+    if (img !== pic) return;
+    decodedPicture = {filename, imageId: imageId || ''};
+    bindDecodedPicture();
+    // Always start each new frame in full view. Enter zooms to the first
+    // pending mask so the user can review each in turn.
+    fitImage();
+    render();
+  };
+  pic.onerror = () => {
+    if (img !== pic) return;
+    setConflictStatus(`Reopen ${filename}: its picture did not load, so editing it stays off.`);
+  };
+  img = pic;
+  pic.src = pictureUrl(filename, imageId);
+}
+
+// Stamp the loaded frame with the picture decoded for it when the two agree:
+// the same frame, under the identity the server gave with its masks. From
+// then on every change to that frame names this picture. Returns true when
+// the frame on screen is bound to its own picture.
+function bindDecodedPicture() {
+  const frame = currentData;
+  if (_frameLoading || !frame || !decodedPicture || !frame.image_id) return false;
+  if (decodedPicture.filename !== frame.filename || decodedPicture.imageId !== frame.image_id) return false;
+  frame.decodedImageId = decodedPicture.imageId;
+  return true;
+}
+
+// True when the picture decoded on screen is the loaded frame's own picture,
+// the one its changes name.
+function pictureOnScreenIsLoadedFrame() {
+  const frame = currentData;
+  return !!(frame && decodedPicture && frame.decodedImageId
+            && decodedPicture.filename === frame.filename
+            && decodedPicture.imageId === frame.decodedImageId);
+}
+
 // GET one frame's masks, giving up after MASK_WRITE_TIMEOUT_MS, so a server
 // that stops answering never leaves every edit refused while the frame loads
 // (editBlockedByLoad). Rejects on no answer, a non-2xx status or a body that
@@ -1771,21 +1854,21 @@ async function selectImage(idx) {
   currentIdx = idx;
   _frameLoading = true;
   const filename = images[idx].filename;
+  const listedImageId = images[idx].image_id || '';
 
   // Writes still out on this frame answer first, so its snapshot holds them.
-  const fetchData = writesSettledFor(filename).then(() => fetchFrameMasks(filename));
+  // Reopening the frame that is loaded (Send again does) waits for its own
+  // save too: the GET would otherwise read the revision from before the save.
+  const reopening = filename === loadedFrameName();
+  const fetchData = (reopening ? savePrev : Promise.resolve())
+    .then(() => writesSettledFor(filename)).then(() => fetchFrameMasks(filename));
 
   // The JPEG starts downloading now too, and usually comes straight from the
   // browser cache: the previous switch prefetched it (see below) and
-  // /images/<fn> is served Cache-Control: private, max-age=3600.
-  img = new Image();
-  img.onload = () => {
-    // Always start each new frame in full view. Enter zooms to the first
-    // pending mask so the user can review each in turn.
-    fitImage();
-    render();
-  };
-  img.src = `/images/${encodeURIComponent(filename)}`;
+  // /images/<fn> is served Cache-Control: private, max-age=3600. It is asked
+  // for under the identity the frame list gave, so editing opens only once
+  // this very picture is decoded (bindDecodedPicture).
+  loadPicture(filename, listedImageId);
 
   let data;
   try {
@@ -1802,6 +1885,16 @@ async function selectImage(idx) {
   data.filename = filename;
   _timedOutMaskIds.delete(filename);
   currentData = data;
+  // The picture on screen must be the one the server named with these masks.
+  // A picture replaced since the frame list was read (or a list that gave no
+  // identity) is asked for again under the new identity; editing stays off
+  // until that one is decoded.
+  if ((data.image_id || '') !== listedImageId) {
+    if (images[idx] && images[idx].filename === filename) images[idx].image_id = data.image_id;
+    loadPicture(filename, data.image_id);
+  } else {
+    bindDecodedPicture();
+  }
   // Scan candidates and an open label popup belong to the frame they came from.
   scanCandidates = [];
   scanReviewIdx = -1;
@@ -1823,7 +1916,7 @@ async function selectImage(idx) {
   const nextFrame = images[idx + 1];
   if (nextFrame) {
     _prefetchImg = new Image();
-    _prefetchImg.src = `/images/${encodeURIComponent(nextFrame.filename)}`;
+    _prefetchImg.src = pictureUrl(nextFrame.filename, nextFrame.image_id);
   }
 
   // Genuinely per-frame: selection, checkbox set, and merge anchor reset so
@@ -1961,6 +2054,9 @@ async function saveCurrentMasks() {
   const frame = currentData;
   const filename = loadedFrameName();
   if (!filename) return true;
+  // A frame whose picture never showed could not be edited (editBlockedByLoad),
+  // so it has nothing to save, and nothing may be saved to it.
+  if (!frame.decodedImageId) return true;
   if (!(await writesSettledFor(filename))) {
     // A request still out (a merge, an add, a refine slower than the wait)
     // is answered later with the frame it leaves; restating the frame now
@@ -1978,7 +2074,7 @@ async function saveCurrentMasks() {
   for (const m of masks) {
     updates[String(m.id)] = m.status;
   }
-  const answer = await sendMaskWrite(filename, { updates });
+  const answer = await sendMaskWrite(filename, { updates }, frame);
   // A frame save carrying a fresh accept is refused whole while nobody is
   // named. Say so here rather than letting the operator find out at export.
   const refusal = maskWriteRefusal(answer, null);
@@ -2116,6 +2212,17 @@ const DEFAULT_TARGET_CATEGORY = 'Coral';
 // (writesSettledFor), so what they send or read already holds them.
 const _maskWritesInFlight = new Map();
 
+// The two headers every change to a frame carries (save binding): the
+// identity of the picture decoded for that frame, and the revision the frame
+// was last shown at. The server refuses a change whose two values are not
+// the ones it holds for the frame now.
+const IMAGE_HEADER = 'X-Annotator-Image';
+const REVISION_HEADER = 'X-Annotator-Revision';
+
+// The last request sent to each frame (by file name), so the next change goes
+// out only after that one is answered and carries the revision it answered.
+const _frameSendChain = new Map();
+
 // The longest a mask write may wait for the server, in milliseconds. A write
 // with no answer by then counts as refused, so no save path (a frame switch,
 // Done, Export) ever waits on a server that has stopped answering. A frame
@@ -2148,6 +2255,201 @@ const _timedOutMaskIds = new Map();
 // The not-saved message on show for one mask, {filename, maskId, text}, so a
 // later confirmed write to that mask can clear it (clearMaskNotice).
 let _maskNotice = null;
+
+// The binding headers for a change to `frame` (a currentData object): the
+// picture decoded for it and the revision it was last shown at. Empty when
+// either is unknown, so the server refuses the change rather than guess.
+function frameBindingHeaders(frame) {
+  if (!frame || !frame.decodedImageId || !frame.revision) return {};
+  return {[IMAGE_HEADER]: frame.decodedImageId, [REVISION_HEADER]: frame.revision};
+}
+
+// Keep the revision an answer gives for `frame`, so its next change is bound
+// to the state the page now shows. An answer without one changes nothing.
+function takeFrameRevision(frame, res) {
+  const headers = res && res.headers;
+  const revision = headers && typeof headers.get === 'function' ? headers.get(REVISION_HEADER) : null;
+  if (frame && revision) frame.revision = revision;
+}
+
+// Send one change to `frame` once every change sent to that frame before it
+// has been answered, so two quick changes never carry the same revision.
+// `send(headers)` starts the fetch with the binding headers read at that
+// moment and returns its promise; the answer's revision is kept before the
+// next change starts. Rejects as the fetch does.
+function sendInTurn(frame, send) {
+  const key = (frame && frame.filename) || '';
+  const before = _frameSendChain.get(key) || Promise.resolve();
+  const sent = before.then(() => send(frameBindingHeaders(frame)))
+    .then(res => { takeFrameRevision(frame, res); return res; });
+  const answered = sent.then(() => {}, () => {});
+  _frameSendChain.set(key, answered);
+  refreshSavingLine();
+  answered.then(() => {
+    if (_frameSendChain.get(key) === answered) _frameSendChain.delete(key);
+    refreshSavingLine();
+  });
+  return sent;
+}
+
+// True while any change the page made is unanswered: a mask write or a
+// frame request still out or waiting its turn (_maskWritesInFlight), or a
+// frame save still out (_frameSendChain).
+function changesUnsent() {
+  return _maskWritesInFlight.size > 0 || _frameSendChain.size > 0;
+}
+
+// Show or hide the saving chip beside the status row, with how many changes
+// are still unanswered, so a change waiting behind a slow model edit is seen.
+function refreshSavingLine() {
+  const el = document.getElementById('save-pending');
+  if (!el) return;
+  const n = Math.max(_maskWritesInFlight.size, changesUnsent() ? 1 : 0);
+  el.hidden = n === 0;
+  el.textContent = n === 0 ? '' : (n === 1 ? 'Saving 1 change...' : `Saving ${n} changes...`);
+}
+
+// Closing the tab while a change is unanswered would lose it (a queued
+// change has not even been sent), and so would closing it with an edit kept
+// to send again, so the browser is asked to warn first.
+function warnBeforeClose(event) {
+  if (!changesUnsent() && !keptEdits.length) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+window.addEventListener('beforeunload', warnBeforeClose);
+
+// The edits VICARIUS keeps when the server refused them only because their
+// frame changed after this window loaded it (another window or an import
+// saved it). Each is a point, a box or one stroke on one mask, so it can be
+// sent again to the frame as it is now; every other edit acts on masks as
+// they were and is made again by the person (the refusal says so).
+const KEPT_EDIT_NAMES = {add: 'click add', add_box: 'box add', draw_edit: 'drawn edit'};
+// How long Send again waits for a reopened frame's picture before it gives
+// the edit back to keep, and how often it looks.
+const KEPT_PICTURE_WAIT_MS = 10000;
+const KEPT_PICTURE_POLL_MS = 50;
+// The kept edits, oldest first: {kind, filename, ...what the edit sends}.
+let keptEdits = [];
+
+// Show or hide the kept line beside the status row, with its count.
+function refreshKeptLine() {
+  const el = document.getElementById('kept-edit');
+  if (!el) return;
+  const n = keptEdits.length;
+  el.hidden = n === 0;
+  document.getElementById('kept-edit-text').textContent = n === 1 ? '1 kept edit' : `${n} kept edits`;
+}
+
+// A refused edit: keep it when the server refused it only because its frame
+// changed (binding 'frame') and it is one of KEPT_EDIT_NAMES, and say so in
+// the lasting line; any other binding refusal goes to bindingRefused, which
+// shows the server's sentence. True when the answer was a binding refusal
+// (the caller adds nothing), false for any other answer.
+function keepRefusedEdit(data, edit) {
+  if (!data || !data.binding || !data.error) return false;
+  const name = KEPT_EDIT_NAMES[edit.kind];
+  if (data.binding !== 'frame' || !name) return bindingRefused(data, edit.filename);
+  keptEdits.push(edit);
+  refreshKeptLine();
+  setConflictStatus(`${edit.filename} changed after this window loaded it, so your ${name} was not saved. `
+                    + 'It is kept: press Send again to send it to the frame as it is now.');
+  return true;
+}
+
+// True once the frame `filename` is loaded and its own picture is on screen,
+// false when KEPT_PICTURE_WAIT_MS passes first.
+async function pictureShownFor(filename) {
+  const until = Date.now() + KEPT_PICTURE_WAIT_MS;
+  for (;;) {
+    if (!_frameLoading && loadedFrameName() === filename && pictureOnScreenIsLoadedFrame()) return true;
+    if (Date.now() >= until) return false;
+    await new Promise(done => setTimeout(done, KEPT_PICTURE_POLL_MS));
+  }
+}
+
+// What identifies a mask beyond its id, which the server reuses (a merge
+// keeps the lower id and a new mask takes the next free one): its label, its
+// label code and the point it was created from.
+function maskIdentity(mask) {
+  return JSON.stringify([mask.label || '', mask.species || '', mask.source_x ?? null, mask.source_y ?? null]);
+}
+
+// Why one kept edit cannot be sent to its frame as it is now, or '' when it
+// can: a drawn edit whose mask is gone, or whose id now names a mask with
+// another identity. `name` is its KEPT_EDIT_NAMES entry. The edit stays kept,
+// so nothing is lost before the person presses Drop.
+function keptEditBlocked(edit, name) {
+  if (edit.kind !== 'draw_edit') return '';
+  const now = currentData.masks.find(m => m.id === edit.maskId);
+  const redo = `, so its kept ${name} was not sent: press Drop, then draw it again on the mask you want.`;
+  if (!now) return `Mask ${edit.maskLabel} is no longer on ${edit.filename}` + redo;
+  if (edit.maskIdentity && maskIdentity(now) !== edit.maskIdentity) {
+    return `Mask ${now.label || ('#' + now.id)} on ${edit.filename} is no longer the mask your stroke was drawn on` + redo;
+  }
+  return '';
+}
+
+// Send again: reopen each kept edit's frame and send the edit to it as it is
+// now, oldest first, with what was armed when it was made. A frame that left
+// the batch drops that edit with a line saying what to make again; a drawn
+// edit whose mask is gone or is now another mask, a picture that does not
+// show in time, or a new refusal keeps it and stops, with a line saying why.
+async function sendKeptEdits() {
+  let reopened = '';
+  while (keptEdits.length) {
+    const edit = keptEdits[0];
+    const name = KEPT_EDIT_NAMES[edit.kind];
+    const idx = images.findIndex(im => im.filename === edit.filename);
+    if (idx < 0) {
+      keptEdits.shift(); refreshKeptLine();
+      setConflictStatus(`${edit.filename} is no longer in this batch, so the kept ${name} was not sent: `
+                        + `open ${edit.filename} and make it again.`);
+      return;
+    }
+    if (reopened !== edit.filename || loadedFrameName() !== edit.filename) {
+      await selectImage(idx);
+      reopened = edit.filename;
+    }
+    if (!(await pictureShownFor(edit.filename))) {
+      reopened = '';
+      setConflictStatus(`${edit.filename} is still loading, so the kept ${name} was not sent. `
+                        + 'Press Send again once its picture shows.');
+      return;
+    }
+    const blocked = keptEditBlocked(edit, name);
+    if (blocked) { setConflictStatus(blocked); return; }
+    keptEdits.shift(); refreshKeptLine();
+    const before = keptEdits.length;
+    if (edit.kind === 'add') await addMaskAt(edit.x, edit.y, edit);
+    else if (edit.kind === 'add_box') await doBoxAdd(edit.box, edit);
+    else await submitDrawEdit(edit.path, edit);
+    if (keptEdits.length > before) return;
+  }
+}
+
+// Drop: discard every kept edit and say which were dropped.
+function dropKeptEdits() {
+  if (!keptEdits.length) return;
+  const one = keptEdits[0];
+  const text = keptEdits.length === 1
+    ? `The kept ${KEPT_EDIT_NAMES[one.kind]} on ${one.filename} was dropped.`
+    : `${keptEdits.length} kept edits were dropped.`;
+  keptEdits.length = 0;
+  refreshKeptLine();
+  setStatus(text);
+}
+
+// A frame request the server refused for its binding (a stale picture or
+// revision): the server's sentence goes in the lasting line, as a refused
+// accept's does, and true comes back so the caller adds nothing. False for
+// any other answer, which the caller reports as before.
+function bindingRefused(data, filename) {
+  if (!data || !data.binding || !data.error) return false;
+  const elsewhere = filename && filename !== loadedFrameName();
+  setConflictStatus(elsewhere ? `Frame ${filename}: ${data.error}` : data.error);
+  return true;
+}
 
 // The frame whose masks are loaded (currentData), the only file a save or an
 // edit may go to; '' while no frame is loaded. selectImage stamps the name
@@ -2188,13 +2490,18 @@ function beginFrameRequest(filename) {
   let timer = null;
   const entry = new Promise(resolve => { finish = resolve; });
   const controller = new AbortController();
-  entry.send = (url, options) => {
+  // The frame the request changes, as loaded at the click; its binding goes
+  // with the request.
+  const frame = (currentData && currentData.filename === filename) ? currentData : null;
+  entry.send = (url, options) => sendInTurn(frame, binding => {
     timer = setTimeout(() => controller.abort(
       new Error(`no answer within ${FRAME_REQUEST_TIMEOUT_MS / 1000} seconds`)), FRAME_REQUEST_TIMEOUT_MS);
-    return fetch(url, Object.assign({}, options, {signal: controller.signal}));
-  };
-  entry.end = () => { clearTimeout(timer); _maskWritesInFlight.delete(entry); finish(); };
+    const headers = Object.assign({}, (options && options.headers) || {}, binding);
+    return fetch(url, Object.assign({}, options, {headers, signal: controller.signal}));
+  });
+  entry.end = () => { clearTimeout(timer); _maskWritesInFlight.delete(entry); refreshSavingLine(); finish(); };
   _maskWritesInFlight.set(entry, filename);
+  refreshSavingLine();
   return entry;
 }
 
@@ -2209,13 +2516,20 @@ function frameChanged(frame) {
 // True while a frame switch is still loading its masks (selectImage).
 let _frameLoading = false;
 
-// True, after saying so, while a frame is loading: an edit now would act on
-// the masks of the frame being left, drawn over the next frame's picture,
-// and a reload of the same frame would drop it.
+// True, after saying so, while a frame is loading or its picture is not yet
+// the one on screen: an edit now would act on the masks of the frame being
+// left, or be made over a picture that is not the loaded frame's, and a
+// reload of the same frame would drop it.
 function editBlockedByLoad() {
-  if (!_frameLoading) return false;
-  setStatus('This frame is still loading. Try again in a moment.');
-  return true;
+  if (_frameLoading) {
+    setStatus('This frame is still loading. Try again in a moment.');
+    return true;
+  }
+  if (currentData && !pictureOnScreenIsLoadedFrame()) {
+    setStatus("This frame's picture is still loading. Try again in a moment.");
+    return true;
+  }
+  return false;
 }
 
 // A frame that did not load: the index and the picture go back to the frame
@@ -2226,9 +2540,7 @@ function restoreLoadedFrame(failedName, timedOut) {
   const loaded = loadedFrameName();
   currentIdx = images.findIndex(f => f.filename === loaded);
   if (loaded) {
-    img = new Image();
-    img.onload = () => { fitImage(); render(); };
-    img.src = `/images/${encodeURIComponent(loaded)}`;
+    loadPicture(loaded, currentData.image_id);
     _timerStart();
   }
   updateCounter();
@@ -2314,19 +2626,24 @@ function labelMask(mask, status, fields) {
   return persistMaskStatus(mask.id, status, before.status, {fields, before});
 }
 
-// PUT one body to a frame's /masks route, giving up after
-// MASK_WRITE_TIMEOUT_MS. Never throws: resolves to {res, body, timedOut},
-// where res is null when the server did not answer (timedOut says whether
-// the time limit ran out) and body is null when the answer was not JSON.
-async function sendMaskWrite(filename, payload) {
+// PUT one body to a frame's /masks route, bound to `frame` (the currentData
+// object the change was made on) and sent in turn after earlier changes to
+// that frame (sendInTurn), giving up MASK_WRITE_TIMEOUT_MS after it is sent.
+// Never throws: resolves to {res, body, timedOut}, where res is null when the
+// server did not answer (timedOut says whether the time limit ran out) and
+// body is null when the answer was not JSON.
+async function sendMaskWrite(filename, payload, frame) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), MASK_WRITE_TIMEOUT_MS);
+  let timer = null;
   try {
-    const res = await fetch(`/api/image/${encodeURIComponent(filename)}/masks`, {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-      signal: controller.signal,
+    const res = await sendInTurn(frame, binding => {
+      timer = setTimeout(() => controller.abort(), MASK_WRITE_TIMEOUT_MS);
+      return fetch(`/api/image/${encodeURIComponent(filename)}/masks`, {
+        method: 'PUT',
+        headers: Object.assign({'Content-Type': 'application/json'}, binding),
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
     });
     const body = await res.json().catch(() => null);
     if (body === null && controller.signal.aborted) return {res: null, body: null, timedOut: true};
@@ -2369,6 +2686,9 @@ function maskWriteRefusal(answer, maskId) {
   const {res, body} = answer;
   if (answer.timedOut) return {kind: 'timeout', reason: ''};
   if (!res) return {kind: 'no-answer', reason: ''};
+  // Refused for its binding (a stale window, another picture, an old page):
+  // the server's sentence already says what to do.
+  if (body && body.binding) return {kind: 'binding', reason: asSentence(body.error)};
   if (body && body.needs_reviewer) return {kind: 'initials', reason: ''};
   const reason = asSentence(body && body.error);
   if (!res.ok) {
@@ -2402,6 +2722,8 @@ function maskRefusalText(refusal, subject) {
       return `Pick a species and accept ${subject} again: it was not saved because it has no species.`;
     case 'expert':
       return `${capitalize(subject)} is in expert review and read-only here, so the change was not saved.`;
+    case 'binding':
+      return refusal.reason || `Reopen the frame, then change ${subject} again: it was not saved.`;
     case 'no-answer':
       return `Try ${subject} again: the annotator server did not answer, so it was not saved.`;
     case 'unreadable':
@@ -2424,6 +2746,8 @@ function frameRefusalText(refusal, filename) {
         + `its save got no answer within ${MASK_WRITE_TIMEOUT_MS / 1000} seconds and may still have gone through.`;
     case 'initials':
       return `Type your initials in the top bar, then ${again}: its statuses were not saved without them.`;
+    case 'binding':
+      return refusal.reason || `Reopen ${here ? 'this frame' : 'frame ' + filename}: its statuses were not saved.`;
     case 'no-answer':
       return `${capitalize(again)}: the annotator server did not answer, so its statuses were not saved.`;
     case 'unreadable':
@@ -2564,6 +2888,7 @@ function redrawRefusedMask(mask, filename) {
 async function persistMaskStatus(maskId, status, prevStatus, relabel) {
   const filename = loadedFrameName();
   if (!filename) return false;
+  const frame = currentData;
   // Found now, before any await: mask ids start over on every frame, so a
   // lookup after the answer could find another frame's mask with this id.
   const mask = ((currentData && currentData.masks) || []).find(m => m.id === maskId) || null;
@@ -2577,7 +2902,7 @@ async function persistMaskStatus(maskId, status, prevStatus, relabel) {
   // The write and the handling of its answer are one unit, and that unit is
   // what a frame save waits for, so a put-back always comes first.
   const settled = (async () => {
-    const answer = await sendMaskWrite(filename, payload);
+    const answer = await sendMaskWrite(filename, payload, frame);
     const refusal = maskWriteRefusal(answer, maskId);
     if (mask) finishMaskWrite(mask, seq, written, !refusal);
     if (!refusal) {
@@ -2594,7 +2919,8 @@ async function persistMaskStatus(maskId, status, prevStatus, relabel) {
     return false;
   })();
   _maskWritesInFlight.set(settled, filename);
-  try { return await settled; } finally { _maskWritesInFlight.delete(settled); }
+  refreshSavingLine();
+  try { return await settled; } finally { _maskWritesInFlight.delete(settled); refreshSavingLine(); }
 }
 
 // The REVIEW-persist helper is REMOVED in editMasks: this app must never flag
@@ -3132,7 +3458,7 @@ async function scanReviewAccept() {
       body: JSON.stringify({mask: c}),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, fn); return; }
     if (data.ok && data.mask) {
       currentData.masks.push(data.mask);
       renderMaskList();
@@ -3152,7 +3478,7 @@ async function scanReviewAccept() {
       bounceForReviewer(data.error);
       setScanStatus(data.error || 'Set your initials first (top bar) so this work is credited.');
     } else {
-      setScanStatus('Keep failed: ' + (data.error || 'server refused the candidate'));
+      bindingRefused(data) || setScanStatus('Keep failed: ' + (data.error || 'server refused the candidate'));
     }
   } catch (e) {
     setScanStatus('Keep error: ' + e.message);
@@ -3517,14 +3843,14 @@ async function doRefine(clickX, clickY, clickLabel) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       // Update mask in place
       Object.assign(mask, data.mask);
       setStatus(clickLabel === 1 ? 'Region added' : 'Region removed');
       renderMaskList(); render();
     } else {
-      setStatus('Refinement failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Refinement failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Refinement error');
@@ -3561,7 +3887,7 @@ async function doBoxRedraw(imgBox) {
       body: JSON.stringify({ mask_id: mask.id, box: imgBox, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return false;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return false; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -3570,7 +3896,7 @@ async function doBoxRedraw(imgBox) {
       return true;
     }
     const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-    setStatus(bb ? `Box redraw blocked by ${bb}: delete it or draw a clearer box`
+    bindingRefused(data) || setStatus(bb ? `Box redraw blocked by ${bb}: delete it or draw a clearer box`
                  : ('Box redraw failed: ' + (data.error || '')));
     return false;
   } catch (e) {
@@ -3644,14 +3970,14 @@ async function rerunPrompt(m) {
       body: JSON.stringify({ mask_id: m.id, rerun: true, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return false;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return false; }
     if (data.ok && data.mask) {
       Object.assign(m, data.mask);
       applyAffected(data.affected);
       renderMaskList(); render();
       return true;
     }
-    setStatus('Re-run failed: ' + (data.error || ''));
+    bindingRefused(data) || setStatus('Re-run failed: ' + (data.error || ''));
     return false;
   } catch (e) { setStatus('Re-run error: ' + e.message); return false; } finally { request.end(); }
 }
@@ -3698,8 +4024,8 @@ async function mergeCheckedMasks() {
       body: JSON.stringify({ mask_ids: ids, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
-    if (!data.ok) { setStatus('Merge failed: ' + (data.error || 'unknown')); return; }
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
+    if (!data.ok) { bindingRefused(data) || setStatus('Merge failed: ' + (data.error || 'unknown')); return; }
     // The survivor is whichever mask the backend kept (lowest id); everything in
     // removed_ids is gone. Adopt by id, never by position.
     const removed = new Set(data.removed_ids || []);
@@ -3738,7 +4064,7 @@ async function doMerge(idxA, idxB) {
       body: JSON.stringify({ mask_id_a: maskA.id, mask_id_b: maskB.id }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // The survivor is the LOWER id, which may be maskB. Adopt the response
       // onto whichever local mask carries the returned id; never assume maskA.
@@ -3751,7 +4077,7 @@ async function doMerge(idxA, idxB) {
       updateModeButtons();
       renderMaskList(); render();
     } else {
-      setStatus('Merge failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Merge failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Merge error');
@@ -3779,7 +4105,7 @@ async function mergeSameId() {
       headers: {'Content-Type': 'application/json'},
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // Preserve the selected mask's identity across the rebuild if possible.
       const selId = (selectedMask >= 0 && currentData.masks[selectedMask])
@@ -3798,7 +4124,7 @@ async function mergeSameId() {
       setStatus(msg);
       renderMaskList(); render();
     } else {
-      setStatus('Merge same-ID failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Merge same-ID failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Merge same-ID error: ' + e.message);
@@ -3839,7 +4165,7 @@ async function reloadSegmentations() {
       body: JSON.stringify({ filename }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // The server merged fields onto its own in-memory masks; pull the fresh
       // copy so the canvas + list reflect the imported IDs. Keep the current
@@ -3868,7 +4194,7 @@ async function reloadSegmentations() {
       }
       renderMaskList(); render();
     } else {
-      setStatus('Reload failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Reload failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Reload error: ' + e.message);
@@ -3945,7 +4271,7 @@ async function doExemplarScan(mode) {
       body: JSON.stringify(body),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok) {
       // Candidates are EPHEMERAL (Task 12): hold them client-side in
       // scanCandidates[] and show them in the second panel. They are NOT pushed
@@ -4087,7 +4413,7 @@ function adoptNewMask(data, {label, species, category, name, reviewFlag}) {
   flashMode(label);
 }
 
-async function addMaskAt(imgX, imgY) {
+async function addMaskAt(imgX, imgY, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
   if (!currentData || currentIdx < 0) return;
@@ -4097,8 +4423,10 @@ async function addMaskAt(imgX, imgY) {
   // If a target-label number is currently armed, pre-assign species+category so
   // the new mask is born already labeled. If REVIEW is armed instead, the mask is
   // flagged pending-review server-side. The backend subtracts existing masks, so
-  // the new mask won't get lumped into a neighbor.
-  const {species, category, name, reviewFlag} = armedMaskFields();
+  // the new mask won't get lumped into a neighbor. A kept add (Send again)
+  // carries what was armed when it was made.
+  const {species, category, name, reviewFlag} = kept || armedMaskFields();
+  const edit = {kind: 'add', filename, x: imgX, y: imgY, species, category, name, reviewFlag};
 
   setStatus(`Segmenting ${label}${reviewFlag ? ' as REVIEW' : (species ? ' as ' + species : '')}...`);
 
@@ -4116,13 +4444,13 @@ async function addMaskAt(imgX, imgY) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
+      keepRefusedEdit(data, edit) || setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) {
     setStatus('Add error: ' + e.message);
@@ -4134,13 +4462,15 @@ async function addMaskAt(imgX, imgY) {
 // Box mode (B): the dragged rectangle becomes a new mask via SAM3's box prompt.
 // Same arming, clip, and provenance rules as a click add; the backend keeps the
 // box so a later refine or mask-size change re-prompts with it.
-async function doBoxAdd(imgBox) {
+async function doBoxAdd(imgBox, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
   if (!currentData || currentIdx < 0) return;
   const filename = loadedFrameName();
   const label = nextAddLabel();
-  const {species, category, name, reviewFlag} = armedMaskFields();
+  // A kept box add (Send again) carries what was armed when it was made.
+  const {species, category, name, reviewFlag} = kept || armedMaskFields();
+  const edit = {kind: 'add_box', filename, box: imgBox.slice(), species, category, name, reviewFlag};
 
   setStatus(`Segmenting ${label} from box${reviewFlag ? ' as REVIEW' : (species ? ' as ' + species : '')}...`);
   const request = beginFrameRequest(filename);
@@ -4156,13 +4486,13 @@ async function doBoxAdd(imgBox) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       adoptNewMask(data, {label, species, category, name, reviewFlag});
       setStatus(`${label}${species ? ' -> ' + species : ''} added from box: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
+      keepRefusedEdit(data, edit) || setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) { setStatus('Box add error: ' + e.message); } finally { request.end(); }
 }
@@ -4643,13 +4973,13 @@ async function undoRefine() {
       body: JSON.stringify({ mask_id: mask.id, rejected_ids: rejectedMaskIds() }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { bindingRefused(data, filename); return; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       setStatus(`Undo (${data.remaining_undos} edits left)`);
       renderMaskList(); render();
     } else {
-      setStatus('Undo failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Undo failed: ' + (data.error || ''));
     }
   } catch (e) { setStatus('Undo error'); } finally { request.end(); }
 }
@@ -5048,16 +5378,21 @@ loadPrefs();
 // ══════════════════════════════════════════════
 // Draw edit: post a freehand stroke against the selected mask.
 // ══════════════════════════════════════════════
-async function submitDrawEdit(path) {
+async function submitDrawEdit(path, kept) {
   if (editBlockedByLoad()) return;
   const frame = currentData;
-  if (selectedMask < 0 || !currentData || currentIdx < 0) return;
+  if (!currentData || currentIdx < 0) return;
+  // A kept drawn edit (Send again) goes to its own mask, selected for it.
+  if (kept) selectedMask = currentData.masks.findIndex(m => m.id === kept.maskId);
+  if (selectedMask < 0) return;
   const mask = currentData.masks[selectedMask];
   if (isExpertLocked(mask)) {
     setStatus('This mask is in expert review, read-only here.');
     return;
   }
   const filename = loadedFrameName();
+  const edit = {kind: 'draw_edit', filename, maskId: mask.id, maskLabel: mask.label || ('#' + mask.id),
+                maskIdentity: maskIdentity(mask), path};
 
   setStatus(`Applying draw edit (${path.length} pts)...`);
   const request = beginFrameRequest(filename);
@@ -5074,7 +5409,7 @@ async function submitDrawEdit(path) {
       }),
     });
     const data = await res.json();
-    if (frameChanged(frame)) return;
+    if (frameChanged(frame)) { keepRefusedEdit(data, edit); return; }
     if (data.ok && data.mask) {
       Object.assign(mask, data.mask);
       applyAffected(data.affected);
@@ -5082,7 +5417,7 @@ async function submitDrawEdit(path) {
       const verb = data.op === 'subtract' ? 'Carved' : 'Added';
       setStatus(`${verb} via draw edit: ${mask.area} px`);
     } else {
-      setStatus('Draw edit failed: ' + (data.error || 'unknown'));
+      keepRefusedEdit(data, edit) || setStatus('Draw edit failed: ' + (data.error || 'unknown'));
     }
   } catch (e) {
     setStatus('Draw edit error: ' + e.message);

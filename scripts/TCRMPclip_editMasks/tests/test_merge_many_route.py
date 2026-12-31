@@ -29,6 +29,10 @@ os.environ.setdefault('TCRMP_TARGET_SPECIES', 'PA'); os.environ.setdefault('TCRM
 # launches with the opener's initials, so seed them the same way.
 os.environ['TCRMP_REVIEWER'] = 'LO'
 import app as A
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "TCRMPclip_combinedAnnotate", "tests"))
+import _bound_client  # noqa: E402  binds each frame change as the page does (A03b)
+_bound_client.install(A)
 from mask_ops import rle_encode, rle_decode
 _fail = 0
 def check(c, m):

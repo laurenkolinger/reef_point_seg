@@ -175,6 +175,10 @@ with open(os.path.join(_SEG_DIR, 'segmentations.json'), 'w') as f:
     json.dump(_seg_dict, f)
 
 import app as A  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "TCRMPclip_combinedAnnotate", "tests"))
+import _bound_client  # noqa: E402  binds each frame change as the page does (A03b)
+_bound_client.install(A)
 
 _fail = 0
 def check(cond, msg):

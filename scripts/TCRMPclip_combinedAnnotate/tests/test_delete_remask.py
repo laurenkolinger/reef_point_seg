@@ -27,6 +27,8 @@ import numpy as np
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, SRC)
 import app as A
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 from mask_ops import rle_encode
 
 _fail = 0

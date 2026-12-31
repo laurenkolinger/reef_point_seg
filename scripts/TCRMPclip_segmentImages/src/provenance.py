@@ -20,7 +20,9 @@ Outcome rules (computed from a finished image's masks):
                    literal 'REVIEW' when there is none. Never overrides a
                    found_* outcome for the same code; beats not_found only.
   not_found      : the image is reviewed and a TARGET species has no accepted
-                   mask. Only emitted for codes in target_species.
+                   mask. Only emitted for codes in target_species, and only
+                   where may_record_absent allows it (the seam for the one
+                   rule, _reefreview.negatives.can_record_absent).
 """
 
 import os
@@ -35,6 +37,13 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _reefreview.ledger_io import CSV_HEADER, write_frames  # noqa: E402
 from _reefreview.manual_sources import MANUAL_SOURCE_TYPES  # noqa: E402
+
+# The one rule for an absent answer, when this tree carries it (the explicit
+# negatives work); None leaves this app's older rule in force.
+try:
+    from _reefreview.negatives import can_record_absent as _can_record_absent  # noqa: E402
+except ImportError:
+    _can_record_absent = None
 
 # Atlantic Standard Time, fixed UTC-4, no daylight saving.
 AST = timezone(timedelta(hours=-4))
@@ -59,6 +68,27 @@ def _is_accepted(m):
 def _is_expert(m):
     eid = m.get('expert_id')
     return isinstance(eid, dict) and eid.get('mode') == 'EXPERT'
+
+
+def may_record_absent(seg_dict, code):
+    """Whether a save may write the absent answer (not_found) for one label.
+
+    Asks the one rule, _reefreview.negatives.can_record_absent, which the
+    combined annotator and Edit Masks ask too, so a pending or unlabelled
+    mask holds the label unanswered here as well, and a frame nobody
+    reviewed records nothing absent. In a tree without that rule, every
+    target label with no accepted mask is recorded absent, as before.
+
+    Args:
+        seg_dict: one frame record (has 'masks').
+        code: the target label code.
+
+    Returns:
+        True when the absent answer may be written.
+    """
+    if _can_record_absent is None:
+        return True
+    return _can_record_absent(seg_dict, code)
 
 
 def pending_labels(m):
@@ -126,6 +156,8 @@ def compute_label_outcomes(seg_dict, target_species, source, reviewer=''):
         elif code in pending_codes:
             outcome = 'pending_expert'
         elif code in targets:
+            if not may_record_absent(seg_dict, code):
+                continue
             outcome = 'not_found'
         else:
             continue

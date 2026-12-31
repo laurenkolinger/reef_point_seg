@@ -2396,6 +2396,19 @@ function annotatorLaunchFailed(key, win, msg, tip, paintable) {
     setAnnotatorOpenError(ui.btnId, ui.errId, msg, tip);
 }
 
+// The service row of an annotator an Open refused for its label set: it is
+// running, on the labels it was started with, so the row says so beside
+// Stop Service, the action the refusal names. `prefix` is the row's id
+// prefix (s4test, s4loop, s4em).
+function showRunningOnStartLabels(prefix) {
+    const svc = document.getElementById(prefix + '-service');
+    if (svc) svc.style.display = 'block';
+    const dot = document.getElementById(prefix + '-health');
+    if (dot) dot.className = 'health-dot healthy';
+    const text = document.getElementById(prefix + '-health-text');
+    if (text) text.textContent = 'Running on the labels it was started with';
+}
+
 async function openStep4test() {
     clearAnnotatorOpenError('s4test-open-error');
     // Open the annotator popup NOW - synchronously, inside this click handler -
@@ -2423,6 +2436,13 @@ async function openStep4test() {
         // Keep the popup open on failure: it is the only loader now, so closing it
         // would leave the operator with no message at all.
         annotatorLaunchFailed('step4test', win, 'Failed to start: ' + (e && e.message || e), null, paintable);
+        return;
+    }
+    if (r && r.label_set_changed) {
+        // The running annotator has another label set: the sentence names
+        // the one safe action, so it shows as it is, beside Stop Service.
+        annotatorLaunchFailed('step4test', win, r.error, null, paintable);
+        showRunningOnStartLabels('s4test');
         return;
     }
     if (r && r.error && !/already running/i.test(r.error)) {
@@ -2901,11 +2921,13 @@ async function openStep4loop() {
         // The server says nothing launched, so the service row and its Stop
         // button would be offering to stop a process that does not exist. The
         // !port / !healthy paths below keep them, since there a half-started
-        // process really is out there.
-        if (rowWasHidden) {
+        // process really is out there, and so does a label set refusal: its
+        // annotator is running and Stop Service is the action it names.
+        if (rowWasHidden && !r.label_set_changed) {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
+        if (r.label_set_changed) showRunningOnStartLabels('s4loop');
         if (resultEl) resultEl.innerHTML = `<div class="badge badge-error" style="margin-top:8px">${escHtmlNav(msg)}</div>`;
         return;
     }
@@ -3235,11 +3257,13 @@ async function openEditMasks() {
         // The preflight refused, so nothing launched: the service row and its
         // Stop button would be offering to stop a process that does not exist.
         // The !port / !healthy paths below keep them, since there a half-started
-        // process really is out there.
-        if (rowWasHidden) {
+        // process really is out there, and so does a label set refusal: its
+        // annotator is running and Stop Service is the action it names.
+        if (rowWasHidden && !(r && r.label_set_changed)) {
             if (svc) svc.style.display = 'none';
             if (stopBtn) stopBtn.style.display = 'none';
         }
+        if (r && r.label_set_changed) showRunningOnStartLabels('s4em');
         return;
     }
     await finishEditMasksOpen(r, win);

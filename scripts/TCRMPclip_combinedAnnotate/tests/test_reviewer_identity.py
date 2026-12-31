@@ -80,6 +80,8 @@ sys.path.insert(0, _SCRIPTS)
 from PIL import Image  # noqa: E402
 
 import app as A  # noqa: E402
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 import export_yolo as EY  # noqa: E402
 from _reefreview.mask_registry import MaskRegistry, build_registry_record  # noqa: E402
 

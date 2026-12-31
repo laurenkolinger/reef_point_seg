@@ -9,7 +9,10 @@ Usage:
     python app.py [--port 5070]
 """
 
+import functools
+import hashlib
 import os
+import re
 import sys
 import json
 import argparse
@@ -398,6 +401,159 @@ def _ensure_image_embedded(filename):
         session['current_review_image'] = filename
 
     return True
+
+
+# ── Save binding: an edit saves only to the frame on screen ──────
+# The same binding the combined annotator and Edit Masks carry. Every request
+# that changes a frame carries two headers the page took when it loaded that
+# frame: the identity of the picture the browser decoded (IMAGE_HEADER) and
+# the revision the frame was shown at (REVISION_HEADER). The server refuses
+# the change when either no longer matches what it holds, so a picture that
+# arrived late after a frame switch, a tab opened before another tab saved,
+# or a replayed request can never save to another frame or over a newer
+# state. Nothing of this is written to disk: the picture's identity comes
+# from its file, the revision from the project folder, its label set and the
+# frame's own content, so a project made before this change gets both the
+# moment it opens.
+IMAGE_HEADER = 'X-Annotator-Image'
+REVISION_HEADER = 'X-Annotator-Revision'
+# Hex characters kept from each sha256: 64 bits each, ample to tell frames
+# and states of one project apart.
+_BINDING_HEX_CHARS = 16
+_IMAGE_ID_RE = re.compile(r'[0-9a-f]{%d}' % _BINDING_HEX_CHARS)
+_REVISION_RE = re.compile(r'[0-9a-f]{%d}-[0-9a-f]{%d}' % (_BINDING_HEX_CHARS, _BINDING_HEX_CHARS))
+
+# Every check, change and next revision runs under this lock (reentrant), so
+# two changes sent from one revision can never both pass.
+_store_write_lock = threading.RLock()
+
+# The refusal sentences, next step first, worded as the combined annotator's.
+# {frame} is the frame's file name.
+_BINDING_REFUSALS = {
+    'missing': (428, 'Reload the page, then make the change again: the change did not say '
+                     'which frame was on screen, so it was not saved.'),
+    'malformed': (400, 'Reload the page, then make the change again: the change named the '
+                       'frame on screen in a form the app does not read, so it was not saved.'),
+    'image': (409, 'Reopen {frame} and make the change again: the picture on screen was not '
+                   'the picture of {frame}, so the change was not saved.'),
+    'frame': (409, 'Reopen {frame} to see what it holds, then make the change again: it changed '
+                   'after this window loaded it, so the change was not saved.'),
+    'project': (409, 'Reload the page, then make the change again: the project was reopened or '
+                     'its label set changed after this window loaded {frame}, so the change was '
+                     'not saved.'),
+}
+
+
+def _short_hash(text):
+    """The first _BINDING_HEX_CHARS hex characters of sha256(text)."""
+    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()[:_BINDING_HEX_CHARS]
+
+
+def image_identity(filename):
+    """The identity of one frame's picture as the server would serve it now.
+
+    Built from the frame's name, the picture file's real path, its size and
+    its modification time, so a picture replaced on disk gets a new identity.
+    Stat only, no read of the pixels. A frame whose picture file is missing
+    gets an identity of its own name.
+
+    Args:
+        filename: the frame's file name.
+
+    Returns:
+        _BINDING_HEX_CHARS lowercase hex characters, or None for an unknown frame.
+    """
+    seg, _year = _find_segmentation(filename)
+    if seg is None:
+        return None
+    path = seg.get('image_path_abs') or ''
+    try:
+        st = os.stat(path) if path else None
+    except OSError:
+        st = None
+    if st is None:
+        return _short_hash('%s\0no picture' % filename)
+    return _short_hash('%s\0%s\0%d\0%d' % (filename, os.path.realpath(path), st.st_size, st.st_mtime_ns))
+
+
+def _project_part():
+    """The project part of every frame revision: the project folder and its
+    label set in order, so reopening another folder or changing the label set
+    refuses every window loaded before."""
+    labels = ','.join(str(code) for code in TARGET_SPECIES)
+    return _short_hash('%s\0%s' % (session.get('export_dir') or '', labels))
+
+
+def frame_revision(filename):
+    """The frame's revision now, '<project part>-<frame part>', or None for an
+    unknown frame. Any change to the frame by any path moves the frame part."""
+    seg, _year = _find_segmentation(filename)
+    if seg is None:
+        return None
+    content = json.dumps(seg, sort_keys=True, default=str)
+    return '%s-%s' % (_project_part(), _short_hash(content))
+
+
+def frame_binding(filename):
+    """What the page binds its edits of one frame to, read under the store
+    lock: {'image_id': ..., 'revision': ...}, either None when unknown."""
+    with _store_write_lock:
+        return {'image_id': image_identity(filename), 'revision': frame_revision(filename)}
+
+
+def _binding_refusal(filename):
+    """Why the current request may not change `filename`, or None when it
+    carries the picture identity and revision the server holds now.
+
+    Returns:
+        None, or (kind, status) with kind a key of _BINDING_REFUSALS. Never
+        guesses a binding for a request that sends none.
+    """
+    image = request.headers.get(IMAGE_HEADER, '')
+    revision = request.headers.get(REVISION_HEADER, '')
+    if not image or not revision:
+        return 'missing', _BINDING_REFUSALS['missing'][0]
+    if not _IMAGE_ID_RE.fullmatch(image) or not _REVISION_RE.fullmatch(revision):
+        return 'malformed', _BINDING_REFUSALS['malformed'][0]
+    if image != image_identity(filename):
+        return 'image', _BINDING_REFUSALS['image'][0]
+    held = frame_revision(filename)
+    if revision.partition('-')[0] != held.partition('-')[0]:
+        return 'project', _BINDING_REFUSALS['project'][0]
+    if revision != held:
+        return 'frame', _BINDING_REFUSALS['frame'][0]
+    return None
+
+
+def _bound_to_loaded_frame(view):
+    """Decorator for every route that changes one frame (its URL carries
+    <filename>): refuse the change unless it carries the picture identity and
+    the revision the server holds for that frame now, then answer with the
+    frame's next revision. The check, the change and the next revision run
+    under _store_write_lock, so of two changes sent from one revision the
+    first moves the revision and the second is refused. A refusal gives no
+    revision, so a stale window reloads the frame instead of retrying blindly.
+    An unknown frame passes to the route, which answers its own 404.
+    """
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        filename = kwargs.get('filename', '')
+        with _store_write_lock:
+            if _find_segmentation(filename)[0] is None:
+                return view(*args, **kwargs)
+            refused = _binding_refusal(filename)
+            if refused:
+                kind, status = refused
+                text = _BINDING_REFUSALS[kind][1].format(frame=os.path.basename(filename))
+                log('refused a change to %s: %s' % (filename, kind))
+                return jsonify({'ok': False, 'binding': kind, 'error': text}), status
+            resp = app.make_response(view(*args, **kwargs))
+            revision = frame_revision(filename)
+            if revision:
+                resp.headers[REVISION_HEADER] = revision
+            return resp
+    wrapper.binds_loaded_frame = True
+    return wrapper
 
 
 # ── Routes ───────────────────────────────────────────────────────
@@ -921,6 +1077,7 @@ def review_batch():
             n_accepted = sum(1 for m in seg.get('masks', []) if m.get('status') == 'accepted')
             images.append({
                 'filename': fn,
+                'image_id': image_identity(fn),
                 'year': year,
                 'n_masks': n_masks,
                 'n_pending': n_pending,
@@ -970,8 +1127,15 @@ def get_image_data(filename):
     # Pre-embed this image for fast refinement
     _ensure_image_embedded(filename)
 
+    # The masks and the binding are read together under the store lock, so
+    # the revision the page takes describes exactly the masks it shows.
+    with _store_write_lock:
+        masks = seg.get('masks', [])
+        binding = frame_binding(filename)
     return jsonify({
-        'masks': seg.get('masks', []),
+        'masks': masks,
+        'image_id': binding['image_id'],
+        'revision': binding['revision'],
         'image_width': seg.get('image_width', 0),
         'image_height': seg.get('image_height', 0),
         'reviewed': seg.get('reviewed', False),
@@ -980,24 +1144,69 @@ def get_image_data(filename):
     })
 
 
-@app.route('/api/image/<path:filename>/masks', methods=['PUT'])
-def update_masks(filename):
-    """Bulk update mask statuses (accept/reject).
+# The label codes the category popup offers beside the project's own labels
+# (the page's assignNewMaskCategory), and '' for its Unlabel key.
+POPUP_CATEGORY_CODES = ('SPO', 'MACA', 'GORG', 'TURF')
+# The relabel fields the popup writes; nothing else in a relabel entry is read.
+RELABEL_FIELDS = ('species', 'category', 'name')
 
-    Statuses only: this route reads `updates` and nothing else, so it carries no
-    relabel field and cannot write a species or a review flag. A relabel field
-    added here in future needs the same refusal POST /add carries, or the
-    2026-09-06 expert-review lock reopens on this app.
+
+def _relabel_refusal(relabel):
+    """The sentence refusing a masks PUT's relabel field, or '' when it may be saved.
+
+    Args:
+        relabel: the body's 'relabel' value, {mask id: {species, category, name}}.
+
+    Returns:
+        '' when relabel is a mapping of mappings whose species are each one of
+        the project's labels, a popup category code or '' and whose category
+        and name are text; else one sentence naming what was refused.
+    """
+    if not isinstance(relabel, dict) or not all(isinstance(v, dict) for v in relabel.values()):
+        return 'The label could not be read, so nothing was saved: pick the label again.'
+    allowed = set(TARGET_SPECIES) | set(POPUP_CATEGORY_CODES) | {''}
+    for mid, info in relabel.items():
+        code = info.get('species', '')
+        if not isinstance(code, str) or code.strip() not in allowed:
+            return (f"{code} is not one of this project's labels ({', '.join(TARGET_SPECIES)}) "
+                    f"or a popup category, so mask {mid} was not saved: pick its label again.")
+        if any(not isinstance(info.get(k, ''), str) for k in ('category', 'name')):
+            return f'The label of mask {mid} could not be read, so nothing was saved: pick it again.'
+    return ''
+
+
+@app.route('/api/image/<path:filename>/masks', methods=['PUT'])
+@_bound_to_loaded_frame
+def update_masks(filename):
+    """Bulk update mask statuses (accept/reject), with the popup's labels.
+
+    `updates` is {mask id: status}. The optional `relabel` is {mask id:
+    {species, category, name}}, the label the category popup picked for the
+    mask it accepts. A relabel that asks for an expert-review tag is refused
+    whole with the shared 409 (the 2026-09-06 lock POST /add carries), and
+    one whose code is not a project label or a popup category is refused
+    whole with 400; nothing in a refused request is applied.
     """
     seg, year = _find_segmentation(filename)
     if not seg:
         return jsonify({'error': 'not found'}), 404
 
-    data = request.json
+    data = request.json or {}
     updates = data.get('updates', {})  # {mask_id: status}
+    relabel = data.get('relabel', {})
+    if relabel is None:
+        relabel = {}
+    if isinstance(relabel, dict) and any(_review_tag_refused(info) for info in relabel.values()):
+        return _review_locked_response()
+    refusal = _relabel_refusal(relabel)
+    if refusal:
+        return jsonify({'ok': False, 'error': refusal}), 400
 
     for mask in seg.get('masks', []):
         mid = str(mask['id'])
+        for key in RELABEL_FIELDS:
+            if key in relabel.get(mid, {}):
+                mask[key] = relabel[mid][key].strip()
         if mid in updates:
             mask['status'] = updates[mid]
 
@@ -1029,6 +1238,7 @@ def update_masks(filename):
 
 
 @app.route('/api/image/<path:filename>/accept_all', methods=['POST'])
+@_bound_to_loaded_frame
 def accept_all_masks(filename):
     """Accept all pending masks for an image."""
     seg, year = _find_segmentation(filename)
@@ -1068,6 +1278,7 @@ def accept_all_masks(filename):
 
 
 @app.route('/api/image/<path:filename>/refine', methods=['POST'])
+@_bound_to_loaded_frame
 def refine_mask(filename):
     """Refine a mask with an additional positive/negative click."""
     seg, year = _find_segmentation(filename)
@@ -1158,6 +1369,7 @@ def refine_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/rebox', methods=['POST'])
+@_bound_to_loaded_frame
 def rebox_mask(filename):
     """Redraw a mask from a bounding box prompt."""
     seg, year = _find_segmentation(filename)
@@ -1223,6 +1435,7 @@ def rebox_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/draw_edit', methods=['POST'])
+@_bound_to_loaded_frame
 def draw_edit(filename):
     """TagLab-style freehand edit on the selected mask.
 
@@ -1322,6 +1535,7 @@ def draw_edit(filename):
 
 
 @app.route('/api/image/<path:filename>/undo_refine', methods=['POST'])
+@_bound_to_loaded_frame
 def undo_refine(filename):
     """Undo the last refinement click on a mask."""
     seg, year = _find_segmentation(filename)
@@ -1398,6 +1612,7 @@ def undo_refine(filename):
 
 
 @app.route('/api/image/<path:filename>/reset_mask', methods=['POST'])
+@_bound_to_loaded_frame
 def reset_mask(filename):
     """Reset a mask to its original SAM3 segmentation (discard all refinements)."""
     seg, year = _find_segmentation(filename)
@@ -1439,6 +1654,7 @@ def reset_mask(filename):
 
 
 @app.route('/api/image/<path:filename>/merge', methods=['POST'])
+@_bound_to_loaded_frame
 def merge_masks(filename):
     """Merge two masks into one."""
     seg, year = _find_segmentation(filename)
@@ -1479,6 +1695,7 @@ def merge_masks(filename):
 
 
 @app.route('/api/image/<path:filename>/merge_same_id', methods=['POST'])
+@_bound_to_loaded_frame
 def merge_same_id(filename):
     """Union OVERLAPPING masks that share the same species/label into one.
 
@@ -1616,14 +1833,20 @@ def reload_segmentations():
     if not disk_seg:
         return jsonify({'error': 'no on-disk segmentation for this frame'}), 404
 
-    merged_count, expert_count = _merge_imported_review_fields(
-        seg.get('masks', []), disk_seg.get('masks', []))
+    # The merge and the revision after it are read under the store lock, so
+    # the page binds its next change to exactly the masks it is given.
+    with _store_write_lock:
+        merged_count, expert_count = _merge_imported_review_fields(
+            seg.get('masks', []), disk_seg.get('masks', []))
+        masks = seg.get('masks', [])
+        revision = frame_revision(filename)
 
     return jsonify({
         'ok': True,
         'merged': merged_count,
         'expert': expert_count,
-        'masks': seg.get('masks', []),
+        'masks': masks,
+        'revision': revision,
     })
 
 
@@ -1708,6 +1931,7 @@ def _filter_exemplar_results(results, seg, species, category, threshold):
 
 
 @app.route('/api/image/<path:filename>/exemplar', methods=['POST'])
+@_bound_to_loaded_frame
 def exemplar_scan(filename):
     """Scan for similar regions. mode='this' uses one mask, mode='all' uses all accepted masks."""
     seg, year = _find_segmentation(filename)
@@ -1808,6 +2032,7 @@ def exemplar_scan(filename):
 
 
 @app.route('/api/image/<path:filename>/scrap', methods=['POST'])
+@_bound_to_loaded_frame
 def scrap_segmentation(filename):
     """Mark a frame as scrapped — excluded from review and export.
     Mirrors the step 4 scrap API so the two apps behave the same way.
@@ -1823,6 +2048,7 @@ def scrap_segmentation(filename):
 
 
 @app.route('/api/image/<path:filename>/unscrap', methods=['POST'])
+@_bound_to_loaded_frame
 def unscrap_segmentation(filename):
     seg, year = _find_segmentation(filename)
     if not seg:
@@ -1834,6 +2060,7 @@ def unscrap_segmentation(filename):
 
 
 @app.route('/api/image/<path:filename>/add', methods=['POST'])
+@_bound_to_loaded_frame
 def add_mask(filename):
     """Add a new mask at a click point (SAM3 point prompt).
 
@@ -2125,8 +2352,16 @@ def status():
 
 @app.route('/images/<path:filename>')
 def serve_image(filename):
-    """Serve raw image file."""
+    """Serve raw image file.
+
+    With ?image=<identity> (the page's own requests) the picture is served
+    only while it still has that identity, and refused with 409 otherwise,
+    so the picture a browser decodes under an identity is that picture.
+    """
     seg, year = _find_segmentation(filename)
+    wanted = request.args.get('image')
+    if seg and wanted is not None and wanted != image_identity(filename):
+        return jsonify({'error': 'This picture changed on disk. Reopen the frame.'}), 409
     if seg:
         path = seg.get('image_path_abs', '')
         if path and os.path.exists(path):

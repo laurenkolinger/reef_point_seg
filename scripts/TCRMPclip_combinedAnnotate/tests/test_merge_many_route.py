@@ -23,6 +23,8 @@ os.environ.setdefault('TCRMP_TARGET_SPECIES', 'PA'); os.environ.setdefault('TCRM
 # launches with the opener's initials, so seed them the same way.
 os.environ['TCRMP_REVIEWER'] = 'LO'
 import app as A
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 from mask_ops import rle_encode, rle_decode
 _fail = 0
 def check(c, m):

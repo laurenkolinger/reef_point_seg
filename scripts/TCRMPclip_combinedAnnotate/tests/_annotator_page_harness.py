@@ -19,7 +19,7 @@ top-level function can be lifted out verbatim and run against:
     held request fails as an abort when the caller's AbortController fires,
     as a browser's fetch does.
 
-Inputs: an app name ('combinedAnnotate' or 'editMasks') and a block of
+Inputs: an app name ('combinedAnnotate', 'editMasks' or 'segmentImages') and a block of
 scenario JavaScript. Outputs: the assembled harness text, and the node run's
 PASS/FAIL lines.
 
@@ -31,23 +31,33 @@ import subprocess
 import tempfile
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-APPS = ('combinedAnnotate', 'editMasks')
+APPS = ('combinedAnnotate', 'editMasks', 'segmentImages')
 NODE_CANDIDATES = ('node', '/usr/bin/node')
 NODE_TIMEOUT_S = 120
 
 # Top-level declarations the page's functions read, copied from the template
 # when it has them (a fallback only for a name the template lacks, so a test
 # never shadows the page's own value). MASK_WRITE_TIMEOUT_MS and
-# FRAME_REQUEST_TIMEOUT_MS are deliberately absent: the harness sets its own
+# FRAME_REQUEST_TIMEOUT_MS are deliberately absent (KEPT_PICTURE_WAIT_MS too):
+# the harness sets its own
 # short limits (the request limit above the write limit, as in the page) so
 # the no-answer scenarios run in a fraction of a second, and the suites check
 # the template's own values.
 TEMPLATE_CONSTANTS = ('CATEGORY_CODE_NAMES', 'DEFAULT_TARGET_CATEGORY', 'MASK_WRITE_FIELDS',
                       '_maskWritesInFlight', '_maskWriteState', '_maskWriteSeq',
-                      '_timedOutMaskIds', '_maskNotice', '_frameLoadSeq', '_frameLoading')
+                      '_timedOutMaskIds', '_maskNotice', '_frameLoadSeq', '_frameLoading',
+                      'decodedPicture', '_frameSendChain', 'IMAGE_HEADER', 'REVISION_HEADER',
+                      'KEPT_EDIT_NAMES', 'KEPT_PICTURE_POLL_MS', 'keptEdits')
 CONSTANT_FALLBACKS = {
     'CATEGORY_CODE_NAMES': "const CATEGORY_CODE_NAMES = {SPO: 'Sponge', MACA: 'Macroalgae', "
                            "GORG: 'Gorgonian', TURF: 'Turf'};",
+    # A page without save binding (editMasks) still runs the shared reset().
+    'decodedPicture': "let decodedPicture = null;",
+    '_frameSendChain': "const _frameSendChain = new Map();",
+    # A page that keeps no refused edit still runs the shared reset().
+    'keptEdits': "let keptEdits = [];",
+    # A page with no per-mask write queue (segmentImages) still runs quiet().
+    '_maskWritesInFlight': "const _maskWritesInFlight = new Map();",
 }
 KEYDOWN_OPENER = "document.addEventListener('keydown', e => {"
 KEYDOWN_CLOSER = "});"
@@ -229,12 +239,52 @@ const document = {
   body: new FakeEl('body'),
 };
 let windowClosed = false;
-const window = { location: { search: '', href: '' }, addEventListener() {},
+// Window listeners are kept by type, so a scenario can fire one (closeTab).
+const _winHandlers = {};
+const window = { location: { search: '', href: '' },
+                 addEventListener(type, fn) { (_winHandlers[type] = _winHandlers[type] || []).push(fn); },
                  close() { windowClosed = true; } };
+// Fire the page's beforeunload listeners as a closing tab does; true when one
+// asked the browser to warn (preventDefault or a returnValue).
+function closeTabWarns() {
+  const ev = {prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; }};
+  // The page's own listener: the harness loads its functions, not its
+  // top-level statements, so the registration line itself is not run here.
+  const handlers = (_winHandlers['beforeunload'] || []).slice();
+  if (typeof warnBeforeClose === 'function' && !handlers.includes(warnBeforeClose)) handlers.push(warnBeforeClose);
+  for (const fn of handlers) fn(ev);
+  return ev.prevented || ev.returnValue !== undefined;
+}
 const localStorage = { getItem() { return null; }, setItem() {} };
+// A picture decodes as soon as the running code yields, as a cached one does,
+// unless its frame is held (holdPicture): it then waits for releasePicture,
+// the picture that arrives late. A frame in failedPictures fires onerror.
+let heldPictures = new Set();
+let failedPictures = new Set();
+let _waitingPictures = [];
+function _pictureFile(pic) {
+  const hit = String(pic._src).match(/^\/images\/([^?]+)/);
+  return hit ? decodeURIComponent(hit[1]) : '';
+}
+function _decodePicture(pic) {
+  if (failedPictures.has(_pictureFile(pic))) { if (pic.onerror) pic.onerror(); return; }
+  pic.complete = true;
+  if (pic.onload) pic.onload();
+}
+function holdPicture(file) { heldPictures.add(file); }
+function releasePicture(file) {
+  heldPictures.delete(file);
+  const due = _waitingPictures.filter(p => _pictureFile(p) === file);
+  _waitingPictures = _waitingPictures.filter(p => _pictureFile(p) !== file);
+  due.forEach(_decodePicture);
+}
 globalThis.Image = class {
-  constructor() { this.complete = false; this.onload = null; this._src = ''; }
-  set src(v) { this._src = v; }
+  constructor() { this.complete = false; this.onload = null; this.onerror = null; this._src = ''; }
+  set src(v) {
+    this._src = v;
+    if (heldPictures.has(_pictureFile(this))) _waitingPictures.push(this);
+    else queueMicrotask(() => _decodePicture(this));
+  }
   get src() { return this._src; }
 };
 
@@ -245,14 +295,25 @@ globalThis.Image = class {
 // abort when the caller's AbortController fires.
 let fetchLog = [];
 let fetchPlan = [];
-function respondWith(spec) { fetchPlan.push(spec); return spec; }
+// A deferred answer can be released before its request arrives (the page may
+// still be waiting on an earlier write when the scenario releases it): the
+// answer is kept and given the moment the request comes, so a scenario never
+// races the page for the order of the two. `sent` turns true when the
+// request arrives, so a scenario can ask whether the page has sent it yet.
+function respondWith(spec) {
+  if (spec.deferred) spec._answer = new Promise(r => { spec.release = r; });
+  fetchPlan.push(spec);
+  return spec;
+}
 // The queued answer the next fetch to `url` takes, or -1 when none matches.
 function _planIndex(url) {
   return fetchPlan.findIndex(p => (!p.url || String(url) === p.url)
                                   && (!p.match || String(url).includes(p.match)));
 }
 function _resp(spec) {
+  const heads = spec.headers || {};
   return { ok: spec.status >= 200 && spec.status < 300, status: spec.status,
+           headers: { get: (k) => (k in heads ? heads[k] : null) },
            json: async () => { if (spec.body === undefined) throw new SyntaxError('not JSON');
                                return JSON.parse(JSON.stringify(spec.body)); } };
 }
@@ -266,7 +327,9 @@ function _abortable(o, rej) {
 }
 function _waitable(spec, o) {
   return new Promise((res, rej) => {
-    spec.release = (s) => (s.throws ? rej(new TypeError('Failed to fetch')) : res(_resp(s)));
+    const answer = (s) => (s.throws ? rej(new TypeError('Failed to fetch')) : res(_resp(s)));
+    spec.sent = true;
+    if (spec._answer) spec._answer.then(answer); else spec.release = answer;
     _abortable(o, rej);
   });
 }
@@ -282,6 +345,34 @@ let serverHangPuts = 0;
 let serverWriteDelayMs = 0;
 let failGets = new Set();
 let hangGets = new Set();
+// With serverBinding on, the fake server keeps each frame's image_id and a
+// revision ('<frame>-r<n>'), refuses a /masks or merge write whose binding
+// headers differ (409, as app.py does) and answers the next revision.
+let serverBinding = false;
+const STALE_TEXT = 'Reopen the frame to see what it holds, then make the change again: '
+  + 'it changed after this window loaded it, so the change was not saved.';
+function _bindingRefusal(frame, o) {
+  if (!serverBinding) return null;
+  const h = o.headers || {};
+  const image = h['X-Annotator-Image'], revision = h['X-Annotator-Revision'];
+  if (!image || !revision) return {status: 428, body: {ok: false, binding: 'missing', error: 'Reload the page.'}};
+  if (image !== frame.image_id) return {status: 409, body: {ok: false, binding: 'image', error: 'Reopen the frame.'}};
+  if (revision !== frame.revision) return {status: 409, body: {ok: false, binding: 'frame', error: STALE_TEXT}};
+  return null;
+}
+// Apply one write under the binding rule, and answer the next revision.
+function _boundWrite(file, o, apply) {
+  const frame = serverFrames[file];
+  const refused = frame ? _bindingRefusal(frame, o) : null;
+  if (refused) return refused;
+  const out = apply();
+  if (serverBinding && frame && out.status < 300) {
+    const n = Number(String(frame.revision).split('-r').pop()) + 1;
+    frame.revision = file + '-r' + n;
+    out.headers = {'X-Annotator-Revision': frame.revision};
+  }
+  return out;
+}
 const getGates = {};
 function gate(file) { let open; const p = new Promise(r => { open = r; }); getGates[file] = {p, open}; }
 function openGate(file) { const g = getGates[file]; if (g) { delete getGates[file]; g.open(); } }
@@ -314,32 +405,77 @@ function _serverMerge(file, ids) {
                               removed_id: removed[0], removed_ids: removed}};
 }
 // A write the server applies once serverWriteDelayMs has passed, whether or
-// not the caller gave up meanwhile, as a busy server does.
+// not the caller gave up meanwhile, as a busy server does. _serverPending
+// counts the slow writes not yet applied, so a scenario can wait for the
+// server to go quiet (quiet()) instead of guessing a time.
+// serverWriteTurns slows a write by event-loop turns instead of time: the
+// answer still comes after the page has moved on, but no timer of the page
+// (its write wait, its request limit) can overtake it on a loaded machine.
+let _serverPending = 0;
+let serverWriteTurns = 0;
+function _afterTurns(n) {
+  return new Promise(done => {
+    let left = n;
+    const step = () => { left -= 1; if (left <= 0) done(); else setImmediate(step); };
+    setImmediate(step);
+  });
+}
+// holdWrites() keeps every write the server receives unapplied until
+// releaseWrites(), so a scenario can let a page timer run out first in a
+// fixed order, on any machine.
+let _heldWrites = null;
+function holdWrites() { _heldWrites = []; }
+function releaseWrites() { const due = _heldWrites || []; _heldWrites = null; due.forEach(f => f()); }
 function _slowWrite(apply, o) {
+  if (_heldWrites) {
+    _serverPending += 1;
+    return new Promise((res, rej) => {
+      _heldWrites.push(() => { _serverPending -= 1; res(_resp(apply())); });
+      _abortable(o, rej);
+    });
+  }
+  if (serverWriteTurns) {
+    _serverPending += 1;
+    return new Promise((res, rej) => {
+      _afterTurns(serverWriteTurns).then(() => { _serverPending -= 1; res(_resp(apply())); });
+      _abortable(o, rej);
+    });
+  }
   if (!serverWriteDelayMs) return Promise.resolve(_resp(apply()));
+  _serverPending += 1;
   return new Promise((res, rej) => {
-    setTimeout(() => res(_resp(apply())), serverWriteDelayMs);
+    setTimeout(() => { _serverPending -= 1; res(_resp(apply())); }, serverWriteDelayMs);
     _abortable(o, rej);
   });
 }
 function _serverAnswer(url, o) {
+  // A model or drawn edit (draw_edit, add, add_box, refine, rebox,
+  // undo_refine) under the binding rule: refused when stale, else a plain
+  // ok answer with the next revision, unless the scenario queued its own.
+  const edit = String(url).match(/^\/api\/image\/([^/]+?)\/(draw_edit|add|add_box|refine|rebox|undo_refine)$/);
+  if (edit && serverBinding && _planIndex(url) < 0) {
+    const file = decodeURIComponent(edit[1]);
+    return _slowWrite(() => _boundWrite(file, o, () => ({status: 200, body: {ok: true}})), o);
+  }
   const hit = String(url).match(/^\/api\/image\/([^/]+?)(\/masks|\/merge|\/merge_many)?$/);
   if (hit) {
     const file = decodeURIComponent(hit[1]);
     if (hit[2] === '/masks') {
       if (serverHangPuts > 0) { serverHangPuts -= 1; return _waitable({}, o); }
-      return _slowWrite(() => _serverPut(file, JSON.parse(o.body)), o);
+      return _slowWrite(() => _boundWrite(file, o, () => _serverPut(file, JSON.parse(o.body))), o);
     }
     // A merge answer the scenario queued itself wins over the fake server's.
     if (hit[2] && _planIndex(url) < 0) {
       const b = JSON.parse(o.body);
-      return _slowWrite(() => _serverMerge(file, b.mask_ids || [b.mask_id_a, b.mask_id_b]), o);
+      return _slowWrite(() => _boundWrite(file, o, () => _serverMerge(file, b.mask_ids || [b.mask_id_a, b.mask_id_b])), o);
     }
     if (hit[2]) return null;
     if (failGets.has(file)) return Promise.reject(new TypeError('Failed to fetch'));
     if (hangGets.has(file)) return _waitable({}, o);
+    // The real server's GET always gives the picture identity and revision.
     const snapshot = serverFrames[file]
-      ? {status: 200, body: JSON.parse(JSON.stringify(serverFrames[file]))}
+      ? {status: 200, body: Object.assign({image_id: 'img-' + file, revision: file + '-r0'},
+                                          JSON.parse(JSON.stringify(serverFrames[file])))}
       : {status: 404, body: {error: 'not found'}};
     const answer = () => _resp(snapshot);
     const g = getGates[file];
@@ -351,7 +487,8 @@ function _serverAnswer(url, o) {
 }
 globalThis.fetch = (url, opts) => {
   const o = opts || {};
-  fetchLog.push({ url, method: o.method || 'GET', body: o.body ? JSON.parse(o.body) : null });
+  fetchLog.push({ url, method: o.method || 'GET', body: o.body ? JSON.parse(o.body) : null,
+                  headers: Object.assign({}, o.headers || {}) });
   if (serverFrames) {
     const served = _serverAnswer(url, o);
     if (served) return served;
@@ -368,6 +505,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // ---- the page's own globals, as a fresh frame leaves them ----
 const MASK_WRITE_TIMEOUT_MS = 200;
 const FRAME_REQUEST_TIMEOUT_MS = 500;
+const KEPT_PICTURE_WAIT_MS = 300;
 const REVIEW_TAGGING_ENABLED = false;
 const REVIEW_LOCKED_MSG = 'Flagging for expert review is temporarily unavailable. VICARIUS is accepting no new review tags.';
 const ORCHESTRATOR_URL = '';
@@ -381,7 +519,7 @@ const TARGET_LABELS = [
 ];
 const _knownLabelNames = {PA: 'Porites astreoides', AT: 'Agaricia tenuifolia', LRN: 'Learned name'};
 const BINOMIAL_COMMON_WORDS = [];
-let images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
+let images = [{filename: 'F1.jpg', image_id: 'img-F1.jpg'}, {filename: 'F2.jpg', image_id: 'img-F2.jpg'}];
 let currentIdx = 0;
 let currentData = null;
 let img = null;
@@ -472,22 +610,33 @@ const statusEl = () => document.getElementById('status-text');
 // the file it came from.
 function reset(masks, file) {
   fetchLog = []; fetchPlan = []; flushes = 0; serverFrames = null; serverBatch = null;
-  serverHangPuts = 0; serverWriteDelayMs = 0; failGets = new Set(); hangGets = new Set();
+  serverHangPuts = 0; serverWriteDelayMs = 0; serverWriteTurns = 0; _heldWrites = null; failGets = new Set(); hangGets = new Set();
+  serverBinding = false; heldPictures = new Set(); failedPictures = new Set(); _waitingPictures = [];
+  _frameSendChain.clear();
+  keptEdits.length = 0;
   windowClosed = false; exportConfirmOpened = 0;
   scanReviewIdx = -1; _committingCandidate = false;
   for (const k of Object.keys(_els)) delete _els[k];
-  images = [{filename: 'F1.jpg'}, {filename: 'F2.jpg'}];
+  images = [{filename: 'F1.jpg', image_id: 'img-F1.jpg'}, {filename: 'F2.jpg', image_id: 'img-F2.jpg'}];
   const name = file || 'F1.jpg';
   currentIdx = images.findIndex(f => f.filename === name);
-  currentData = {masks, filename: name}; selectedMask = -1;
+  currentData = boundFrame(masks, name); selectedMask = -1;
   pendingAddMaskIdx = -1; pendingScanCandidateIdx = -1; scanCandidates = []; keptCandidates = [];
   recentlyDeletedIds = new Set(); checkedMaskIds = new Set(); unlabeledSet = new Set();
 }
+// A loaded frame whose picture has decoded, as selectImage leaves it: it
+// carries its picture's identity and revision, and the picture on screen is
+// its own (save binding).
+function boundFrame(masks, file) {
+  decodedPicture = {filename: file, imageId: 'img-' + file};
+  return {masks, filename: file, image_id: 'img-' + file, revision: file + '-r0',
+          decodedImageId: 'img-' + file};
+}
 // The page as it is after a switch to another frame has finished loading.
 function switchTo(file, masks) {
-  if (!images.some(f => f.filename === file)) images.push({filename: file});
+  if (!images.some(f => f.filename === file)) images.push({filename: file, image_id: 'img-' + file});
   currentIdx = images.findIndex(f => f.filename === file);
-  currentData = {masks, filename: file};
+  currentData = boundFrame(masks, file);
 }
 function pressKey(key, repeat) {
   for (const h of (_docHandlers.keydown || [])) {
@@ -496,6 +645,24 @@ function pressKey(key, repeat) {
   }
 }
 const puts = () => fetchLog.filter(c => c.method === 'PUT');
+// Wait until the fake server has applied every slow write and the page has
+// nothing out or waiting its turn, or until QUIET_LIMIT_MS has passed. A
+// fixed sleep raced the page on a loaded machine: a chain of slow writes
+// each starts only when the one before it is answered, so a sleep that
+// began first could end before the chain did.
+const QUIET_LIMIT_MS = 10000;
+async function quiet() {
+  const until = Date.now() + QUIET_LIMIT_MS;
+  while (Date.now() < until) {
+    await settle();
+    if (_serverPending === 0 && _maskWritesInFlight.size === 0 && _frameSendChain.size === 0) {
+      await settle();
+      if (_serverPending === 0 && _maskWritesInFlight.size === 0 && _frameSendChain.size === 0) return true;
+    }
+    await sleep(5);
+  }
+  return false;
+}
 """
 
 TAIL = r"""

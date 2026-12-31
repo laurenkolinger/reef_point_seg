@@ -118,6 +118,8 @@ with open(os.path.join(_SEG_DIR, 'segmentations.json'), 'w') as f:
     json.dump(_seg_dict, f)
 
 import app as A  # noqa: E402
+import _bound_client  # binds each frame change as the page does (A03)
+_bound_client.install(A)
 
 _fail = 0
 def check(cond, msg):

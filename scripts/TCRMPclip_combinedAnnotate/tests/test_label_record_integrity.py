@@ -68,6 +68,8 @@ def _import_app(app_dir):
     sys.path.insert(0, src)
     try:
         import app as A
+        import _bound_client  # binds each frame change as the page does (A03)
+        _bound_client.install(A)
     finally:
         sys.path.remove(src)
     return A
