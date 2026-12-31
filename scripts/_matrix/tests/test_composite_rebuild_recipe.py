@@ -1,0 +1,258 @@
+"""A training set is rebuilt from its own recipe under today's rules (A05).
+
+A set built before the rule of 2026-12-31 (a negative is only a frame a
+person recorded absent for every label, signed and dated, on a frame marked
+reviewed) can still hold empty label files for frames nobody finished. The
+rebuild reads the set's own composite.json (labels, mask sources, and the
+projects it drew from), builds the set again under its own name with
+today's rules, puts it in place in one step, moves the set it replaced to
+_composite/_superseded/<stamp>/, and says in one sentence how many of its
+negatives are no longer negatives. A set with no readable recipe, an
+unknown set and a request without initials are refused with a sentence and
+change nothing. The label matrix page offers the rebuild on every set row.
+
+Run with:
+  env/bin/python scripts/_matrix/tests/test_composite_rebuild_recipe.py
+"""
+
+import os as _iso_os
+import sys as _iso_sys
+_iso_dir = _iso_os.path.dirname(_iso_os.path.abspath(__file__))
+while _iso_os.path.basename(_iso_dir) != 'scripts' and _iso_dir != _iso_os.path.dirname(_iso_dir):
+    _iso_dir = _iso_os.path.dirname(_iso_dir)
+_iso_sys.path.insert(0, _iso_os.path.join(_iso_dir, 'tests'))
+import _isolation
+_isolation.install()
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+
+
+def _blocked(*_a, **_k):
+    raise RuntimeError("subprocess blocked in tests")
+
+
+subprocess.run = _blocked
+subprocess.Popen = _blocked
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SCRIPTS = os.path.abspath(os.path.join(_HERE, "..", ".."))
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+from _matrix.tests._fixture_cell import make_image, make_project, mask, seg_entry, write  # noqa: E402
+
+_fail = 0
+_pass = 0
+AT = "2026-10-05T20:37:00-04:00"
+RUN = "run_oct_20261004_aaaaaa"
+N = {n: f"TCRMP20161003_clip_BPT_T{n}.jpg" for n in range(101, 106)}
+STEM = {n: os.path.splitext(v)[0] for n, v in N.items()}
+
+
+def check(c, m):
+    global _fail, _pass
+    print(("  PASS " if c else "  FAIL ") + m)
+    if c:
+        _pass += 1
+    else:
+        _fail += 1
+
+
+def absent():
+    return {"outcome": "not_found", "reviewed": True, "source": "step4test", "reviewer": "AT", "at": AT}
+
+
+def seg_path(root):
+    return os.path.join(root, RUN, "step4test_combinedAnnotate", "segmentations", "segmentations.json")
+
+
+def fresh_root():
+    """One project: two outlined frames and two frames recorded absent and reviewed."""
+    root = tempfile.mkdtemp(prefix="a05_recipe_")
+    pdir = make_project(root, RUN, "oct", "oct", target_species="PA")
+    raw = os.path.join(pdir, "step4test_combinedAnnotate", "routed_input", "raw")
+    segs = {
+        N[101]: seg_entry(make_image(raw, N[101]), [mask(0, "PA")]),
+        N[102]: seg_entry(make_image(raw, N[102]), [], label_outcomes={"PA": absent()}),
+        N[103]: seg_entry(make_image(raw, N[103]), [], label_outcomes={"PA": absent()}),
+        N[104]: seg_entry(make_image(raw, N[104]), [mask(1, "PA")]),
+    }
+    write(seg_path(root), json.dumps(segs, indent=1))
+    return root
+
+
+def unfinish(root, name):
+    """Turn a confirmed negative into the October case: absent signed, frame not reviewed."""
+    with open(seg_path(root)) as fh:
+        segs = json.load(fh)
+    segs[name]["reviewed"] = False
+    write(seg_path(root), json.dumps(segs, indent=1))
+
+
+def view(d):
+    out = {}
+    for sub in ("all_images", "all_labels"):
+        for n in sorted(os.listdir(os.path.join(d, sub))):
+            with open(os.path.join(d, sub, n), "rb") as fh:
+                out[sub + "/" + n] = hashlib.sha256(fh.read()).hexdigest()
+    with open(os.path.join(d, "composite.json"), "rb") as fh:
+        out["composite.json"] = hashlib.sha256(fh.read()).hexdigest()
+    return out
+
+
+def meta(d):
+    with open(os.path.join(d, "composite.json")) as fh:
+        return json.load(fh)
+
+
+def rebuild_keeps_the_recipe_and_drops_what_today_leaves_out():
+    import _export_release as R
+    from _matrix.composite import build_composite, composite_root, rebuild_from_recipe
+    root = fresh_root()
+    try:
+        build_composite(root, "set_r", ["PA"], by="LO", source_types=["manual_click"])
+        d = os.path.join(composite_root(root), "set_r")
+        before = meta(d)
+        check(sorted(before["negatives"]) == [STEM[102], STEM[103]], f"two negatives at first: {before['negatives']}")
+        unfinish(root, N[103])
+        res = rebuild_from_recipe(root, "set_r", "AL")
+        after = meta(d)
+        check(after["labels"] == ["PA"], f"the rebuild keeps the set's labels: {after['labels']}")
+        check(after["source_types"] == ["manual_click"], f"and its mask sources: {after['source_types']}")
+        check(after["project_filter"] == before["projects"],
+              f"and draws on the projects the set drew from: {after['project_filter']} {before['projects']}")
+        check(after["by"] == "AL", f"it records who rebuilt it: {after['by']}")
+        check(len(after.get("history") or []) == 1 and after["history"][0].get("by") == "LO",
+              f"the earlier build is kept in its history: {after.get('history')}")
+        check(after["negatives"] == [STEM[102]], f"the unfinished frame is no longer a negative: {after['negatives']}")
+        check(res.get("negatives_dropped") == [STEM[103]], f"the result names it: {res.get('negatives_dropped')}")
+        check(res.get("n_negatives_before") == 2 and res.get("n_negatives") == 1,
+              f"and counts before and after: {res.get('n_negatives_before')} {res.get('n_negatives')}")
+        note = res.get("rebuild_sentence") or ""
+        check(note.count(". ") == 0 and note.endswith(".") and "1 negative" in note and "_superseded" in note,
+              f"one sentence says how many negatives left and where the old set is: {note!r}")
+        held = os.path.join(composite_root(root), "_superseded")
+        check(any(os.path.basename(r) == "set_r" for r, _d, _f in os.walk(held)),
+              "the set it replaced is in _superseded, not removed")
+        v = R.training_view(d)
+        check(v.source == "release" and sorted(v.names) == sorted([N[101], N[102], N[104]]),
+              f"Train reads the rebuilt set by its release: {sorted(v.names)}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def a_set_built_from_every_project_keeps_its_projects():
+    from _matrix.composite import build_composite, composite_root, rebuild_from_recipe
+    root = fresh_root()
+    try:
+        build_composite(root, "set_all", ["PA"], by="LO")
+        d = os.path.join(composite_root(root), "set_all")
+        before = meta(d)
+        check(before["project_filter"] is None, "built from every project, the set records no filter")
+        make_project(root, "run_new_20261230_bbbbbb", "new", "new", target_species="PA")
+        res = rebuild_from_recipe(root, "set_all", "AL")
+        after = meta(d)
+        check(after["project_filter"] == before["projects"],
+              f"a project made since stays out: {after['project_filter']}")
+        check(res.get("negatives_dropped") == [], f"nothing changed, nothing dropped: {res.get('negatives_dropped')}")
+        check("0 negatives" in (res.get("rebuild_sentence") or ""), f"and it says so: {res.get('rebuild_sentence')!r}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def refusals_change_nothing():
+    from _matrix.composite import build_composite, composite_root, rebuild_from_recipe
+    root = fresh_root()
+    try:
+        build_composite(root, "set_x", ["PA"], by="LO")
+        d = os.path.join(composite_root(root), "set_x")
+        before = view(d)
+        for bad in ('{"labels": "PA"}', '{"labels": []}', 'not json', '[]'):
+            with open(os.path.join(d, "composite.json")) as fh:
+                keep = fh.read()
+            write(os.path.join(d, "composite.json"), bad)
+            shot = view(d)
+            try:
+                rebuild_from_recipe(root, "set_x", "AL")
+                check(False, f"a recipe of {bad!r} is refused")
+            except ValueError as e:
+                check("recipe" in str(e) and str(e).endswith("."), f"a recipe of {bad!r} is refused with a sentence: {e}")
+            check(view(d) == shot, f"and the set is as it was ({bad!r})")
+            write(os.path.join(d, "composite.json"), keep)
+        check(view(d) == before, "the set is exactly as it was after every refusal")
+        try:
+            rebuild_from_recipe(root, "no_such_set", "AL")
+            check(False, "an unknown set is refused")
+        except FileNotFoundError as e:
+            check("no_such_set" in str(e), f"an unknown set is refused, naming it: {e}")
+        for by in ("", "A1", "ABCDE", None):
+            try:
+                rebuild_from_recipe(root, "set_x", by)
+                check(False, f"initials {by!r} are refused")
+            except ValueError as e:
+                check("initials" in str(e), f"initials {by!r} are refused: {e}")
+        check(view(d) == before, "and none of them touched the set")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def the_route_and_the_page():
+    from flask import Flask
+    from _matrix import blueprint as bpmod
+    from _matrix.composite import build_composite
+    root = fresh_root()
+    try:
+        build_composite(root, "set_w", ["PA"], by="LO")
+        unfinish(root, N[102])
+        app = Flask("a05_recipe_routes")
+        app.register_blueprint(bpmod.make_blueprint(lambda: {"inprocess_root": root}, log_fn=lambda m: None),
+                               url_prefix="/matrix")
+        c = app.test_client()
+        r = c.post("/matrix/api/composite/set_w/rebuild", json={})
+        check(r.status_code == 400 and "initials" in (r.get_json() or {}).get("error", ""),
+              f"no initials -> 400 with a sentence: {r.status_code} {r.get_json()}")
+        r = c.post("/matrix/api/composite/no_such_set/rebuild", json={"by": "AL"})
+        check(r.status_code == 404, f"an unknown set -> 404: {r.status_code}")
+        r = c.post("/matrix/api/composite/..%2Fescape/rebuild", json={"by": "AL"})
+        check(r.status_code in (400, 404), f"a name that leaves the set folder is refused: {r.status_code}")
+        r = c.post("/matrix/api/composite/set_w/rebuild", json={"by": "al"})
+        body = r.get_json() or {}
+        check(r.status_code == 200 and body.get("negatives_dropped") == [STEM[102]],
+              f"a rebuild -> 200 naming the negative that left: {r.status_code} {body.get('negatives_dropped')}")
+        check("rebuild_sentence" in body and body.get("by") == "AL", f"with its sentence, initials upper-cased: {body.get('by')}")
+        with open(os.path.join(_SCRIPTS, "_matrix", "static", "matrix_stats.js"), encoding="utf-8") as fh:
+            js = fh.read()
+        check("'/api/composite/' + encodeURIComponent(c.name) + '/rebuild'" in js,
+              "every set row posts its own rebuild route")
+        i = js.find("Rebuild with today's rules")
+        check(i > 0, "the row's button reads Rebuild with today's rules")
+        tip = js.rfind("title:", 0, i)
+        check(tip > 0 and js[tip:i].count("Press this to rebuild") == 1,
+              "and carries a tooltip that opens with what to press and what it does")
+        check("rebuild_sentence" in js, "the row shows the rebuild's sentence")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main():
+    for fn in (rebuild_keeps_the_recipe_and_drops_what_today_leaves_out,
+               a_set_built_from_every_project_keeps_its_projects, refusals_change_nothing,
+               the_route_and_the_page):
+        print(f"\n== {fn.__name__}")
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            check(False, f"{fn.__name__} ran to the end: {e}\n{traceback.format_exc()}")
+    print(f"\n{_pass} passed, {_fail} failed")
+    sys.exit(1 if _fail else 0)
+
+
+if __name__ == "__main__":
+    main()
