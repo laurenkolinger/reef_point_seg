@@ -38,20 +38,24 @@ NODE_TIMEOUT_S = 120
 # Top-level declarations the page's functions read, copied from the template
 # when it has them (a fallback only for a name the template lacks, so a test
 # never shadows the page's own value). MASK_WRITE_TIMEOUT_MS and
-# FRAME_REQUEST_TIMEOUT_MS are deliberately absent: the harness sets its own
+# FRAME_REQUEST_TIMEOUT_MS are deliberately absent (KEPT_PICTURE_WAIT_MS too):
+# the harness sets its own
 # short limits (the request limit above the write limit, as in the page) so
 # the no-answer scenarios run in a fraction of a second, and the suites check
 # the template's own values.
 TEMPLATE_CONSTANTS = ('CATEGORY_CODE_NAMES', 'DEFAULT_TARGET_CATEGORY', 'MASK_WRITE_FIELDS',
                       '_maskWritesInFlight', '_maskWriteState', '_maskWriteSeq',
                       '_timedOutMaskIds', '_maskNotice', '_frameLoadSeq', '_frameLoading',
-                      'decodedPicture', '_frameSendChain', 'IMAGE_HEADER', 'REVISION_HEADER')
+                      'decodedPicture', '_frameSendChain', 'IMAGE_HEADER', 'REVISION_HEADER',
+                      'KEPT_EDIT_NAMES', 'KEPT_PICTURE_POLL_MS', 'keptEdits')
 CONSTANT_FALLBACKS = {
     'CATEGORY_CODE_NAMES': "const CATEGORY_CODE_NAMES = {SPO: 'Sponge', MACA: 'Macroalgae', "
                            "GORG: 'Gorgonian', TURF: 'Turf'};",
     # A page without save binding (editMasks) still runs the shared reset().
     'decodedPicture': "let decodedPicture = null;",
     '_frameSendChain': "const _frameSendChain = new Map();",
+    # A page that keeps no refused edit still runs the shared reset().
+    'keptEdits': "let keptEdits = [];",
 }
 KEYDOWN_OPENER = "document.addEventListener('keydown', e => {"
 KEYDOWN_CLOSER = "});"
@@ -453,6 +457,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 // ---- the page's own globals, as a fresh frame leaves them ----
 const MASK_WRITE_TIMEOUT_MS = 200;
 const FRAME_REQUEST_TIMEOUT_MS = 500;
+const KEPT_PICTURE_WAIT_MS = 300;
 const REVIEW_TAGGING_ENABLED = false;
 const REVIEW_LOCKED_MSG = 'Flagging for expert review is temporarily unavailable. VICARIUS is accepting no new review tags.';
 const ORCHESTRATOR_URL = '';
@@ -560,6 +565,7 @@ function reset(masks, file) {
   serverHangPuts = 0; serverWriteDelayMs = 0; failGets = new Set(); hangGets = new Set();
   serverBinding = false; heldPictures = new Set(); failedPictures = new Set(); _waitingPictures = [];
   _frameSendChain.clear();
+  keptEdits.length = 0;
   windowClosed = false; exportConfirmOpened = 0;
   scanReviewIdx = -1; _committingCandidate = false;
   for (const k of Object.keys(_els)) delete _els[k];
