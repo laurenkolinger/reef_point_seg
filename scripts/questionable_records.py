@@ -56,7 +56,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS_DIR not in sys.path:
@@ -101,8 +101,11 @@ PROPOSED_PREFIX = 'proposed: '
 # labels (scripts/TCRMPclip_segmentImages/src/app.py, POPUP_CATEGORY_CODES;
 # a test holds the two equal).
 POPUP_CATEGORY_CODES = ('SPO', 'MACA', 'GORG', 'TURF')
-INITIALS_RE = re.compile(r'^[A-Za-z]{2,4}$')
-DECIDED_AT_RE = re.compile(r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}')
+INITIALS_RE = re.compile(r'^[A-Z]{2,4}$')
+# A signed time: a date and a time to the minute or second, then AST or an
+# offset such as -04:00 or +0000 (2027-01-01 10:00 AST, 2027-01-01T10:00:00-04:00).
+DECIDED_AT_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*(AST|[+-]\d{2}:?\d{2})$')
+MAX_OFFSET_HOURS = 14
 TEST_NAME_RE = re.compile(r'test', re.IGNORECASE)
 MAX_DECISIONS_BYTES = 50 * 1024 * 1024
 COORD_PLACES = 5  # label coordinates are compared to five decimals (exports write six)
@@ -661,7 +664,7 @@ def list_records(root, owner=None, only=None, findings=None, hints=None):
     if not os.path.isdir(root):
         raise DecisionError(f"The projects folder {root} is not a folder, so nothing was listed.")
     if only is None and not (isinstance(owner, str) and INITIALS_RE.match(owner)):
-        raise DecisionError(f"The owner {owner!r} is not two to four letters, so nothing was listed.")
+        raise DecisionError(f"The owner {owner!r} is not two to four capital letters, so nothing was listed.")
     sources, index = gather_sources(root, owner, only)
     findings = run_integrity(root) if findings is None else findings
     hints = read_hints(find_predictions(root)) if hints is None else hints
@@ -774,6 +777,26 @@ def read_decisions(path):
     return _read_decisions(path)[0]
 
 
+def signed_time(text):
+    """The datetime a decided_at cell names, or None when it is not a real
+    calendar date and time with AST or an offset."""
+    m = DECIDED_AT_RE.match(text or '')
+    if not m:
+        return None
+    day, clock, zone = m.groups()
+    try:
+        when = datetime.strptime(f"{day} {clock}", '%Y-%m-%d %H:%M:%S' if clock.count(':') == 2 else '%Y-%m-%d %H:%M')
+    except ValueError:
+        return None
+    if zone == 'AST':
+        return when.replace(tzinfo=R.AST)
+    sign = -1 if zone[0] == '-' else 1
+    hours, minutes = int(zone[1:3]), int(zone[-2:])
+    if hours > MAX_OFFSET_HOURS or minutes >= 60:
+        return None
+    return when.replace(tzinfo=timezone(sign * timedelta(hours=hours, minutes=minutes)))
+
+
 def row_problem(row, known_codes=None):
     """Why one row's decision cannot be applied, '' when it is decided and valid,
     or None when it is undecided."""
@@ -792,9 +815,9 @@ def row_problem(row, known_codes=None):
             return f"{where} reads relabel with no relabel_to"
         if known_codes is not None and target not in known_codes:
             return f"{where} reads relabel to {target}, which is not one of its source's labels ({', '.join(sorted(known_codes))})"
-    if not INITIALS_RE.match(row['decided_by']) or not DECIDED_AT_RE.match(row['decided_at']):
-        return (f"{where} is not signed: decided_by takes two to four letters and decided_at a time such as "
-                "2027-01-01 10:00 AST")
+    if not INITIALS_RE.match(row['decided_by']) or signed_time(row['decided_at']) is None:
+        return (f"{where} is not signed: decided_by takes two to four capital letters and decided_at a real date "
+                "and time with its zone, such as 2027-01-01 10:00 AST")
     return ''
 
 
@@ -1101,7 +1124,7 @@ def cmd_list(args):
     hints = read_hints(args.predictions if args.predictions else find_predictions(args.root))
     _step(1, f"{_plural(len(hints.read), 'prediction file')} read to order the review"
              + ''.join(f"; left out {path}: {why}" for path, why in hints.skipped))
-    rows = list_records(args.root, owner=args.owner, hints=hints)
+    rows = list_records(args.root, owner=args.owner.upper(), hints=hints)
     _step(2, f"{_plural(len({r['scope'] for r in rows}), 'source')} read under {args.root}")
     if args.carry:
         rows = carry_decisions(rows, read_decisions(args.carry))
