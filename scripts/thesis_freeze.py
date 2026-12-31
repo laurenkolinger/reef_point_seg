@@ -25,9 +25,16 @@ Outputs: make writes the freeze file (JSON, read only) and prints its counts;
 
 Splits follow the training step's frozen holdout (pinned_split.py): transect 5
 is validation, transect 6 is test, every other image is training, unless a
-split manifest pins it. The holdout statement records which sites are in both
-training and a holdout split, because such a split cannot show generalization
-to reef sites the model has not seen.
+split manifest by transect pins it; a manifest in another mode, an image
+pinned twice and a split that puts one transect in two splits are refused.
+The holdout statement records which sites are in both training and a holdout
+split, because such a split cannot show generalization to reef sites the
+model has not seen.
+
+An image whose project never asked a thesis class is recorded as not asked
+for it and is never one of its negatives; an image any release excluded is
+frozen from none. A version name is used once in a folder, and a second
+freeze in a folder names the one it replaces.
 """
 import argparse
 import hashlib
@@ -51,10 +58,20 @@ import pinned_split as PS  # noqa: E402
 import questionable_records as Q  # noqa: E402
 
 FREEZE_KIND = 'vega_thesis_freeze'
-SCHEMA_VERSION = 1
+# 2 (2026-12-31): images carry not_asked, the freeze carries asked, the split
+# its mode, pinned count and pins naming no frozen image, and each exclusion the
+# releases it was also left out of.
+SCHEMA_VERSION = 2
 VALID_TRANSECTS, TEST_TRANSECTS = {5}, {6}
 CODE_RE = re.compile(r'^[A-Za-z0-9_]{1,16}$')
+VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 SITE_RE = re.compile(r'_([A-Za-z0-9]{2,5})_T\d+$')
+# A site and a three-digit T number: its first digit is the transect (pinned_split.parse_transect).
+TRANSECT_RE = re.compile(r'_([A-Za-z0-9]{2,5})_T(\d{3})$')
+# The one holdout mode a thesis freeze takes: a split by transect.
+TRANSECT_MODE = 'transect'
+ASKED_RULE = ("An image is a negative for a class only where its project asked that class; an image whose project "
+              "never asked a class is recorded as not asked for it and is never one of its negatives.")
 HASH_FIELD = 'freeze_sha256'
 READ_ONLY = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 EXIT_PROBLEMS, EXIT_REFUSED = 1, 2
@@ -95,10 +112,11 @@ def validate_args(classes, version, by):
     twice = sorted(c for c, n in Counter(classes).items() if n > 1)
     if twice:
         raise FreezeError(f"The thesis class list names {', '.join(twice)} twice; each class is named once.")
-    if not isinstance(version, str) or not version.strip():
-        raise FreezeError("The freeze needs a version name, e.g. thesis-2027-01.")
+    if not isinstance(version, str) or not VERSION_RE.match(version):
+        raise FreezeError(f"The version {version!r} is not a plain version name (letters, digits, dots, dashes and "
+                          "underscores, starting with a letter or digit, e.g. thesis-2027-01), so nothing was frozen.")
     if not isinstance(by, str) or not Q.INITIALS_RE.match(by):
-        raise FreezeError(f"The initials {by!r} are not two to four letters, so nothing was frozen.")
+        raise FreezeError(f"The initials {by!r} are not two to four capital letters, so nothing was frozen.")
 
 
 def read_release_folder(folder):
@@ -114,10 +132,11 @@ def read_release_folder(folder):
     try:
         rel = R.read_release(folder)
     except R.ReleaseError as e:
-        raise FreezeError(f"{folder} is not a decided release ({e}); build one with questionable_records.py apply.") from e
+        raise FreezeError(f"{folder} is not a decided release ({e}); build a release from a decisions file "
+                          "first.") from e
     if not isinstance(rel.get('built_from'), dict) or not rel.get('decisions_sha256'):
         raise FreezeError(f"{folder} is not a decided release (its release.json names no decisions file); "
-                          "build one with questionable_records.py apply.")
+                          "build a release from a decisions file first.")
     path = os.path.join(folder, rel.get('decisions_file') or Q.DECISIONS_COPY)
     try:
         with open(path, 'rb') as fh:
@@ -174,12 +193,12 @@ def class_mapping(folder, classes, lines_by_name):
         raise FreezeError(f"The class map of {folder} cannot be read ({e}).") from e
     by_id = {i: code for code, i in cm.items()}
     used = sorted({cid for lines in lines_by_name.values() for cid, _rest in lines})
-    outside = [f"{by_id.get(cid, '#' + str(cid))} (class {cid})" for cid in used
-               if by_id.get(cid) not in classes]
+    outside = [f"{Q.named(by_id[cid])} as class {cid}" if cid in by_id else f"class {cid}, which its class map "
+               "does not name" for cid in used if by_id.get(cid) not in classes]
     if outside:
         raise FreezeError(f"{folder} trains {', '.join(outside)}, which {'is' if len(outside) == 1 else 'are'} not "
-                          f"a thesis class (thesis classes: {', '.join(classes)}); relabel or exclude it in the "
-                          "decisions file, or name it in the thesis classes.")
+                          f"a thesis class (thesis classes: {Q.named_list(classes)}); relabel or exclude it among the "
+                          "decisions and build the release again, or name it in the thesis classes.")
     return {str(i): classes.index(code) for code, i in sorted(cm.items(), key=lambda kv: kv[1]) if code in classes}
 
 
@@ -211,16 +230,32 @@ def read_sources(folders, classes):
     return out
 
 
-def frozen_images(sources, classes):
-    """[image record] by name: one record per picture, with every source that holds it.
+def excluded_names(sources):
+    """{image name: [(scope, reason)]} of every image any release excluded."""
+    out = defaultdict(list)
+    for _f, rel, *_rest in sources:
+        for name, why in sorted((rel.get('excluded') or {}).items()):
+            out[name].append((rel['built_from'].get('scope', ''), why))
+    return out
+
+
+def frozen_images(sources, classes, excluded=None):
+    """([image record] by name, {excluded name: [scopes whose release holds it]}):
+    one record per picture, with every source that holds it; an image any
+    release excluded is frozen from none (exclusions apply by image identity
+    across every release).
 
     Raises:
         FreezeError: two pictures under one name, or one picture under two names.
     """
-    images, by_sha = {}, {}
+    excluded = excluded or {}
+    images, by_sha, held = {}, {}, defaultdict(list)
     for idx, (folder, rel, _sha, _data, names, lines, mapping) in enumerate(sources):
         scope = rel['built_from'].get('scope', '')
         for name, lbl in sorted(names.items()):
+            if name in excluded:
+                held[name].append(scope)
+                continue
             pic = os.path.join(folder, 'all_images', name)
             digest = sha_file(pic)
             other = by_sha.get(digest)
@@ -239,7 +274,32 @@ def frozen_images(sources, classes):
             rec['sources'].append({'release': idx, 'scope': scope, 'label_file': lbl,
                                    'label_sha256': sha_file(os.path.join(folder, 'all_labels', lbl))})
             rec['counts'].update(classes[mapping[str(cid)]] for cid, _rest in lines[name])
-    return [images[n] for n in sorted(images)]
+    return [images[n] for n in sorted(images)], dict(held)
+
+
+def exclusions_of(excluded, held):
+    """The freeze's exclusions: each with the releases it was also left out of."""
+    return [{'name': name, 'scope': scope, 'reason': why,
+             'also_left_out_of': sorted(set(held.get(name, [])) - {scope})}
+            for name, entries in sorted(excluded.items()) for scope, why in entries]
+
+
+def asked_record(images, classes):
+    """What each thesis class was asked of: per class the images never asked
+    it and the images asked it with no outline of it (its negatives), and the
+    statement in words."""
+    not_asked = {c: sum(1 for i in images if c not in i['asked']) for c in classes}
+    negatives = {c: sum(1 for i in images if c in i['asked'] and not i['counts'].get(c)) for c in classes}
+    parts = [f"{n} {'image was' if n == 1 else 'images were'} never asked about {Q.named(c)}"
+             for c, n in not_asked.items() if n]
+    if parts:
+        statement = (f"{'; '.join(parts)}: each is recorded as not asked for that class and is never one of its "
+                     f"negatives. ")
+    else:
+        statement = "Every image was asked every thesis class. "
+    statement += "Negatives per class: " + ', '.join(f"{Q.named(c)} {n}" for c, n in negatives.items()) + "."
+    return {'rule': ASKED_RULE, 'not_asked': {c: n for c, n in not_asked.items() if n},
+            'negatives': negatives, 'statement': statement}
 
 
 def frozen_label_text(freeze, image):
@@ -254,22 +314,69 @@ def frozen_label_text(freeze, image):
     return ''.join(line + '\n' for line in out)
 
 
+def _no_repeated_keys(pairs):
+    """A JSON object hook that refuses a key written twice in one object."""
+    seen = Counter(k for k, _v in pairs)
+    twice = sorted(k for k, n in seen.items() if n > 1)
+    if twice:
+        raise FreezeError(f"names {twice[0]} twice")
+    return dict(pairs)
+
+
+def read_split_manifest(path):
+    """(pins, sha256) of a split manifest by transect.
+
+    Raises:
+        FreezeError: unreadable, a key written twice (an image pinned twice),
+            or a holdout mode other than transect.
+    """
+    try:
+        with open(path, encoding='utf-8') as fh:
+            json.load(fh, object_pairs_hook=_no_repeated_keys)
+        manifest = PS.load_manifest(path) or {}
+    except FreezeError as e:
+        raise FreezeError(f"The split manifest {path} {e} (an image pinned twice is two answers for one "
+                          "image), so nothing was frozen.") from e
+    except (OSError, ValueError) as e:
+        raise FreezeError(f"The split manifest {path} cannot be read ({e}), so nothing was frozen.") from e
+    mode = manifest.get('holdout_mode') or TRANSECT_MODE
+    if mode != TRANSECT_MODE:
+        raise FreezeError(f"The split manifest {path} is in {mode} mode; a thesis freeze takes only a split by "
+                          f"transect ({TRANSECT_MODE} mode), so nothing was frozen.")
+    return manifest.get('pinned') or {}, sha_file(path)
+
+
 def split_of(images, manifest_path):
-    """({name: (split, rule)}, manifest sha256 or None) by pins first, then transect."""
-    pins = {}
-    digest = None
-    if manifest_path:
-        try:
-            manifest = PS.load_manifest(manifest_path) or {}
-        except (OSError, ValueError) as e:
-            raise FreezeError(f"The split manifest {manifest_path} cannot be read ({e}).") from e
-        pins = manifest.get('pinned') or {}
-        digest = sha_file(manifest_path)
-    by_transect = PS.assign_fresh_transect([i['name'] for i in images], VALID_TRANSECTS, TEST_TRANSECTS)
-    return {n: ((pins[n], 'pinned') if n in pins else (by_transect[n], 'transect')) for n in by_transect}, digest
+    """({name: (split, rule)}, the split record) by pins first, then transect.
+
+    Raises:
+        FreezeError: the manifest is refused (read_split_manifest), or the
+            splits put one transect of a site in two splits.
+    """
+    pins, digest = read_split_manifest(manifest_path) if manifest_path else ({}, None)
+    names = [i['name'] for i in images]
+    by_transect = PS.assign_fresh_transect(names, VALID_TRANSECTS, TEST_TRANSECTS)
+    splits = {n: ((pins[n], 'pinned') if n in pins else (by_transect[n], 'transect')) for n in by_transect}
+    groups = defaultdict(set)
+    for n, (split, _rule) in splits.items():
+        m = TRANSECT_RE.search(os.path.splitext(n)[0])
+        if m:
+            groups[(m.group(1), m.group(2)[0])].add(split)
+    split_up = sorted((site, t, sorted(s)) for (site, t), s in groups.items() if len(s) > 1)
+    if split_up:
+        site, t, where = split_up[0]
+        raise FreezeError(f"The split puts {site} transect {t} in {' and '.join(where)}"
+                          f"{f' (and {len(split_up) - 1} more transects in two splits)' if len(split_up) > 1 else ''}"
+                          ", so a model could train on part of a transect it is tested on; nothing was frozen: pin "
+                          "every image of a transect to one split.")
+    record = {'rule': 'transect 5 valid, transect 6 test, the rest train; split manifest pins first',
+              'mode': TRANSECT_MODE, 'manifest': os.path.abspath(manifest_path) if manifest_path else None,
+              'manifest_sha256': digest, 'pinned': sum(1 for n in names if n in pins),
+              'pins_not_frozen': sorted(set(pins) - set(names))}
+    return splits, record
 
 
-def holdout(images):
+def holdout(images, split=None):
     """The sites of each split and the statement of what the holdout can show."""
     sites = defaultdict(set)
     for i in images:
@@ -277,7 +384,13 @@ def holdout(images):
         sites[i['split']].add(m.group(1) if m else '(no site code)')
     held = sites['valid'] | sites['test']
     shared = sorted(held & sites['train'])
-    statement = (f"Validation is transect 5 and test is transect 6 unless a split manifest pins an image; "
+    split = split or {}
+    pins = ''
+    if split.get('manifest'):
+        stray = len(split.get('pins_not_frozen') or [])
+        pins = (f", as a split manifest by transect pins {split.get('pinned', 0)} of the images"
+                + (f" ({stray} {'pin names' if stray == 1 else 'pins name'} no frozen image)" if stray else ''))
+    statement = (f"Validation is transect 5 and test is transect 6{pins}, and no transect sits in two splits; "
                  f"{len(shared)} of the {len(held)} holdout sites also appear in training"
                  f"{' (' + ', '.join(shared) + ')' if shared else ''}, so results on these splits "
                  f"{'cannot' if shared else 'alone do not'} establish generalization to reef sites the model "
@@ -317,6 +430,48 @@ def supersedes_record(path, version, classes, names):
             'classes_added': [c for c in classes if c not in old_classes],
             'classes_removed': [c for c in old_classes if c not in classes],
             'images_added': sorted(set(names) - old_names), 'images_removed': sorted(old_names - set(names))}
+
+
+def freezes_in(folder):
+    """{path: version} of every freeze file directly in folder."""
+    out = {}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if name.startswith('.') or not name.endswith('.json') or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding='utf-8') as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get('kind') == FREEZE_KIND:
+            out[os.path.realpath(path)] = data.get('version')
+    return out
+
+
+def check_version(folder, version, supersedes):
+    """Refuse a version already used by a freeze in folder, and a second
+    freeze in a folder that does not name the one it replaces."""
+    held = freezes_in(folder)
+    used = sorted(p for p, v in held.items() if v == version)
+    if used:
+        raise FreezeError(f"The version {version} is already used by {used[0]}; a new definition takes a new "
+                          "version name, so nothing was frozen.")
+    if held and (not supersedes or os.path.realpath(supersedes) not in held):
+        raise FreezeError(f"The folder {folder} already holds {', '.join(os.path.basename(p) for p in held)}: name "
+                          "the freeze this one replaces, so nothing was frozen.")
+
+
+def _check_out_folder(out, sources):
+    """Refuse a freeze file inside the projects folder a release was built from, or inside a release."""
+    real = os.path.realpath(out)
+    for folder, rel, *_rest in sources:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(rel['built_from'].get('folder') or folder)))
+        for inside in (root, os.path.realpath(folder)):
+            if real.startswith(inside + os.sep):
+                raise FreezeError(f"The freeze file {out} is inside {inside}, the projects folder or a release it "
+                                  "reads, which a freeze never writes in, so nothing was frozen: name a folder "
+                                  "outside it.")
 
 
 def _write_read_only(path, freeze):
@@ -362,15 +517,19 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
     if not os.path.isdir(os.path.dirname(out)):
         raise FreezeError(f"The folder {os.path.dirname(out)} does not exist, so nothing was frozen.")
     sources = read_sources(releases, list(classes))
+    _check_out_folder(out, sources)
     _print_step(1, f"{len(sources)} releases read")
     check_decided(os.path.join(sources[0][0], Q.DECISIONS_COPY), sources[0][3])
-    images = frozen_images(sources, list(classes))
-    splits, manifest_sha = split_of(images, split_manifest)
+    excluded = excluded_names(sources)
+    images, held = frozen_images(sources, list(classes), excluded)
+    splits, split_record = split_of(images, split_manifest)
     for i in images:
         i['split'], i['split_rule'] = splits[i['name']]
+        i['not_asked'] = [c for c in classes if c not in i['asked']]
     _print_step(2, f"{len(images)} images hashed and split")
     freeze = {'kind': FREEZE_KIND, 'schema_version': SCHEMA_VERSION, 'version': version, 'frozen_by': by,
-              'frozen_at': R.ast_iso(), 'classes': [{'id': n, 'code': c} for n, c in enumerate(classes)],
+              'frozen_at': R.ast_iso(),
+              'classes': [{'id': n, 'code': c, 'name': Q.species_names().get(c, '')} for n, c in enumerate(classes)],
               'decisions_sha256': sources[0][1]['decisions_sha256'],
               'releases': [{'folder': f, 'scope': rel['built_from'].get('scope', ''),
                             'source_kind': rel['built_from'].get('kind', ''),
@@ -378,24 +537,26 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
                             'decisions_sha256': rel['decisions_sha256'], 'labels': rel.get('labels') or [],
                             'class_mapping': mapping, 'n_images': len(names)}
                            for f, rel, rsha, _d, names, _l, mapping in sources],
-              'split': {'rule': 'transect 5 valid, transect 6 test, the rest train; split manifest pins first',
-                        'manifest': os.path.abspath(split_manifest) if split_manifest else None,
-                        'manifest_sha256': manifest_sha,
-                        'counts': dict(sorted(Counter(i['split'] for i in images).items()))},
-              'exclusions': sorted(({'name': n, 'scope': rel['built_from'].get('scope', ''), 'reason': why}
-                                    for _f, rel, *_r in sources for n, why in (rel.get('excluded') or {}).items()),
-                                   key=lambda e: (e['name'], e['scope'])),
+              'split': {**split_record, 'counts': dict(sorted(Counter(i['split'] for i in images).items()))},
+              'exclusions': exclusions_of(excluded, held),
+              'asked': asked_record(images, list(classes)),
               'supersedes': None}
     freeze['images'] = []
     for i in images:
         rec = {**i, 'asked': sorted(i['asked']), 'counts': dict(sorted(i['counts'].items()))}
         rec['label_sha256'] = sha_text(frozen_label_text(freeze, rec))
         freeze['images'].append(rec)
-    freeze['holdout'] = holdout(freeze['images'])
+    freeze['holdout'] = holdout(freeze['images'], freeze['split'])
     if supersedes:
         freeze['supersedes'] = supersedes_record(supersedes, version, list(classes), [i['name'] for i in images])
-    freeze[HASH_FIELD] = content_sha(freeze)
-    _write_read_only(out, freeze)
+    lock = R.LocalLock(os.path.dirname(out))
+    lock.take()
+    try:
+        check_version(os.path.dirname(out), version, supersedes)
+        freeze[HASH_FIELD] = content_sha(freeze)
+        _write_read_only(out, freeze)
+    finally:
+        lock.release()
     result = verify_freeze(out)
     if result['problems']:
         os.chmod(out, READ_ONLY | stat.S_IWUSR)
@@ -404,7 +565,8 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
                           + '; '.join(result['problems'][:5]))
     _print_step(3, f"freeze file written to {out} and verified by a second read")
     return {'out': out, 'images': len(images), 'splits': freeze['split']['counts'],
-            'exclusions': len(freeze['exclusions']), 'verified': True, HASH_FIELD: freeze[HASH_FIELD]}
+            'exclusions': len(freeze['exclusions']), 'not_asked': freeze['asked']['not_asked'],
+            'verified': True, HASH_FIELD: freeze[HASH_FIELD]}
 
 
 def _print_step(n, text):
@@ -450,8 +612,13 @@ def _verify_image(freeze, image, problems):
         problems.append(f"The frozen label text of {image['name']} cannot be made ({e}).")
 
 
-def verify_freeze(path):
+def verify_freeze(path, expect=None):
     """Read a freeze file again and check everything it names.
+
+    Args:
+        path: the freeze file.
+        expect: the freeze_sha256 a thesis cites, or None; a freeze whose own
+            hash differs is a different freeze, even when it is self-consistent.
 
     Returns:
         {'problems': [one sentence each], 'images': n, 'releases': n}.
@@ -461,6 +628,9 @@ def verify_freeze(path):
     except FreezeError as e:
         return {'problems': [str(e)], 'images': 0, 'releases': 0}
     problems = []
+    if expect and freeze.get(HASH_FIELD) != expect:
+        problems.append(f"The freeze file {path} is not the freeze cited: its {HASH_FIELD} is "
+                        f"{freeze.get(HASH_FIELD)}, not {expect}.")
     try:
         for rel in freeze['releases']:
             _verify_release(rel, problems)
@@ -483,15 +653,16 @@ def main(argv=None):
     p.add_argument('--release', action='append', required=True)
     p.add_argument('--classes', required=True, help='The thesis classes in their fixed order, e.g. PA,MC.')
     p.add_argument('--version', required=True)
-    p.add_argument('--by', required=True)
+    p.add_argument('--by', required=True, help='The initials of the person freezing (upper-cased as typed).')
     p.add_argument('--out', required=True)
     p.add_argument('--split-manifest')
     p.add_argument('--supersedes')
     p = sub.add_parser('verify', help='Check a freeze file and everything it names.')
     p.add_argument('--freeze', required=True)
+    p.add_argument('--expect', help='The freeze_sha256 a thesis cites; verify fails when the file holds another.')
     args = ap.parse_args(argv)
     if args.cmd == 'verify':
-        res = verify_freeze(args.freeze)
+        res = verify_freeze(args.freeze, expect=args.expect)
         for problem in res['problems']:
             print(f"  {problem}")
         print(f"{args.freeze}: {res['images']} images in {res['releases']} releases, "
@@ -499,7 +670,7 @@ def main(argv=None):
         return EXIT_PROBLEMS if res['problems'] else 0
     try:
         s = make_freeze(args.release, args.out, [c.strip() for c in args.classes.split(',')], args.version,
-                        args.by, split_manifest=args.split_manifest, supersedes=args.supersedes)
+                        args.by.upper(), split_manifest=args.split_manifest, supersedes=args.supersedes)
     except FreezeError as e:
         print(str(e), file=sys.stderr)
         return EXIT_REFUSED
