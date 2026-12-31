@@ -306,18 +306,20 @@ def count_left_out(statuses):
     return {r: seen[r] for r in LEFT_OUT_REASONS if r in seen}
 
 
-def left_out_heading(counts):
+def left_out_heading(counts, noun='frame'):
     """The heading of the left-out summary, e.g. "133 frames left out, not
     exported as negatives:", or '' when nothing was left out.
 
     Args:
         counts: {reason: count} as count_left_out() returns.
+        noun: the singular of the thing counted: 'frame' in an annotator's
+            export, 'image' in a training set.
     """
     total = sum(counts.values())
     if not total:
         return ''
-    noun = 'frame' if total == 1 else 'frames'
-    return f"{total} {noun} left out, not exported as negatives:"
+    word = noun if total == 1 else noun + 's'
+    return f"{total} {word} left out, not exported as negatives:"
 
 
 def left_out_lines(counts):
@@ -331,19 +333,20 @@ def left_out_lines(counts):
     return [f"{n} {REASON_SHORT.get(r, r)}" for r, n in counts.items() if n]
 
 
-def left_out_sentence(counts):
+def left_out_sentence(counts, noun='frame'):
     """One plain sentence naming how many frames were left out and why, for
     the export log, the EML description and the composite README.
 
     Args:
         counts: {reason: count} as count_left_out() returns.
+        noun: the singular of the thing counted, as in left_out_heading().
 
     Returns:
         '' when nothing was left out, else e.g. "133 frames left out, not
         exported as negatives: 132 never reviewed or with no absent answer;
         1 with a mask not yet accepted or rejected."
     """
-    heading = left_out_heading(counts)
+    heading = left_out_heading(counts, noun)
     if not heading:
         return ''
     return f"{heading} {'; '.join(left_out_lines(counts))}."

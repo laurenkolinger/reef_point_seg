@@ -858,7 +858,7 @@ def build_composite(inprocess_root, name=None, labels=None, by="", matrix=None,
     result.update(meta)
     # The label matrix page shows the left-out count as a heading and one
     # line per reason (composite.json keeps only the counts).
-    result["left_out_heading"] = NEG.left_out_heading(meta["left_out"])
+    result["left_out_heading"] = NEG.left_out_heading(meta["left_out"], noun="image")
     result["left_out_lines"] = NEG.left_out_lines(meta["left_out"])
     return result
 
@@ -931,8 +931,8 @@ def _readme(meta, out_dir):
         f"- masks: {meta['n_masks']}",
         f"- labels: {', '.join(meta['labels']) or 'none'}",
         f"- chosen by preference: {meta['n_preferred']} (unresolved preferences: {meta['preference_unresolved']})",
-        "- " + (NEG.left_out_sentence(meta.get("left_out") or {})
-                or "left out, not exported as negatives: 0"),
+        "- " + (NEG.left_out_sentence(meta.get("left_out") or {}, noun="image")
+                or "images left out, not exported as negatives: 0"),
         f"- left out, image file missing: {meta['skipped_missing_image']}",
         f"- accepted masks without a label (never exported): {meta['blocked_unlabeled']}",
         f"- source projects: {', '.join(meta['projects']) or 'none'}",

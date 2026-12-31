@@ -854,3 +854,6 @@ details.tbl[open] summary::before { transform: rotate(90deg); }
 /* Training Sets build result: the negatives count is a defined term (Task 6,
    2026-09-03 fix round 1); a dotted underline marks it as hover/focusable. */
 .result .term { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
+/* The images a training set build left out, by reason: a row of its own
+   under the built line. */
+.result .left-out { flex-basis: 100%; line-height: 1.5; }
