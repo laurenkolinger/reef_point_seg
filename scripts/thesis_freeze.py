@@ -681,13 +681,15 @@ def make_freeze(releases, out, classes, version, by, split_manifest=None, supers
         except FreezeError:
             _take_back(made)
             raise
+        # The second read and its take back stay inside the lock, so no other freeze in this
+        # folder can reuse a kept copy that is about to be taken back.
+        result = verify_freeze(out)
+        if result['problems']:
+            _take_back([out] + made)  # this run's own files: the freeze did not read back
+            raise FreezeError(f"The freeze file {out} did not verify on its second read, so it was taken back: "
+                              + '; '.join(result['problems'][:5]))
     finally:
         lock.release()
-    result = verify_freeze(out)
-    if result['problems']:
-        _take_back([out] + made)  # this run's own files: the freeze did not read back
-        raise FreezeError(f"The freeze file {out} did not verify on its second read, so it was taken back: "
-                          + '; '.join(result['problems'][:5]))
     _print_step(3, f"freeze file written to {out} and verified by a second read")
     return {'out': out, 'images': len(images), 'splits': freeze['split']['counts'],
             'holdout': freeze['holdout']['statement'], 'site_table': table.version,
