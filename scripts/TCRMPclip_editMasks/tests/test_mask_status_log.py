@@ -36,6 +36,10 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import app as A
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "TCRMPclip_combinedAnnotate", "tests"))
+import _bound_client  # noqa: E402  binds each frame change as the page does (A03b)
+_bound_client.install(A)
 
 _fail = 0
 
