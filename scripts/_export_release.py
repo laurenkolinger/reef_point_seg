@@ -381,23 +381,50 @@ def link_target(path):
     return os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
 
 
-def files_gone_sentence(folder, gone):
+def _gone_file(folder, name, labels=None):
+    """Where the gone file of one left-out image was, and what it is.
+
+    Parameters:
+        folder: the generation folder.
+        name: the image file name in folder/all_images.
+        labels: {image name: label file name}, or None.
+
+    Returns:
+        (path, 'file') when the image link's file has gone, else
+        (path, 'label file') for its label link, the image being there.
+    """
+    image = os.path.join(folder, 'all_images', name)
+    if labels and name in labels and is_there(image):
+        return link_target(os.path.join(folder, 'all_labels', labels[name])), 'label file'
+    return link_target(image), 'file'
+
+
+def files_gone_sentence(folder, gone, labels=None):
     """The one sentence an annotator page shows for images an export left out
-    because their files are gone: the count, the first name, where it was,
-    and what to do."""
+    because their files are gone: the count, the first name, where its file
+    (or, its image being there, its label file) was, and what to do."""
     first = gone[0]
-    where = link_target(os.path.join(folder, 'all_images', first))
+    where, what = _gone_file(folder, first, labels)
+    if len(gone) == 1 and what == 'label file':
+        return (f"1 image is left out of this export because its label file is gone: {first}, whose label "
+                f"file was at {where}; the image is back in the review queue, and exporting it again writes "
+                f"a new label file.")
     if len(gone) == 1:
         return (f"1 image is left out of this export because its file is gone: {first}, which was at "
                 f"{where}; put the file back there and it returns to the review queue for the next export.")
     return (f"{len(gone)} images are left out of this export because their files are gone, the first "
-            f"{first}, which was at {where}; put the files back where they were and they return to the "
-            f"review queue for the next export.")
+            f"{first}, whose {what} was at {where}; put the files back where they were and they return to "
+            f"the review queue for the next export.")
 
 
-def _folder_gone_sentence(folder, gone):
-    """The refusal when every image an export would publish has gone."""
-    where = link_target(os.path.join(folder, 'all_images', gone[0]))
+def _folder_gone_sentence(folder, gone, labels=None):
+    """The refusal when every image an export would publish has lost its file."""
+    where, what = _gone_file(folder, gone[0], labels)
+    if what == 'label file':
+        return (f"The export stopped because every image it would publish has lost its label file "
+                f"({_count(len(gone), 'image')}, the first {gone[0]}, whose label file was at {where}), so "
+                f"nothing changed: the last complete export is unchanged and no image was marked exported; "
+                f"put the label files back in {os.path.dirname(where)} and export again.")
     return (f"The export stopped because the image folder cannot be found: every image it would publish "
             f"is a link to a file that is gone ({_count(len(gone), 'image')}, the first {gone[0]}, which was "
             f"at {where}), so nothing changed: the last complete export is unchanged and no image was "
@@ -972,10 +999,13 @@ class ExportAttempt:
         except (OSError, ValueError):
             return 0
 
-    def _log_left_out(self, gone):
-        """Write in the generation's export log the sentence the page shows for
-        images the release leaves out because their files are gone."""
-        line = files_gone_sentence(self.gen_dir, gone)
+    def _log_left_out(self, line):
+        """Write line, the sentence the page shows for images the release
+        leaves out because their files are gone, in the generation's export log.
+
+        Raises:
+            OSError: the log cannot be written, with the folder.
+        """
         try:
             with open(os.path.join(self.gen_dir, 'export_log.txt'), 'a', encoding='utf-8') as fh:
                 fh.write(f"{ast_iso()} - {line}\n")
@@ -1008,17 +1038,18 @@ class ExportAttempt:
         if names is None:
             names = names_on_disk(self.gen_dir)
         gone = sorted(set(gone_links(self.gen_dir, names)) | set(gone_images(self.gen_dir)))
+        labels = names
         names = {n: lbl for n, lbl in names.items() if n not in gone}
         if gone and not names and self._last_release_size() > 0:
-            raise ImageFolderGone(_folder_gone_sentence(self.gen_dir, gone))
+            raise ImageFolderGone(_folder_gone_sentence(self.gen_dir, gone, labels))
         extra = {'generation': os.path.basename(self.gen_dir),
                  'previous': os.path.basename(self._current) if self._current else None}
         if gone:
             mark_manifest_missing(self.gen_dir, gone)
-            self._log_left_out(gone)
-            extra['left_out'] = {n: LEFT_OUT_FILE_GONE for n in gone}
             self.files_gone = gone
-            self.files_gone_sentence = files_gone_sentence(self.gen_dir, gone)
+            self.files_gone_sentence = files_gone_sentence(self.gen_dir, gone, labels)
+            self._log_left_out(self.files_gone_sentence)
+            extra['left_out'] = {n: LEFT_OUT_FILE_GONE for n in gone}
         previous = extra['previous']
         release = write_release(self.gen_dir, names, extra)
         _step('release_written')
