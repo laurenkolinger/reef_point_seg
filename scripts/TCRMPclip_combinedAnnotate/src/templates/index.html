@@ -402,6 +402,14 @@ body::after {
   height: 1.5em; line-height: 1.5em; max-height: 20px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Changes the page has made and the server has not yet answered: a chip,
+   shown only while there are any, so unsent work is never invisible. */
+.save-pending {
+  font-family: 'Space Mono', monospace; font-size: 12px; color: var(--warn, #e0a030);
+  border: 1px solid currentColor; border-radius: var(--radius);
+  padding: 0 7px; white-space: nowrap; flex-shrink: 0;
+}
+.save-pending[hidden] { display: none; }
 .review-topbar h1 {
   font-size: 16px; font-family: 'Syne', sans-serif;
   color: var(--pink); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700;
@@ -1378,6 +1386,8 @@ body::after {
                 onclick="_timerTogglePause()" title="Pause / resume the timer (P)">Pause</button>
       </span>
     </div>
+    <span class="save-pending" id="save-pending" hidden
+          title="VICARIUS is still sending these changes to the server. Closing the tab now loses them, so the browser asks first."></span>
     <span class="status" id="status-text"></span>
   </div>
   <div class="toolbar-bar">
@@ -2872,8 +2882,48 @@ function sendInTurn(frame, send) {
     .then(res => { takeFrameRevision(frame, res); return res; });
   const answered = sent.then(() => {}, () => {});
   _frameSendChain.set(key, answered);
-  answered.then(() => { if (_frameSendChain.get(key) === answered) _frameSendChain.delete(key); });
+  refreshSavingLine();
+  answered.then(() => {
+    if (_frameSendChain.get(key) === answered) _frameSendChain.delete(key);
+    refreshSavingLine();
+  });
   return sent;
+}
+
+// True while any change the page made is unanswered: a mask write or a
+// frame request still out or waiting its turn (_maskWritesInFlight), or a
+// frame save still out (_frameSendChain).
+function changesUnsent() {
+  return _maskWritesInFlight.size > 0 || _frameSendChain.size > 0;
+}
+
+// Show or hide the saving chip beside the status row, with how many changes
+// are still unanswered, so a change waiting behind a slow model edit is seen.
+function refreshSavingLine() {
+  const el = document.getElementById('save-pending');
+  if (!el) return;
+  const n = Math.max(_maskWritesInFlight.size, changesUnsent() ? 1 : 0);
+  el.hidden = n === 0;
+  el.textContent = n === 0 ? '' : (n === 1 ? 'Saving 1 change...' : `Saving ${n} changes...`);
+}
+
+// Closing the tab while a change is unanswered would lose it (a queued
+// change has not even been sent), so the browser is asked to warn first.
+function warnBeforeClose(event) {
+  if (!changesUnsent()) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+window.addEventListener('beforeunload', warnBeforeClose);
+
+// A frame request the server refused for its binding (a stale picture or
+// revision): the server's sentence goes in the lasting line, as a refused
+// accept's does, and true comes back so the caller adds nothing. False for
+// any other answer, which the caller reports as before.
+function bindingRefused(data) {
+  if (!data || !data.binding || !data.error) return false;
+  setConflictStatus(data.error);
+  return true;
 }
 
 // The frame whose masks are loaded (currentData), the only file a save or an
@@ -2924,8 +2974,9 @@ function beginFrameRequest(filename) {
     const headers = Object.assign({}, (options && options.headers) || {}, binding);
     return fetch(url, Object.assign({}, options, {headers, signal: controller.signal}));
   });
-  entry.end = () => { clearTimeout(timer); _maskWritesInFlight.delete(entry); finish(); };
+  entry.end = () => { clearTimeout(timer); _maskWritesInFlight.delete(entry); refreshSavingLine(); finish(); };
   _maskWritesInFlight.set(entry, filename);
+  refreshSavingLine();
   return entry;
 }
 
@@ -3340,7 +3391,8 @@ async function persistMaskStatus(maskId, status, prevStatus, relabel) {
     return false;
   })();
   _maskWritesInFlight.set(settled, filename);
-  try { return await settled; } finally { _maskWritesInFlight.delete(settled); }
+  refreshSavingLine();
+  try { return await settled; } finally { _maskWritesInFlight.delete(settled); refreshSavingLine(); }
 }
 
 // Persist species=REVIEW + the review flag (+accepted) for one mask, so a REVIEW
@@ -4149,7 +4201,7 @@ async function scanReviewAccept() {
       bounceForReviewer(data.error);
       setScanStatus(data.error || 'Set your initials first (top bar) so this work is credited.');
     } else {
-      setScanStatus('Keep failed: ' + (data.error || 'server refused the candidate'));
+      bindingRefused(data) || setScanStatus('Keep failed: ' + (data.error || 'server refused the candidate'));
     }
   } catch (e) {
     setScanStatus('Keep error: ' + e.message);
@@ -4511,7 +4563,7 @@ async function doRefine(clickX, clickY, clickLabel) {
       setStatus(clickLabel === 1 ? 'Region added' : 'Region removed');
       renderMaskList(); render();
     } else {
-      setStatus('Refinement failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Refinement failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Refinement error');
@@ -4553,7 +4605,7 @@ async function doBoxRedraw(imgBox) {
       return true;
     }
     const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-    setStatus(bb ? `Box redraw blocked by ${bb}: delete it or draw a clearer box`
+    bindingRefused(data) || setStatus(bb ? `Box redraw blocked by ${bb}: delete it or draw a clearer box`
                  : ('Box redraw failed: ' + (data.error || '')));
     return false;
   } catch (e) {
@@ -4634,7 +4686,7 @@ async function rerunPrompt(m) {
       renderMaskList(); render();
       return true;
     }
-    setStatus('Re-run failed: ' + (data.error || ''));
+    bindingRefused(data) || setStatus('Re-run failed: ' + (data.error || ''));
     return false;
   } catch (e) { setStatus('Re-run error: ' + e.message); return false; } finally { request.end(); }
 }
@@ -4676,7 +4728,7 @@ async function mergeCheckedMasks() {
     });
     const data = await res.json();
     if (frameChanged(frame)) return;
-    if (!data.ok) { setStatus('Merge failed: ' + (data.error || 'unknown')); return; }
+    if (!data.ok) { bindingRefused(data) || setStatus('Merge failed: ' + (data.error || 'unknown')); return; }
     // The survivor is whichever mask the backend kept (lowest id); everything in
     // removed_ids is gone. Adopt by id, never by position.
     const removed = new Set(data.removed_ids || []);
@@ -4728,7 +4780,7 @@ async function doMerge(idxA, idxB) {
       updateModeButtons();
       renderMaskList(); render();
     } else {
-      setStatus('Merge failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Merge failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Merge error');
@@ -4775,7 +4827,7 @@ async function mergeSameId() {
       setStatus(msg);
       renderMaskList(); render();
     } else {
-      setStatus('Merge same-ID failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Merge same-ID failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Merge same-ID error: ' + e.message);
@@ -4845,7 +4897,7 @@ async function reloadSegmentations() {
       }
       renderMaskList(); render();
     } else {
-      setStatus('Reload failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Reload failed: ' + (data.error || ''));
     }
   } catch (e) {
     setStatus('Reload error: ' + e.message);
@@ -5110,7 +5162,7 @@ async function addMaskAt(imgX, imgY) {
       setStatus(`${label}${species ? ' -> ' + species : ''} added: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
+      bindingRefused(data) || setStatus(bb ? `Blocked by ${bb}: delete it or click a clearer spot` : ('Add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) {
     setStatus('Add error: ' + e.message);
@@ -5150,7 +5202,7 @@ async function doBoxAdd(imgBox) {
       setStatus(`${label}${species ? ' -> ' + species : ''} added from box: refine now, Enter to accept`);
     } else {
       const bb = (data.blocked_by || []).map(b => `#${b.id} ${b.species || '?'}`).join(', ');
-      setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
+      bindingRefused(data) || setStatus(bb ? `Blocked by ${bb}: delete it or draw a clearer box` : ('Box add failed: ' + (data.error || 'no mask')));
     }
   } catch (e) { setStatus('Box add error: ' + e.message); } finally { request.end(); }
 }
@@ -5934,7 +5986,7 @@ async function undoRefine() {
       setStatus(`Undo (${data.remaining_undos} edits left)`);
       renderMaskList(); render();
     } else {
-      setStatus('Undo failed: ' + (data.error || ''));
+      bindingRefused(data) || setStatus('Undo failed: ' + (data.error || ''));
     }
   } catch (e) { setStatus('Undo error'); } finally { request.end(); }
 }
@@ -6388,7 +6440,7 @@ async function submitDrawEdit(path) {
       const verb = data.op === 'subtract' ? 'Carved' : 'Added';
       setStatus(`${verb} via draw edit: ${mask.area} px`);
     } else {
-      setStatus('Draw edit failed: ' + (data.error || 'unknown'));
+      bindingRefused(data) || setStatus('Draw edit failed: ' + (data.error || 'unknown'));
     }
   } catch (e) {
     setStatus('Draw edit error: ' + e.message);

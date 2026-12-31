@@ -242,6 +242,14 @@ want(bindingRefused(null) === false, 'no answer is left to the caller');
 
 def main():
     """Run the scenarios on the combined annotator page."""
+    page = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        'src', 'templates', 'index.html')
+    with open(page, encoding='utf-8') as fh:
+        text = fh.read()
+    check("window.addEventListener('beforeunload', warnBeforeClose);" in text,
+          'the page registers its close warning')
+    check('id="save-pending"' in text and 'hidden' in text.split('id="save-pending"')[1][:20],
+          'the saving chip is in the page and starts hidden')
     root = tempfile.mkdtemp(prefix='save_binding_page_')
     try:
         H.run(H.build('combinedAnnotate', SCENARIOS), root, subprocess.run, check)

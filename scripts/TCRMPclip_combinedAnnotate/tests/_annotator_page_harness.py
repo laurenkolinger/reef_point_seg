@@ -242,7 +242,11 @@ const window = { location: { search: '', href: '' },
 // asked the browser to warn (preventDefault or a returnValue).
 function closeTabWarns() {
   const ev = {prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; }};
-  for (const fn of (_winHandlers['beforeunload'] || [])) fn(ev);
+  // The page's own listener: the harness loads its functions, not its
+  // top-level statements, so the registration line itself is not run here.
+  const handlers = (_winHandlers['beforeunload'] || []).slice();
+  if (typeof warnBeforeClose === 'function' && !handlers.includes(warnBeforeClose)) handlers.push(warnBeforeClose);
+  for (const fn of handlers) fn(ev);
   return ev.prevented || ev.returnValue !== undefined;
 }
 const localStorage = { getItem() { return null; }, setItem() {} };
