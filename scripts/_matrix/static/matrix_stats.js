@@ -930,7 +930,7 @@
       });
   }
   // Rebuild a set under its own name from its own recipe (labels, mask
-  // sources, the projects it drew from) under today's rules (2026-12-31).
+  // sources, the projects it drew from) under the current rules (2026-12-31).
   // The first press asks the server what a rebuild would do to the set's
   // negatives and writes nothing; only Rebuild now, shown after it,
   // replaces the set. The sentence the server sends is kept per set, so
@@ -1029,8 +1029,8 @@
       var rebuildBtn = control('button', {
         type: 'button', 'class': 'btn',
         title: 'Press this to rebuild the set under its own name from its own labels, mask sources and projects under ' +
-          "today's rules. VICARIUS first says how many of its negatives a rebuild keeps and changes nothing until Rebuild now is pressed."
-      }, "Rebuild with today's rules");
+          "the current rules. VICARIUS first says how many of its negatives a rebuild keeps and changes nothing until Rebuild now is pressed."
+      }, "Rebuild with current rules");
       var nowBtn = control('button', {
         type: 'button', 'class': 'btn',
         title: 'Press this to replace the set with the rebuild. VICARIUS moves the set it replaces, whole, to ' +

@@ -359,7 +359,7 @@ def make_blueprint(paths_provider, *, name='matrix', log_fn=None, open_folder_fn
         return jsonify(result)
 
     # Rebuild a set under its own name from its own recipe (labels, mask
-    # sources, the projects it drew from) under today's rules; the replaced
+    # sources, the projects it drew from) under the current rules; the replaced
     # set moves to _composite/_superseded/. {"preview": true} only says what
     # a rebuild would do to the set's negatives and writes nothing.
     @bp.route('/api/composite/<name>/rebuild', methods=['POST'])

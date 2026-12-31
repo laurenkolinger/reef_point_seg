@@ -1033,7 +1033,7 @@ def _rebuild_sentence(name, n_dropped, replaced_to):
             else f"{n_dropped} negatives of the earlier set no longer count as negatives")
     where = f", and the set it replaced is in {replaced_to}" if replaced_to else ""
     return (f"VICARIUS rebuilt {name} from its own labels, mask sources and projects under "
-            f"today's rules; {left}{where}.")
+            f"the current rules; {left}{where}.")
 
 
 def _recipe_for(inprocess_root, name):
@@ -1096,7 +1096,7 @@ def preview_rebuild(inprocess_root, name, matrix=None):
             kept += 1
     counts = NEG.count_left_out(left_out)
     n = len(old_negatives)
-    sentence = (f"A rebuild of {name} under today's rules keeps {kept} of its {n} negatives"
+    sentence = (f"A rebuild of {name} under the current rules keeps {kept} of its {n} negatives"
                 + (f", and {outlined} now carry outlines" if outlined else "")
                 + "; nothing changes until Rebuild now is pressed.")
     return {"name": name, "n_negatives_before": n, "n_kept": kept, "n_outlined": outlined,

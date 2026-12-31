@@ -1,11 +1,11 @@
-"""A training set is rebuilt from its own recipe under today's rules (A05).
+"""A training set is rebuilt from its own recipe under the current rules (A05).
 
 A set built before the rule of 2026-12-31 (a negative is only a frame a
 person recorded absent for every label, signed and dated, on a frame marked
 reviewed) can still hold empty label files for frames nobody finished. The
 rebuild reads the set's own composite.json (labels, mask sources, and the
 projects it drew from), builds the set again under its own name with
-today's rules, puts it in place in one step, moves the set it replaced to
+the current rules, puts it in place in one step, moves the set it replaced to
 _composite/_superseded/<stamp>/, and says in one sentence how many of its
 negatives are no longer negatives. A set with no readable recipe, an
 unknown set and a request without initials are refused with a sentence and
@@ -276,8 +276,8 @@ def the_route_and_the_page():
             js = fh.read()
         check("'/api/composite/' + encodeURIComponent(c.name) + '/rebuild'" in js,
               "every set row posts its own rebuild route")
-        i = js.find("Rebuild with today's rules")
-        check(i > 0, "the row's button reads Rebuild with today's rules")
+        i = js.find("Rebuild with current rules")
+        check(i > 0, "the row's button reads Rebuild with current rules")
         tip = js.rfind("title:", 0, i)
         check(tip > 0 and js[tip:i].count("Press this to rebuild") == 1,
               "and carries a tooltip that opens with what to press and what it does")
