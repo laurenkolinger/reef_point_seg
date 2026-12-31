@@ -145,6 +145,11 @@ with open(os.path.join(_SEG_DIR, 'segmentations.json'), 'w') as f:
     json.dump(_SEED, f)
 
 import app as A  # noqa: E402
+# Bind each frame change as the page does (save binding), with the shared
+# test client of the combined annotator's suites.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(_HERE)), 'TCRMPclip_combinedAnnotate', 'tests'))
+import _bound_client  # noqa: E402
+_bound_client.install(A)
 
 # ── tiny test harness (house style: test_segment_app.py) ────────────────
 _RESULTS = []
